@@ -279,6 +279,15 @@ impl Reconciler {
                 None => continue,
             };
 
+            // A `done` marker left by an interrupted cleanup (crash between the swap and
+            // the delete): finish the cleanup.
+            if crate::resources::cluster::marker_reason(&marker) == Some("done") {
+                if self.delete_marker_if_unchanged(&key, &marker).await {
+                    debug!(key = %key, "removed leftover done marker");
+                }
+                continue;
+            }
+
             // Rule 1: the topic does not exist (deleted, or creation never finished).
             // `post_new_topic` writes the marker before the metadata, so only act when
             // the same marker is still there on the next scan.

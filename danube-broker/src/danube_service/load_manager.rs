@@ -630,6 +630,11 @@ impl LoadManager {
         }
 
         let reason = crate::resources::cluster::marker_reason(&current).map(str::to_string);
+        // `done` is the short-lived value the reconciler writes just before deleting a
+        // leftover marker. It never means "assign": the topic may not even exist.
+        if reason.as_deref() == Some("done") {
+            return Ok(AssignOutcome::NoMarker);
+        }
         let from = crate::resources::cluster::marker_from_broker(&current);
         let to = current.get("to_broker").and_then(|v| v.as_u64());
         let ready = current.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
