@@ -946,17 +946,27 @@ pub(super) async fn execute_single_move(
     // Create unassigned marker with rebalance hint
     let unassigned_path = join_path(&[BASE_UNASSIGNED_PATH, &mv.topic_name]);
 
+    // `ready: false` until the source broker has sealed the topic (it flips it via
+    // `mark_topic_unload_ready`). The leader only assigns the target after that.
     let marker = serde_json::json!({
         "reason": "rebalance",
         "from_broker": mv.from_broker,
-        "to_broker": mv.to_broker,  // ← Target broker hint for Step 6
+        "to_broker": mv.to_broker,
+        "ready": false,
+        "id": crate::resources::cluster::new_marker_id(),
         "timestamp": mv.timestamp,
     });
 
-    // Post unassigned marker
-    meta_store
-        .put(&unassigned_path, marker, MetaOptions::None)
-        .await?;
+    // Post the marker only if the topic is not already moving or being assigned.
+    if !meta_store
+        .compare_and_swap(&unassigned_path, None, marker)
+        .await?
+    {
+        return Err(anyhow!(
+            "topic {} is already being moved or assigned",
+            mv.topic_name
+        ));
+    }
 
     // Delete assignment from source broker (triggers unload via watch)
     let assignment_path = join_path(&[

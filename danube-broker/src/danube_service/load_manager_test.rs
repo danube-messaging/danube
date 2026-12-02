@@ -718,25 +718,33 @@ async fn test_assign_topic_respects_rebalance_hint() {
     );
     drop(brokers);
 
-    // Create rebalance marker with target broker hint
-    let marker = serde_json::json!({
-        "reason": "rebalance",
-        "from_broker": 1,
-        "to_broker": 2,  // Target hint - should be used!
-        "timestamp": 1234567890
-    });
-
-    let event = WatchEvent::Put {
+    let make_event = |ready: bool| WatchEvent::Put {
         key: format!("{}/default/test-topic", BASE_UNASSIGNED_PATH)
             .as_bytes()
             .to_vec(),
-        value: serde_json::to_vec(&marker).unwrap(),
+        value: serde_json::to_vec(&serde_json::json!({
+            "reason": "rebalance",
+            "from_broker": 1,
+            "to_broker": 2,  // Target hint - should be used!
+            "ready": ready,
+            "timestamp": 1234567890
+        }))
+        .unwrap(),
         mod_revision: None,
         version: None,
     };
 
-    // Assign topic
-    lm.assign_topic_to_broker(event).await;
+    // Not sealed by the source broker yet: the target must not be assigned
+    // (the source still owns the data).
+    lm.assign_topic_to_broker(make_event(false)).await;
+    let early = format!("{}/2/default/test-topic", BASE_BROKER_PATH);
+    assert!(
+        lm.meta_store.get(&early, MetaOptions::None).await.unwrap().is_none(),
+        "rebalance must wait for ready: true"
+    );
+
+    // Sealed: assign to the hinted target.
+    lm.assign_topic_to_broker(make_event(true)).await;
 
     // Verify topic was assigned to broker 2 (the hint), NOT broker 1 (least loaded)
     let assignment_path = format!("{}/2/default/test-topic", BASE_BROKER_PATH);

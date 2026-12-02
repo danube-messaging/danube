@@ -175,6 +175,21 @@ impl MetadataStore for MemoryStore {
         Ok(next)
     }
 
+    async fn compare_and_swap(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new_value: Value,
+    ) -> Result<bool> {
+        // Testing only: not atomic across tasks. Real atomicity comes from Raft.
+        let current = self.get(key, MetaOptions::None).await?;
+        if current != expected {
+            return Ok(false);
+        }
+        self.put(key, new_value, MetaOptions::None).await?;
+        Ok(true)
+    }
+
     async fn get_bulk(&self, prefix: &str) -> Result<Vec<KeyValueVersion>> {
         let map_parts: Vec<&str> = prefix.split('/').take(3).collect();
         if map_parts.len() < 3 {

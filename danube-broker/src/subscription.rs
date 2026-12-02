@@ -419,7 +419,9 @@ impl Subscription {
     }
 
     // handles the disconnection of consumers associated with the subscription.
-    pub(crate) async fn disconnect(&mut self) -> Result<Vec<u64>> {
+    /// Disconnect all consumers. `persist: false` writes nothing to the metadata
+    /// store (the topic now belongs to another broker).
+    pub(crate) async fn disconnect(&mut self, persist: bool) -> Result<Vec<u64>> {
         let mut consumers_id = Vec::new();
 
         for (consumer_id, consumer) in self.consumers.iter() {
@@ -435,7 +437,7 @@ impl Subscription {
 
         // Disconnect all consumers
         if let Some(dispatcher) = self.dispatcher.as_mut() {
-            dispatcher.disconnect_all_consumers().await?;
+            dispatcher.disconnect_all_consumers(persist).await?;
         }
 
         Ok(consumers_id)

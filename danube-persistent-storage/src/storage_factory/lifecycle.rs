@@ -708,6 +708,22 @@ impl StorageFactory {
         })
     }
 
+    /// Close a topic's local storage without sealing, exporting or deleting anything.
+    ///
+    /// Background tasks (segment exporter, retention deleter) are stopped first so none
+    /// of them runs against a closed WAL, then the WAL is shut down (buffered frames are
+    /// written). No metadata is written: used when the topic is released because another
+    /// broker owns it now, and at shutdown when the broker keeps its topics.
+    pub async fn close_topic(&self, topic_name: &str) -> Result<(), PersistentStorageError> {
+        let topic_path = normalize_topic_path(topic_name);
+        self.stop_topic_background_tasks(&topic_path).await;
+        self.sealed_resumed_topics.remove(&topic_path);
+        if let Some((_, wal)) = self.topics.remove(&topic_path) {
+            wal.shutdown().await?;
+        }
+        Ok(())
+    }
+
     /// Remove all persistent state associated with a topic.
     ///
     /// Cleanup order

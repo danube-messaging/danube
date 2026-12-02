@@ -264,6 +264,12 @@ impl Topic {
 
     // Close this topic - disconnect all producers and subscriptions associated with this topic
     pub(crate) async fn close(&self) -> Result<(Vec<u64>, Vec<u64>)> {
+        self.close_with(true).await
+    }
+
+    /// Close the topic. `persist: false` disconnects producers and consumers
+    /// without writing any subscription progress (topic lost to another owner).
+    pub(crate) async fn close_with(&self, persist: bool) -> Result<(Vec<u64>, Vec<u64>)> {
         let mut disconnected_producers = Vec::new();
         let mut disconnected_consumers = Vec::new();
 
@@ -283,7 +289,7 @@ impl Topic {
         // Disconnect all the topic subscriptions
         let mut subs_guard = self.subscriptions.write().await;
         for (_, subscription) in subs_guard.iter_mut() {
-            let mut consumers = subscription.disconnect().await?;
+            let mut consumers = subscription.disconnect(persist).await?;
             disconnected_consumers.append(&mut consumers);
         }
 

@@ -403,16 +403,89 @@ impl TopicManager {
             .map(|ds| matches!(ds, ConfigDispatchStrategy::Reliable))
             .unwrap_or(false);
 
+        // Re-check right before sealing: the move must still be this broker's pending
+        // unload or rebalance. If this broker was paused and the leader has reassigned
+        // the topic meanwhile, sealing would write over the new owner's state.
+        let still_ours = self
+            .resources
+            .cluster
+            .get_unassigned_marker(topic_name)
+            .await
+            .map(|m| {
+                crate::resources::cluster::marker_is_pending_move(&m)
+                    && crate::resources::cluster::marker_from_broker(&m) == Some(self.broker_id)
+            })
+            .unwrap_or(false);
+        if !still_ours {
+            warn!(
+                topic = %topic_name,
+                broker_id = %self.broker_id,
+                "unload marker changed before sealing, releasing the topic without handing it over"
+            );
+            return self.release_local(topic_name).await;
+        }
+
         if is_reliable {
             self.unload_reliable_topic(topic_name).await?;
         } else {
             self.unload_non_reliable_topic(topic_name).await?;
         }
-        self.resources
+        let handed_over = self
+            .resources
             .cluster
             .mark_topic_unload_ready(topic_name, self.broker_id)
             .await?;
+        if !handed_over {
+            warn!(
+                topic = %topic_name,
+                broker_id = %self.broker_id,
+                "unload marker changed while sealing, the topic was not handed over by this broker"
+            );
+        }
         Ok(())
+    }
+
+    /// Stop serving a topic that now belongs to another broker, without writing anything.
+    ///
+    /// No seal, no export, no cursor flush, no metadata change: this broker's view is out
+    /// of date (for example it was paused past its registration TTL and the topic failed
+    /// over). Local files are kept: they may hold the only copy of messages that were never
+    /// exported.
+    pub(crate) async fn release_local(&self, topic_name: &str) -> Result<()> {
+        if let Some(topic) = self.topic_registry.get_topic(topic_name) {
+            topic.unavailable_topic().await;
+        }
+        let topic = match self.topic_registry.remove_topic(topic_name) {
+            Some(t) => t,
+            None => {
+                // Not loaded here, but storage may still be open from an earlier lookup.
+                let _ = self.storage_factory.close_topic(topic_name).await;
+                return Ok(());
+            }
+        };
+        let (producers, consumers) = topic.close_with(false).await?;
+        for producer_id in producers {
+            self.producers.remove(&producer_id);
+        }
+        for consumer_id in consumers {
+            self.consumers.remove(&consumer_id);
+        }
+        if let Err(e) = self.storage_factory.close_topic(topic_name).await {
+            warn!(topic = %topic_name, error = %e, "closing local storage of a released topic failed");
+        }
+        warn!(
+            topic = %topic_name,
+            broker_id = %self.broker_id,
+            "released topic owned by another broker, local files kept"
+        );
+        gauge!(BROKER_TOPICS_OWNED.name).decrement(1);
+        Ok(())
+    }
+
+    /// Delete the stored data of a topic that is not loaded on this broker.
+    /// Used to finish an explicit `topic delete` addressed to this broker.
+    pub(crate) async fn delete_storage_only(&self, topic_name: &str) -> Result<()> {
+        self.delete_storage_metadata(topic_name).await
     }
 
     async fn unload_non_reliable_topic(&self, topic_name: &str) -> Result<()> {

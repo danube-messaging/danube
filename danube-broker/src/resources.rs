@@ -2,7 +2,7 @@ use crate::metadata_storage::MetadataStorage;
 use danube_raft::leadership::LeadershipHandle;
 use danube_schema::SchemaResources;
 
-mod cluster;
+pub(crate) mod cluster;
 mod namespace;
 mod security;
 mod topic;
@@ -22,6 +22,9 @@ pub(crate) static BASE_AUTH_BINDINGS_PATH: &str = "/auth/bindings";
 
 // Once new topic is created, it is posted to unassigned path in order to be alocated by Load Manager to a broker
 pub(crate) static BASE_UNASSIGNED_PATH: &str = "/cluster/unassigned";
+// Explicit topic deletions in progress: /cluster/deleting/{namespace}/{topic}.
+// Only a delete marker addressed to the owning broker lets it remove stored data.
+pub(crate) static BASE_DELETING_PATH: &str = "/cluster/deleting";
 
 // Brokers post load reports on "/cluster/load/{broker_id}"
 // Load Manager watch this path to calculate broker load rankings for the cluster

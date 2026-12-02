@@ -10,7 +10,32 @@ use crate::{
     utils::join_path,
 };
 
-use super::{BASE_REGISTER_PATH, BASE_UNASSIGNED_PATH};
+use super::{BASE_DELETING_PATH, BASE_REGISTER_PATH, BASE_UNASSIGNED_PATH};
+
+/// A new unique id for a topic move or delete marker.
+///
+/// Two markers for the same topic (for example two unloads by the same broker) must be
+/// told apart, so compare-and-swap and "is it still the same marker" checks are exact.
+pub(crate) fn new_marker_id() -> String {
+    format!("{:016x}", rand::random::<u64>())
+}
+
+/// Reason of an `/cluster/unassigned` marker, if any.
+pub(crate) fn marker_reason(marker: &Value) -> Option<&str> {
+    marker.get("reason").and_then(|r| r.as_str())
+}
+
+/// `from_broker` of a marker, if any.
+pub(crate) fn marker_from_broker(marker: &Value) -> Option<u64> {
+    marker.get("from_broker").and_then(|v| v.as_u64())
+}
+
+/// True when the marker is an unload or rebalance that has not finished sealing yet.
+/// Markers written by 0.17.1 rebalances have no `ready` field: treated as not ready.
+pub(crate) fn marker_is_pending_move(marker: &Value) -> bool {
+    matches!(marker_reason(marker), Some("unload") | Some("rebalance"))
+        && !marker.get("ready").and_then(|v| v.as_bool()).unwrap_or(false)
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct ClusterResources {
@@ -46,7 +71,9 @@ impl ClusterResources {
     }
 
     /// Mark a topic for unload by creating an unassigned entry with an unload marker.
-    /// Value format: {"reason":"unload", "from_broker": <broker_id>}
+    /// Value format: {"reason":"unload", "from_broker": <broker_id>, "ready": false, "id": ...}
+    ///
+    /// Fails if the topic already has a marker (it is being moved or assigned).
     pub(crate) async fn mark_topic_for_unload(
         &self,
         topic_name: &str,
@@ -55,24 +82,82 @@ impl ClusterResources {
         let marker = serde_json::json!({
             "reason": "unload",
             "from_broker": from_broker_id,
-            "ready": false
+            "ready": false,
+            "id": new_marker_id(),
         });
         let path = join_path(&[BASE_UNASSIGNED_PATH, topic_name]);
-        self.create(&path, marker).await
+        if self.store.compare_and_swap(&path, None, marker).await? {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "topic {} is already being moved or assigned",
+                topic_name
+            ))
+        }
     }
 
+    /// The current `/cluster/unassigned` marker of a topic, if any.
+    pub(crate) async fn get_unassigned_marker(&self, topic_name: &str) -> Option<Value> {
+        let path = join_path(&[BASE_UNASSIGNED_PATH, topic_name]);
+        self.store.get(&path, MetaOptions::None).await.ok().flatten()
+    }
+
+    /// Flip this broker's pending unload or rebalance marker to `ready: true`, keeping its
+    /// reason, target and id. Uses compare-and-swap against the exact marker read.
+    ///
+    /// Returns `Ok(false)` when the marker is no longer this broker's pending move (for
+    /// example the broker was paused and the leader already reassigned the topic). The
+    /// caller must then not hand the topic over.
     pub(crate) async fn mark_topic_unload_ready(
         &self,
         topic_name: &str,
         from_broker_id: u64,
-    ) -> Result<()> {
-        let marker = serde_json::json!({
-            "reason": "unload",
-            "from_broker": from_broker_id,
-            "ready": true
-        });
+    ) -> Result<bool> {
         let path = join_path(&[BASE_UNASSIGNED_PATH, topic_name]);
+        let current = match self.store.get(&path, MetaOptions::None).await? {
+            Some(v) => v,
+            None => return Ok(false),
+        };
+        if !marker_is_pending_move(&current) || marker_from_broker(&current) != Some(from_broker_id)
+        {
+            return Ok(false);
+        }
+        let mut ready = current.clone();
+        if let Some(obj) = ready.as_object_mut() {
+            obj.insert("ready".to_string(), Value::Bool(true));
+        }
+        Ok(self.store.compare_and_swap(&path, Some(current), ready).await?)
+    }
+
+    /// Record an explicit deletion of a topic, addressed to its owning broker.
+    ///
+    /// Written before the assignment is removed. Only the broker named in `owner` may
+    /// delete stored data for the topic; `owner: null` means the topic had no owner and
+    /// the leader cleans shared storage up later.
+    pub(crate) async fn mark_topic_deleting(
+        &self,
+        topic_name: &str,
+        owner: Option<u64>,
+    ) -> Result<()> {
+        let path = join_path(&[BASE_DELETING_PATH, topic_name]);
+        let marker = serde_json::json!({
+            "owner": owner,
+            "id": new_marker_id(),
+            "since_ms": chrono_now_ms(),
+        });
         self.create(&path, marker).await
+    }
+
+    /// The delete marker of a topic, if a deletion is in progress.
+    pub(crate) async fn get_deleting_marker(&self, topic_name: &str) -> Option<Value> {
+        let path = join_path(&[BASE_DELETING_PATH, topic_name]);
+        self.store.get(&path, MetaOptions::None).await.ok().flatten()
+    }
+
+    /// Remove the delete marker once the deletion has finished.
+    pub(crate) async fn clear_deleting_marker(&self, topic_name: &str) -> Result<()> {
+        let path = join_path(&[BASE_DELETING_PATH, topic_name]);
+        self.delete(&path).await
     }
 
     pub(crate) async fn schedule_topic_deletion(
@@ -297,6 +382,13 @@ impl ClusterResources {
         }
         out
     }
+}
+
+fn chrono_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
 }
 
 fn match_broker_for_topic_path<'a>(path: &'a str, normalized_topic: &str) -> Option<&'a str> {

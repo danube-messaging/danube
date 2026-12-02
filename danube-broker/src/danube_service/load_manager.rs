@@ -588,8 +588,11 @@ impl LoadManager {
                                     obj.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                             }
 
-                            // Handle rebalance (prefer target broker)
+                            // Handle rebalance (prefer target broker). Like an unload, wait
+                            // until the source broker has sealed the topic.
                             if reason == Some("rebalance") {
+                                unload_ready =
+                                    obj.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
                                 if let Some(from_broker) =
                                     obj.get("from_broker").and_then(|v| v.as_u64())
                                 {
@@ -907,10 +910,11 @@ impl LoadManager {
                     &topic_part, // topic
                 ]);
 
-                // Create unassigned entry with empty value to signal Load Manager for reassignment
+                // Create unassigned entry with empty value to signal Load Manager for reassignment.
+                // Never overwrite an existing marker (a move or assignment in progress).
                 if let Err(e) = self
                     .meta_store
-                    .put(&unassigned_path, serde_json::Value::Null, MetaOptions::None)
+                    .compare_and_swap(&unassigned_path, None, serde_json::Value::Null)
                     .await
                 {
                     warn!(

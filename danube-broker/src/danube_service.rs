@@ -1124,6 +1124,8 @@ fn spawn_graceful_sigterm_drain(broker_id: u64, resources: Resources) {
         for topic in topics {
             if let Err(err) = resources.cluster.mark_topic_for_unload(&topic, broker_id).await {
                 warn!(broker_id, topic = %topic, error = %err, "failed to mark topic for unload on SIGTERM");
+                // Without our marker the owner would only release the topic: keep it.
+                continue;
             }
             if let Err(err) = resources.cluster.schedule_topic_deletion(&broker_key, &topic).await {
                 warn!(broker_id, topic = %topic, error = %err, "failed to schedule topic deletion on SIGTERM");

@@ -313,7 +313,10 @@ impl Dispatcher {
 
     /// Disconnect all consumers (flushes progress for reliable dispatchers).
     /// Used by: both reliable and non-reliable.
-    pub(crate) async fn disconnect_all_consumers(&self) -> Result<()> {
+    /// Disconnect all consumers. With `persist: false` nothing is written to the
+    /// metadata store and the dispatcher stops persisting progress (topic lost to
+    /// another owner).
+    pub(crate) async fn disconnect_all_consumers(&self, persist: bool) -> Result<()> {
         match &self.handle {
             DispatcherHandle::NonReliableExclusive(state) => {
                 state.lock().await.disconnect_all();
@@ -328,7 +331,7 @@ impl Dispatcher {
                 Ok(())
             }
             DispatcherHandle::Reliable { control_tx, .. } => control_tx
-                .send(DispatcherCommand::DisconnectAllConsumers)
+                .send(DispatcherCommand::DisconnectAllConsumers { persist })
                 .await
                 .map_err(|_| anyhow!("Failed to send disconnect all command")),
         }
@@ -352,14 +355,19 @@ impl Dispatcher {
         }
     }
 
-    /// Force flush durable subscription progress.
+    /// Force flush durable subscription progress and wait until it is done.
     /// Used by: reliable only.
     pub(crate) async fn flush_progress_now(&self) -> Result<()> {
         match &self.handle {
-            DispatcherHandle::Reliable { control_tx, .. } => control_tx
-                .send(DispatcherCommand::FlushProgressNow)
-                .await
-                .map_err(|_| anyhow!("Failed to send flush progress command")),
+            DispatcherHandle::Reliable { control_tx, .. } => {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                control_tx
+                    .send(DispatcherCommand::FlushProgressNow(Some(tx)))
+                    .await
+                    .map_err(|_| anyhow!("Failed to send flush progress command"))?;
+                rx.await
+                    .map_err(|_| anyhow!("dispatcher dropped the flush reply"))
+            }
             _ => Ok(()),
         }
     }

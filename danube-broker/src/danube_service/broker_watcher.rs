@@ -1,7 +1,7 @@
 use crate::metadata_storage::MetadataStorage;
 use std::sync::Arc;
 
-use danube_core::metadata::{MetaOptions, MetadataError, MetadataStore, WatchEvent};
+use danube_core::metadata::{MetadataError, MetadataStore, WatchEvent};
 use futures::StreamExt;
 use tokio::time::{sleep, Duration};
 use tracing::{error, info, trace, warn};
@@ -162,9 +162,10 @@ async fn handle_put_event(
 
 /// Handles a Delete watch event under `/cluster/brokers/{broker_id}/...`
 ///
-/// - Cleans up local topic state when the assignment is removed.
-/// - If there is an `unassigned` marker with reason `unload`, performs a graceful unload
-///   (e.g., flush/seal without deleting durable metadata). Otherwise, deletes the local topic.
+/// - A delete marker addressed to this broker: delete the topic and its stored data.
+/// - This broker's pending `unload` or `rebalance` marker: graceful unload (seal, hand over).
+/// - Anything else: release the topic locally and write nothing (it may belong to
+///   another broker now, for example after this broker was paused past its TTL).
 /// - When broker is in `draining` mode, auto-transitions to `drained` if no local topics remain.
 async fn handle_delete_event(
     meta_store: &MetadataStorage,
@@ -187,15 +188,41 @@ async fn handle_delete_event(
     }
     let topic_name = format!("/{}/{}", parts[4], parts[5..].join("/"));
     let manager = broker_service.topic_manager.clone();
+    let cluster = &broker_service.resources.cluster;
 
-    // Determine if this Delete is part of an unload by inspecting unassigned marker
-    let unassigned_key = join_path(&[BASE_UNASSIGNED_PATH, &topic_name]);
-    let is_unload = match meta_store.get(&unassigned_key, MetaOptions::None).await {
-        Ok(Some(value)) => value.get("reason").and_then(|r| r.as_str()) == Some("unload"),
-        _ => false,
-    };
+    // Three outcomes. Only an explicit delete may remove stored data, and only the broker
+    // the delete marker names. A move hands the topic over. Anything else (for example
+    // this broker was paused and the topic failed over) releases it locally and writes
+    // nothing: another broker may already own it.
+    let delete_for_me = cluster
+        .get_deleting_marker(&topic_name)
+        .await
+        .and_then(|m| m.get("owner").and_then(|o| o.as_u64()))
+        == Some(broker_id);
+    let move_by_me = cluster
+        .get_unassigned_marker(&topic_name)
+        .await
+        .map(|m| {
+            crate::resources::cluster::marker_is_pending_move(&m)
+                && crate::resources::cluster::marker_from_broker(&m) == Some(broker_id)
+        })
+        .unwrap_or(false);
 
-    if is_unload {
+    if delete_for_me {
+        if manager.topic_registry.contains_topic(&topic_name) {
+            if let Err(err) = manager.delete_local(&topic_name).await {
+                error!(topic = %topic_name, error = %err, "Unable to delete topic");
+            }
+        }
+        // Always remove the stored data, also when the topic was not loaded here.
+        if let Err(err) = manager.delete_storage_only(&topic_name).await {
+            error!(topic = %topic_name, error = %err, "Unable to delete topic storage");
+        }
+        if let Err(err) = cluster.clear_deleting_marker(&topic_name).await {
+            warn!(topic = %topic_name, error = %err, "Unable to clear delete marker");
+        }
+        info!(topic = %topic_name, broker_id = %broker_id, "Topic deleted from broker");
+    } else if move_by_me {
         match manager.unload_topic(&topic_name).await {
             Ok(()) => info!(
                 topic = %topic_name,
@@ -206,17 +233,8 @@ async fn handle_delete_event(
                 error!(topic = %topic_name, error = %err, "Unable to unload topic")
             }
         }
-    } else {
-        match manager.delete_local(&topic_name).await {
-            Ok(_) => info!(
-                topic = %topic_name,
-                broker_id = %broker_id,
-                "Topic deleted from broker"
-            ),
-            Err(err) => {
-                error!(topic = %topic_name, error = %err, "Unable to delete topic")
-            }
-        }
+    } else if let Err(err) = manager.release_local(&topic_name).await {
+        error!(topic = %topic_name, error = %err, "Unable to release topic");
     }
 
     // Auto-transition to drained when broker is draining and has no topics left
