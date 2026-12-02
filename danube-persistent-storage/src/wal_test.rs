@@ -30,14 +30,14 @@ mod tests {
         }
     }
 
-    /// Test: Latest live-only delivers only messages appended after subscription
+    /// Test: reading from the current head delivers only messages appended after subscription
     ///
     /// Purpose
-    /// - Validate the live fast-path semantics for `StartPosition::Latest` mapped to `(current_offset, live = true)`.
+    /// - Validate the semantics of `StartPosition::Latest`, mapped to `tail_reader(current_offset)`.
     /// - Ensure that only messages appended after subscription are delivered.
     ///
     /// Flow
-    /// - Create WAL, subscribe with `current_offset` and `live = true`.
+    /// - Create WAL, subscribe with `current_offset`.
     /// - Append three messages after subscribing.
     ///
     /// Expected
@@ -50,7 +50,7 @@ mod tests {
 
         // Subscribe with Latest semantics (from now)
         let current = wal.current_offset();
-        let mut stream = wal.tail_reader(current, true).await?;
+        let mut stream = wal.tail_reader(current).await?;
 
         // Append three messages after subscription
         for i in 0..3u64 {
@@ -101,7 +101,7 @@ mod tests {
 
         // Start from within cache to force cache path
         let start = n - 100;
-        let mut stream = wal.tail_reader(start, false).await?;
+        let mut stream = wal.tail_reader(start).await?;
         let mut got_offs = Vec::new();
         while let Some(item) = timeout(Duration::from_secs(10), stream.next())
             .await
@@ -150,7 +150,7 @@ mod tests {
         }
 
         // Start from 0 to trigger Files phase, then Cache, then Live
-        let mut stream = wal.tail_reader(0, false).await?;
+        let mut stream = wal.tail_reader(0).await?;
 
         // Consume first n messages (Files + Cache)
         let mut offs = Vec::new();
@@ -226,7 +226,7 @@ mod tests {
         }
 
         // Start reader from 0 (cache path)
-        let mut stream = wal.tail_reader(0, false).await?;
+        let mut stream = wal.tail_reader(0).await?;
 
         // Append more soon after starting to read
         let wal_clone = wal.clone();
@@ -323,7 +323,7 @@ mod tests {
 
         // New reader instance
         let reader = make_wal_with_dir(&dir, None).await?;
-        let mut stream = reader.tail_reader(0, false).await?;
+        let mut stream = reader.tail_reader(0).await?;
         let mut got = Vec::new();
         while got.len() < 3 {
             let next_item = timeout(Duration::from_secs(5), stream.next())
@@ -368,7 +368,7 @@ mod tests {
         writer.shutdown().await?;
 
         let reader = make_wal_with_dir(&dir, None).await?;
-        let mut stream = reader.tail_reader(3, false).await?;
+        let mut stream = reader.tail_reader(3).await?;
         let first = timeout(Duration::from_secs(5), stream.next())
             .await
             .map_err(|_| "timeout waiting for first message")?
@@ -411,7 +411,7 @@ mod tests {
         wal.shutdown().await?;
 
         // Read from offset 0 and collect all
-        let mut stream = wal.tail_reader(0, false).await?;
+        let mut stream = wal.tail_reader(0).await?;
         let mut got: Vec<StreamMessage> = Vec::new();
         while let Some(item) = stream.next().await {
             let msg = item?;
@@ -459,7 +459,7 @@ mod tests {
         wal.shutdown().await?;
 
         // Read from offset 10 and collect next 15
-        let mut stream = wal.tail_reader(10, false).await?;
+        let mut stream = wal.tail_reader(10).await?;
         let mut got: Vec<StreamMessage> = Vec::new();
         while let Some(item) = stream.next().await {
             let msg = item?;
@@ -514,7 +514,7 @@ mod tests {
         from: u64,
         n: usize,
     ) -> Result<Vec<(u64, Vec<u8>)>, Box<dyn std::error::Error>> {
-        let mut stream = wal.tail_reader(from, false).await?;
+        let mut stream = wal.tail_reader(from).await?;
         let mut got = Vec::new();
         while got.len() < n {
             let item = timeout(Duration::from_secs(10), stream.next())

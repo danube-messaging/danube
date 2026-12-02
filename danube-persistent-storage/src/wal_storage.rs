@@ -53,15 +53,13 @@ impl WalStorage {
 
     /// Create a reader for the local WAL.
     ///
-    /// If `live` is true, returns a broadcast stream that yields new messages as they arrive.
-    /// If `live` is false, returns a stateful reader that replays from local WAL files + cache.
+    /// Returns a stateful reader: local WAL files, then cache, then live, with lag recovery.
     pub async fn create_hot_reader(
         &self,
         topic_name: &str,
         from: u64,
-        live: bool,
     ) -> Result<TopicStream, PersistentStorageError> {
-        let stream = self.wal.tail_reader(from, live).await;
+        let stream = self.wal.tail_reader(from).await;
         if stream.is_ok() {
             counter!(WAL_READER_CREATE_TOTAL.name, "topic"=> topic_name.to_string(), "mode"=> "wal_only").increment(1);
         }
@@ -112,9 +110,9 @@ impl WalStorage {
         topic_name: &str,
         start: StartPosition,
     ) -> Result<TopicStream, PersistentStorageError> {
-        let (start_offset, live) = match start {
-            StartPosition::Latest => (self.wal.current_offset(), true),
-            StartPosition::Offset(offset) => (offset, false),
+        let start_offset = match start {
+            StartPosition::Latest => self.wal.current_offset(),
+            StartPosition::Offset(offset) => offset,
         };
 
         info!(
@@ -122,7 +120,7 @@ impl WalStorage {
             start = start_offset,
             "creating reader from WAL only"
         );
-        self.create_hot_reader(topic_name, start_offset, live).await
+        self.create_hot_reader(topic_name, start_offset).await
     }
 
     pub async fn flush(&self) -> Result<(), PersistentStorageError> {

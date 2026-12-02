@@ -12,7 +12,7 @@
 /// - If Warm is NOT configured: write to WAL only.
 ///
 /// ## Read Path
-/// - `StartPosition::Latest`: bypass all tiering → WAL broadcast stream (fast path).
+/// - `StartPosition::Latest`: bypass tiering → WAL reader from the current head.
 /// - `StartPosition::Offset(n)`: stitch `cold.chain(warm).chain(hot)` based on tier boundaries.
 ///
 /// ## Supported Configurations
@@ -265,7 +265,8 @@ impl PersistentStorage for TieredStorage {
 
     /// Read path: the single orchestrator for tiered reads.
     ///
-    /// - `StartPosition::Latest`: bypass all tiering → WAL broadcast stream.
+    /// - `StartPosition::Latest`: bypass tiering → WAL reader from the current head (it
+    ///   recovers from live-channel lag, so a slow subscriber never skips offsets).
     /// - `StartPosition::Offset(n)`: stitch `cold.chain(warm).chain(hot)` based on boundaries.
     async fn create_reader(
         &self,
@@ -281,7 +282,7 @@ impl PersistentStorage for TieredStorage {
             );
             return self
                 .hot
-                .create_hot_reader(topic_name, self.hot.current_offset(), true)
+                .create_hot_reader(topic_name, self.hot.current_offset())
                 .await;
         }
 
@@ -302,10 +303,7 @@ impl PersistentStorage for TieredStorage {
                 hot_start = hot_start,
                 "creating reader from Hot Tier (WAL only)"
             );
-            return self
-                .hot
-                .create_hot_reader(topic_name, start_offset, false)
-                .await;
+            return self.hot.create_hot_reader(topic_name, start_offset).await;
         }
 
         // Determine Warm Tier boundary
@@ -382,7 +380,7 @@ impl PersistentStorage for TieredStorage {
         let hot_read_start = ranges.hot_from;
         let hot_stream = self
             .hot
-            .create_hot_reader(topic_name, hot_read_start, false)
+            .create_hot_reader(topic_name, hot_read_start)
             .await?;
 
         // --- Stitch streams: Cold → Warm → Hot ---

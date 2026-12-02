@@ -128,7 +128,15 @@ impl StatefulReader {
     ) -> Result<(), PersistentStorageError> {
         let mut next_offset = from_offset;
 
-        if from_offset < cache_start {
+        // Right after a restart the cache is empty and nothing was written since, so the
+        // checkpoint describes the files exactly. When it ends before `from_offset` (a new
+        // subscription at the head), the files hold nothing to read: skip the scan. Later
+        // writes arrive through the cache or the live channel, subscribed above.
+        let nothing_in_files = cache_start == u64::MAX
+            && checkpoint_opt
+                .as_ref()
+                .map_or(false, |c| c.last_offset < from_offset);
+        if from_offset < cache_start && !nothing_in_files {
             if let Some(ckpt) = checkpoint_opt.as_ref() {
                 let mut file_stream =
                     streaming_reader::stream_from_wal_files(ckpt, from_offset, 10 * 1024 * 1024)
@@ -400,7 +408,7 @@ mod tests {
         let wal = Wal::with_config(cfg).await.expect("wal");
 
         // Start a reader from offset 0 before appending bursts
-        let mut reader = wal.tail_reader(0, false).await.expect("reader");
+        let mut reader = wal.tail_reader(0).await.expect("reader");
 
         // Write more messages than broadcast buffer (256) and cache_capacity (4) without polling reader
         for i in 0..300u64 {
@@ -476,7 +484,7 @@ mod tests {
         for i in 0..50u64 {
             wal.append(&make_msg(i)).await.expect("append initial");
         }
-        let mut reader = wal.tail_reader(0, false).await.expect("reader");
+        let mut reader = wal.tail_reader(0).await.expect("reader");
         let mut received = Vec::with_capacity(2_000);
         for _ in 0..50 {
             let msg = tokio::time::timeout(std::time::Duration::from_secs(5), reader.next())
