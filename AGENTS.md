@@ -40,7 +40,7 @@ When asked to prepare or cut a release, follow [`docs/releasing.md`](docs/releas
 
 ## Before you commit or open a PR
 
-Run the test tiers in [`docs/testing.md`](docs/testing.md) that match your change: how to start the brokers, which suites to run and how to clean up. Tier 1 is required for every code change. Tier 2 is required for changes to broker, client, storage, schema, Raft or core. Report the commands you ran and their results. If a tier fails or you could not run it, say so instead of committing as if it passed.
+Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/testing.md`](docs/testing.md) that match your change: how to start the brokers, which suites to run and how to clean up. Tier 1 is required for every code change. Tier 2 is required for changes to broker, client, storage, schema, Raft or core. Report the commands you ran and their results. If a tier fails or you could not run it, say so instead of committing as if it passed.
 
 ## Invariants (do not break)
 
