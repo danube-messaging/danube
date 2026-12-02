@@ -498,6 +498,7 @@ jobs:
           done
 
           DRAIN_PID=$(cat temp/broker_$DRAIN_IDX.pid)
+          echo "$DRAIN_IDX" > temp/drain_idx.txt
           echo "Sending SIGTERM to follower broker $DRAIN_IDX (node=$DRAIN_NODE_ID, pid=$DRAIN_PID)..."
           kill -TERM "$DRAIN_PID"
           sleep 3
@@ -534,6 +535,17 @@ jobs:
           RUST_LOG: info,openraft::replication=off,openraft=error
         run: |
           SEED_NODES="0.0.0.0:7650,0.0.0.0:7651,0.0.0.0:7652"
+          # The drained broker may still be shutting down (up to 25s): wait for it to
+          # exit before restarting it, instead of skipping it while it is alive.
+          DRAIN_IDX=$(cat temp/drain_idx.txt)
+          START=$(date +%s)
+          while kill -0 "$(cat temp/broker_$DRAIN_IDX.pid)" 2>/dev/null; do
+            if [ $(( $(date +%s) - START )) -gt 40 ]; then
+              echo "FAIL: drained broker $DRAIN_IDX still running 40s after SIGTERM"
+              exit 1
+            fi
+            sleep 1
+          done
           for i in 0 1 2; do
             if kill -0 "$(cat temp/broker_$i.pid)" 2>/dev/null; then continue; fi
             broker_port=$((6650 + i))
@@ -546,10 +558,16 @@ jobs:
               --metrics-listen 0.0.0.0:$((9040 + i)) \
               >> temp/broker_$broker_port.log 2>&1 &
             echo $! > temp/broker_$i.pid
+            UP=""
             for attempt in $(seq 1 20); do
-              nc -z 127.0.0.1 $broker_port 2>/dev/null && break
+              if nc -z 127.0.0.1 $broker_port 2>/dev/null; then UP=1; break; fi
               sleep 3
             done
+            if [ -z "$UP" ]; then
+              echo "FAIL: broker $i did not open port $broker_port after restart"
+              tail -50 temp/broker_$broker_port.log
+              exit 1
+            fi
           done
           sleep 10
 
@@ -597,10 +615,16 @@ jobs:
             echo $! > temp/broker_$i.pid
           done
           for port in 6650 6651 6652; do
+            UP=""
             for attempt in $(seq 1 20); do
-              nc -z 127.0.0.1 $port 2>/dev/null && break
+              if nc -z 127.0.0.1 $port 2>/dev/null; then UP=1; break; fi
               sleep 3
             done
+            if [ -z "$UP" ]; then
+              echo "FAIL: port $port not open after the whole-cluster restart"
+              tail -50 temp/broker_$port.log
+              exit 1
+            fi
           done
           # Leader election, then the reconciler finishes interrupted handovers
           # (scan on gaining leadership, then every 10s).
