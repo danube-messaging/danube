@@ -12,6 +12,8 @@ Builds the `danube` binary: CLI root, node boot, broker service, dispatcher, adm
 - `src/stream_intent.rs`: intent presets → `ExpandedStreamSettings` (ADR 0007).
 - `src/admin/`: admin gRPC services (topics, cluster, desired-state `apply`, security).
 - `src/danube_service/`: load manager, broker registration/watcher, leader election, resource monitor (ADR 0010).
+- `src/danube_service/reconcile.rs`: startup reclaim of a broker's own interrupted moves, and the leader reconciler (failover delay, stuck markers, unfinished deletions).
+- `src/topic_control.rs`: topic load, unload, delete, and shutdown (`shutdown_keep_topics`).
 - `src/security/`: auth modes, auto-TLS, JWT, RBAC authz (ADR 0009).
 - `src/resources/`: typed access to metadata paths in Raft.
 
@@ -20,6 +22,7 @@ Builds the `danube` binary: CLI root, node boot, broker service, dispatcher, adm
 - Producer/consumer hot paths never write to Raft per message. Subscription progress is flushed on a debounce (`sub_progress_flush_interval`, default 5s). See ADR 0001.
 - Topic ownership is exclusive. Non-owners answer lookups with a redirect and never proxy data (ADR 0002).
 - `BrokerMode` (standalone / cluster / edge) gates behaviour: cluster-only admin calls return "not available in standalone/edge mode".
+- Topic markers under `/cluster/unassigned/` have a `reason` (`unload`, `rebalance`, `reclaim`, `assigning`, `done`, `drain_redirect`) and an `id`. Write them with `compare_and_swap`. The broker watcher deletes storage only for a delete marker addressed to it; every other loss of ownership just releases the topic.
 - Intent settings are read from `/topics/{ns}/{topic}/intent`, never re-derived from the intent name.
 - New authz checks use the narrowest resource scope (topic > namespace > cluster).
 

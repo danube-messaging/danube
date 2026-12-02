@@ -128,7 +128,7 @@ Exceptions to plan for:
 - `edge-replication-e2e.yml` has a Python MQTT step: `pip install -r scripts/edge-e2e/requirements.txt` first, or skip that step and say so.
 - The workflows use fixed ports, so run them one at a time and never next to Tier 2 or 3.
 
-- **Restart and recovery** (Raft snapshots, WAL resume, cursors, topic handover on shutdown): `standalone-restart-e2e.yml` (standalone and `cluster --single-node`: SIGTERM, SIGTERM then SIGKILL, `kill -9`, a 45s pause) and `broker-restart-e2e.yml` (3-node cluster, including a SIGTERM to every broker at once).
+- **Restart and recovery** (Raft snapshots, WAL resume, cursors, topic handover on shutdown): `standalone-restart-e2e.yml` (standalone and `cluster --single-node`: SIGTERM, SIGTERM then SIGKILL, `kill -9`, a 45s pause, delete and recreate a topic) and `broker-restart-e2e.yml` (3-node cluster, including a SIGTERM to every broker at once).
 - **Failover and topic moves:** `broker-failover-e2e.yml`, `danube-rebalance-e2e.yml` (Phase 4: reliable topics, `--force` on local storage, no data lost by unload or rebalance on shared storage), `broker-reliable-move-shared-fs-e2e.yml` (runs `reliable_topic_move_shared_fs` with `--ignored`, needs `DANUBE_BIN`).
 - **Security** (TLS, JWT, RBAC): `security-e2e.yml`. Generates certs into `./cert/` and runs `security_e2e` with `--ignored`.
 - **Write buffer and warm tier:** `write-buffer-e2e.yml`. Needs Valkey on `127.0.0.1:6379`, for example `docker run -d --name valkey -p 6379:6379 valkey/valkey:latest`. Runs `write_buffer_valkey` and `warm_tier_read` with `--ignored`.

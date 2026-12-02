@@ -29,7 +29,7 @@ Replicating the tail between brokers means building per-topic replica sets, in-s
 
 ## Why optional
 
-- The default deployment must have zero external dependencies (invariant 6 in `AGENTS.md`).
+- The default deployment must have zero external dependencies (invariant 7 in `AGENTS.md`).
 - Many deployments have durable disks (EBS, PVs) or accept a bounded loss window on disk failure.
 - Non-reliable topics (`realtime`) never touch it.
 

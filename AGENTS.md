@@ -46,12 +46,13 @@ Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/
 
 1. **Message payloads never go through Raft.** Raft holds metadata only, and per-message work must never write to it. Per-subscription progress is debounced (about 5s). See [0001](docs/decisions/0001-raft-for-metadata-only.md).
 2. **A topic has exactly one owning broker.** Clients are redirected to the owner; brokers do not forward message data to each other. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md).
-3. **The WAL is append-only.** Storage is reclaimed by whole segments, never by deleting individual messages. See [0004](docs/decisions/0004-append-only-wal-and-segment-retention.md).
-4. **No startup YAML.** Node-local settings are `danube up` flags or env vars. Cluster-wide settings live in Raft and change via `danube cluster ...` or `danube apply`. See [0006](docs/decisions/0006-zero-yaml-configuration-layers.md).
-5. **Intents expand once.** `--intent` is resolved into explicit settings when the topic is created and persisted. Never re-derive settings from the intent name later. See [0007](docs/decisions/0007-stream-intents.md).
-6. **Optional dependencies stay optional.** Valkey, object storage, Prometheus and Iceberg must never become required to run a node.
-7. **`unsafe` is forbidden** workspace-wide (`[workspace.lints]`).
-8. **CLI shape:** the clap tree lives in `danube-broker/src/cli` plus the `Args` structs in `danube-admin/src/cli`. Keep `cli::` tests green, and every command needs an `about` and examples.
+3. **Moving a topic never deletes its data.** Only an explicit `topic delete` (a delete marker under `/cluster/deleting/` addressed to the owner) removes stored messages. Topic markers carry an `id` and are written with compare-and-swap; never overwrite or delete one blindly. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md) and [0010](docs/decisions/0010-load-manager-and-voter-cap.md).
+4. **The WAL is append-only.** Storage is reclaimed by whole segments, never by deleting individual messages. See [0004](docs/decisions/0004-append-only-wal-and-segment-retention.md).
+5. **No startup YAML.** Node-local settings are `danube up` flags or env vars. Cluster-wide settings live in Raft and change via `danube cluster ...` or `danube apply`. See [0006](docs/decisions/0006-zero-yaml-configuration-layers.md).
+6. **Intents expand once.** `--intent` is resolved into explicit settings when the topic is created and persisted. Never re-derive settings from the intent name later. See [0007](docs/decisions/0007-stream-intents.md).
+7. **Optional dependencies stay optional.** Valkey, object storage, Prometheus and Iceberg must never become required to run a node.
+8. **`unsafe` is forbidden** workspace-wide (`[workspace.lints]`).
+9. **CLI shape:** the clap tree lives in `danube-broker/src/cli` plus the `Args` structs in `danube-admin/src/cli`. Keep `cli::` tests green, and every command needs an `about` and examples.
 
 ## Key decisions (index)
 
@@ -73,6 +74,8 @@ Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/
 ## Known pitfalls
 
 - A new subscription starts at the **end** of a reliable topic: start consumers before producers in tests and examples.
+- With local cluster storage, `topic unload`, `broker unload` and `broker rebalance` refuse to move reliable topics without `--force`. Tests that move topics need shared storage (`danube cluster storage shared-fs`) or `--force`.
+- Rankings live on the Raft leader. Send `broker balance` and `broker rebalance` to the leader; a follower can report stale numbers (CV 0, a broker missing).
 - `danube produce -r` only matters when the topic is auto-created. An existing topic's dispatch strategy wins; the broker only rejects a reliable producer on a non-reliable topic.
 - A `--join` node only opens its shared `--listen` port after it becomes a member, so it needs `--admin-listen` for `danube cluster node add`.
 - Every data dir records its mode in `danube-node.json`; tests must not reuse a dir across modes.

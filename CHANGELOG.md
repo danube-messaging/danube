@@ -9,6 +9,11 @@
 * `up standalone` and `up edge` handle SIGTERM: they save consumer positions and exit (as PID 1 in a container they ignored it).
 * With local cluster storage, creating a reliable topic warns that its stored messages stay on its broker if it moves. `danube topic unload`, `danube broker unload` and `danube broker rebalance` ask for `--force` before moving such topics (`--dry-run` lists them); automatic rebalancing skips them.
 * New `danube cluster load-manager --failover-delay-seconds` (default 32): how long a broker may stay unresponsive before its topics move.
+* A topic deleted and created again with the same name now delivers new messages to an existing subscription name (the deleted topic's consumer positions were written back).
+* Shared storage: a broker that gets a topic back after another broker served it continues after the shared history, instead of resuming its older local WAL and mixing two histories. The old WAL is kept aside.
+* A restarting broker confirms a topic deletion through Raft before deleting stored data, so a stale local copy of the metadata cannot delete a topic. Deleting a topic that has no owner is cleaned up at once.
+* `danube broker rebalance` asks for `--force` only when it would move something and a reliable topic on local storage could be picked (blacklisted topics do not count).
+* After a leader change, new topics are no longer all placed on the leader until load reports arrive.
 
 <!-- v0.17.1 START -->
 ## v0.17.1 - 2026-11-27
