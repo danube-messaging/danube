@@ -80,7 +80,37 @@ Same as the `pull-request-tests.yml` workflow. The tests in `danube-broker/tests
    pgrep -a danube && pkill -9 -x danube    # see the note below
    ```
 
-- `make brokers-clean` sends SIGTERM to all brokers at once. The last one runs its graceful drain without Raft quorum and can hang, so force-kill whatever is still running.
+- `make brokers-clean` sends SIGTERM to all brokers at once. As of 0.18.0, a broker running without Raft quorum exits within 25s (or immediately on a second SIGTERM), so `pkill -9 -x danube` is only a safety fallback for fast cleanup.
+
+For coding agents running commands in isolated shell sessions (where background processes started by `make brokers` exit when that command returns), start the cluster, run the tests, and clean up inside a single command with a bounded port wait:
+
+```bash
+bash -e -c '
+cleanup() {
+  make brokers-clean >/dev/null 2>&1 || true
+  sleep 1
+  pkill -9 -x danube 2>/dev/null || true
+}
+trap cleanup EXIT
+
+make brokers-clean && make brokers
+for port in 6650 6651 6652; do
+  READY=""
+  for attempt in $(seq 1 30); do
+    if nc -z 127.0.0.1 "$port" 2>/dev/null; then READY=1; break; fi
+    sleep 2
+  done
+  if [ -z "$READY" ]; then
+    echo "TIMEOUT waiting for port $port"
+    tail -n 30 temp/broker_*.log || true
+    exit 1
+  fi
+done
+
+make cluster-status
+cargo test --release -p danube-broker --tests -- --test-threads=1
+'
+```
 
 - Broker logs are in `temp/broker_6650.log`, `temp/broker_6651.log` and `temp/broker_6652.log`. Read them when a test fails.
 - Consumers must start before producers in tests: a new subscription starts at the end of a reliable topic.
@@ -98,7 +128,12 @@ mkdir -p temp
   --data-dir ./danube-data/cli-1 \
   > temp/cli_broker.log 2>&1 &
 echo $! > temp/cli_broker.pid
-until nc -z 127.0.0.1 6650; do sleep 2; done
+READY=""
+for attempt in $(seq 1 30); do
+  if nc -z 127.0.0.1 6650 2>/dev/null; then READY=1; break; fi
+  sleep 2
+done
+[ -n "$READY" ] || { tail -n 50 temp/cli_broker.log; exit 1; }
 
 DANUBE_ENDPOINT=http://127.0.0.1:6650 \
 DANUBE_BROKER_ENDPOINT=http://127.0.0.1:6650 \
@@ -107,6 +142,8 @@ DANUBE_BROKER_ENDPOINT=http://127.0.0.1:6650 \
 kill $(cat temp/cli_broker.pid)
 rm -rf ./danube-data/cli-1
 ```
+
+- If running commands in isolated agent shell sessions, wrap startup, `cargo test`, and cleanup (via `trap`) in a single command so the broker stays alive during the tests.
 
 - Stop brokers by PID, not with `pkill -f "<command line>"`: that pattern also matches the shell running your script and kills it.
 
@@ -141,7 +178,7 @@ Exceptions to plan for:
 ```bash
 pkill -x danube || true       # SIGTERM every broker
 sleep 5
-pkill -9 -x danube || true    # a broker stuck in its drain (no quorum) needs SIGKILL
+pkill -9 -x danube || true    # force-stop any broker still finishing its 25s drain
 pgrep -a danube               # should print nothing
 make data-clean               # removes ./danube-data/broker-*
 ```

@@ -2,22 +2,20 @@
 
 How to cut a new Danube release. Follow the steps in order. All release work happens directly on `main`: do not create a branch or a PR for it.
 
-The user decides, the agent proposes. Stop and wait for the user's answer at each of these points:
+The user decides, the agent proposes. Group approvals into three checkpoints so every irreversible step stays user-controlled without extra round-trips:
 
-- **The version** (step 0): propose one, the user picks.
-- **Pushing to `main`** (steps 2 and 5).
-- **Publishing to crates.io** (step 3): it cannot be undone.
-- **The CHANGELOG section** (step 4): show the full section, the user reviews it before it is committed.
-- **Tagging** (step 6): it starts the public release.
+- **Checkpoint 1 (step 0):** Propose the version based on commits since the last tag (skip this pause if the user already specified the version in their request).
+- **Checkpoint 2 (after local step 2 commit):** Ask for approval to push `prepare release vX.Y.Z` to `main` (step 2) and publish `danube-core` then `danube-client` to crates.io (step 3; publishing cannot be undone).
+- **Checkpoint 3 (after step 4 curation):** Show the complete new section in `CHANGELOG.md` and ask for approval of the text, pushing to `main` (step 5), and tagging `vX.Y.Z` (step 6; starts the public release).
 
 ```bash
 # Example: release v0.17.1
 sed -i 's/0\.17\.0/0.17.1/' */Cargo.toml          # 1. bump versions (check the diff)
 git commit -am "prepare release v0.17.1"           # 2. commit (cargo publish needs it)
-git push origin main                               #    and usually push
-(cd danube-core && cargo publish)                  # 3. publish core first
-(cd danube-client && cargo publish)                #    then the client
-./scripts/prepare-changelog.sh v0.17.1             # 4. generate, curate, user reviews, commit
+git push origin main                               #    push after Checkpoint 2 approval
+cargo publish --manifest-path danube-core/Cargo.toml    # 3. publish core first
+cargo publish --manifest-path danube-client/Cargo.toml  #    then the client
+./scripts/prepare-changelog.sh v0.17.1             # 4. generate, curate, review at Checkpoint 3, commit
 git push origin main                               # 5. push
 git tag v0.17.1 && git push origin v0.17.1         # 6. tag: starts release.yml
 ```
@@ -39,9 +37,9 @@ git status --short                 # must be empty
 git log --oneline $(git tag --sort=-v:refname | head -1)..HEAD   # what goes into the release
 ```
 
-- Run the test tiers from [`testing.md`](testing.md): Tier 1 always, Tier 2 for any code change since the last tag.
+- Run the test tiers from [`testing.md`](testing.md): Tier 1 always, Tier 2 for any code change since the last tag, and Tier 3 when `danube-admin` or admin protos changed.
 - Do not start a release on a red `main`.
-- Propose the version (see above) and wait for the user to confirm it.
+- Propose the version (see above) and wait for the user to confirm it, unless they already specified it in their request.
 
 ## Step 1: bump the version in every crate
 
@@ -57,12 +55,12 @@ Every crate carries the version on line 3 of its `Cargo.toml`:
 danube-core = {path = "../danube-core", version = "0.17.1"}
 ```
 
-Check that nothing was missed or changed by accident:
+Check that nothing was missed or changed by accident (scope `grep` to `*/Cargo.toml` so old crates under `target/package/` do not match):
 
 ```bash
-grep -rn --include=Cargo.toml '0\.17\.0' .        # old version: no hits left
-grep -rn --include=Cargo.toml '0\.17\.1' .        # new version: 10 hits (9 crates + the client pin)
-cargo build                                        # refreshes the local Cargo.lock
+grep -rn '0\.17\.0' */Cargo.toml                   # old version: no hits left
+grep -rn '0\.17\.1' */Cargo.toml                   # new version: 10 hits (9 crates + the client pin)
+cargo build                                        # refreshes the local Cargo.lock (git-ignored)
 ```
 
 Other files that mention a version (`README.md`, `agent_bench/`) refer to the agent bench report of a past release. Leave them alone (see "Not part of the release yet" at the end).
@@ -75,20 +73,17 @@ git commit -m "prepare release v0.17.1"
 git push origin main               # ask first
 ```
 
-`cargo publish` refuses to run while a crate's `Cargo.toml` has uncommitted changes, so the bump is committed before publishing. The user usually pushes it at this point too; ask before pushing.
+`cargo publish` refuses to run while a crate's `Cargo.toml` has uncommitted changes, so the bump is committed before publishing. `Cargo.lock` is git-ignored, so only `*/Cargo.toml` needs to be staged. Ask at Checkpoint 2 before pushing and publishing.
 
 ## Step 3: publish the crates to crates.io
 
-Only `danube-core` and `danube-client` are published. Core goes first because the client depends on the published version of core.
+Only `danube-core` and `danube-client` are published. Core goes first because the client depends on the published version of core. Use `--manifest-path` so commands do not rely on `cd` state:
 
 ```bash
-cd danube-core
-cargo publish --dry-run            # packages and builds, uploads nothing
-cargo publish
-cd ../danube-client
-cargo publish --dry-run
-cargo publish
-cd ..
+cargo publish --dry-run --manifest-path danube-core/Cargo.toml     # packages and builds, uploads nothing
+cargo publish --manifest-path danube-core/Cargo.toml
+cargo publish --dry-run --manifest-path danube-client/Cargo.toml
+cargo publish --manifest-path danube-client/Cargo.toml
 ```
 
 - **Publishing cannot be undone.** A version can only be yanked, never replaced. Ask before running `cargo publish`.
@@ -115,7 +110,7 @@ cd ..
 
 2. **Keep the markers exactly as generated.** `release.yml` copies everything between `<!-- vX.Y.Z START -->` and `<!-- vX.Y.Z END -->` into the GitHub release notes, and fails the release if the block is missing or empty. The tag must match the markers.
 
-3. If there is an `## Unreleased` section (written during development), delete it. Use what it says as input for the curated highlights in the new section, rewritten for this release. Nothing may stay above the new `START` marker.
+3. `./scripts/prepare-changelog.sh` prepends the new section at line 1, which pushes any existing `## Unreleased` section below `<!-- vX.Y.Z END -->` (between the new section and the previous release). Use what `## Unreleased` says as input for the curated highlights, then delete the `## Unreleased` block completely. Nothing may stay above the new `START` marker, and no `Unreleased` text may stay between `END` and the previous release.
 
 4. Curate the section for a public audience. Readers are users who do not know Danube's internals:
 
@@ -127,7 +122,11 @@ cd ..
    - Keep the generated `### What's Changed` commit list at the end of the section.
    - Follow the writing style in `AGENTS.md`: short sentences, lists, no em dashes.
 
-5. Show the user the complete new section, from `<!-- v0.17.1 START -->` to `<!-- v0.17.1 END -->`, and wait for approval. Apply their changes and show it again until they approve. Do not commit before that.
+5. Verify `release.yml` can extract the block, then show the user the complete new section from `<!-- v0.17.1 START -->` to `<!-- v0.17.1 END -->` and wait for approval (Checkpoint 3). Apply their changes and show it again until they approve. Do not commit before that.
+
+   ```bash
+   sed -n '/<!-- v0.17.1 START -->/,/<!-- v0.17.1 END -->/p' CHANGELOG.md | head -n 5
+   ```
 
 6. Commit:
 
@@ -180,7 +179,7 @@ Report right after pushing the tag, using this template. Fill in every line; wri
 - **Release CI:** started, follow it at https://github.com/danube-messaging/danube/actions/workflows/release.yml
 - **When CI is done:** release page https://github.com/danube-messaging/danube/releases/tag/vX.Y.Z (3 archives + checksums.txt) and image ghcr.io/danube-messaging/danube:vX.Y.Z
 - **Highlights:** <2 or 3 bullets from the CHANGELOG>
-- **Follow-ups:** <anything left to do, or "none">
+- **Follow-ups:** <open issues from the CHANGELOG to close once CI is done, or "none">
 ```
 
 ## Not part of the release yet
