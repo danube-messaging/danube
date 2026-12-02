@@ -311,6 +311,23 @@ impl TopicManager {
             topic.unavailable_topic().await;
         }
 
+        // Remove from the registry (single source of truth) to prevent new operations, and
+        // disconnect producers and consumers WITHOUT persisting progress. A persisting close
+        // (or a dispatcher heartbeat) would write the cursors back after they are deleted
+        // below, and a topic recreated with the same subscription would resume from the
+        // deleted topic's offset.
+        let topic = self
+            .topic_registry
+            .remove_topic(topic_name)
+            .ok_or_else(|| anyhow!("Failed to remove topic from registry"))?;
+        let (producers, consumers) = topic.close_with(false).await?;
+        for producer_id in producers {
+            self.producers.remove(&producer_id);
+        }
+        for consumer_id in consumers {
+            self.consumers.remove(&consumer_id);
+        }
+
         // If reliable, ensure persistent storage is sealed and storage metadata removed
         let is_reliable = self
             .resources
@@ -345,14 +362,20 @@ impl TopicManager {
             let tp = danube_core::topic_path::TopicPath::parse(topic_name)
                 .map_err(|e| anyhow!("invalid topic path: {}", e))?;
             let ns = tp.namespace();
-            let topic = tp.topic();
+            let topic_short = tp.topic();
             for sub in subs {
-                let cursor_path =
-                    join_path(&[BASE_TOPICS_PATH, ns, topic, "subscriptions", &sub, "cursor"]);
+                let cursor_path = join_path(&[
+                    BASE_TOPICS_PATH,
+                    ns,
+                    topic_short,
+                    "subscriptions",
+                    &sub,
+                    "cursor",
+                ]);
                 if let Err(e) = self.resources.topic.delete(&cursor_path).await {
                     warn!(
                         namespace = %ns,
-                        topic = %topic,
+                        topic = %topic_short,
                         subscription = %sub,
                         path = %cursor_path,
                         error = %e,
@@ -360,22 +383,6 @@ impl TopicManager {
                     );
                 }
             }
-        }
-
-        // Remove from the registry (single source of truth) to prevent new operations
-        let topic = self
-            .topic_registry
-            .remove_topic(topic_name)
-            .ok_or_else(|| anyhow!("Failed to remove topic from registry"))?;
-
-        // Disconnect all attached producers/consumers and clean indices
-        let (producers, consumers) = topic.close().await?;
-
-        for producer_id in producers {
-            self.producers.remove(&producer_id);
-        }
-        for consumer_id in consumers {
-            self.consumers.remove(&consumer_id);
         }
 
         gauge!(BROKER_TOPICS_OWNED.name).decrement(1);
