@@ -97,7 +97,7 @@ fn schema_registry_lifecycle() {
 
     assert!(register_output.status.success());
     let register_stdout = String::from_utf8(register_output.stdout).unwrap();
-    
+
     // Extract schema_id from output (format: "Schema ID: <number>")
     let schema_id: u64 = register_stdout
         .lines()
@@ -105,7 +105,7 @@ fn schema_registry_lifecycle() {
         .and_then(|line| line.split("Schema ID:").nth(1))
         .and_then(|s| s.trim().parse().ok())
         .expect("Failed to parse schema_id from register output");
-    
+
     // Verify version is 1 (first version)
     assert!(register_stdout.contains("Version: 1"));
 
@@ -126,7 +126,10 @@ fn schema_registry_lifecycle() {
         .assert()
         .success()
         .stdout(predicates::str::contains(schema_subject))
-        .stdout(predicates::str::contains(&format!("\"schema_id\": {}", schema_id)));
+        .stdout(predicates::str::contains(&format!(
+            "\"schema_id\": {}",
+            schema_id
+        )));
 
     // ============================================================================
     // STEP 3: List all versions for the schema subject

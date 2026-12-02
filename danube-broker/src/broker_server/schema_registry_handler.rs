@@ -10,10 +10,10 @@ use danube_core::proto::danube_schema::{
     CheckCompatibilityResponse, ConfigureTopicSchemaRequest, ConfigureTopicSchemaResponse,
     DeleteSchemaVersionRequest, DeleteSchemaVersionResponse, GetLatestSchemaRequest,
     GetSchemaRequest, GetSchemaResponse, GetTopicSchemaConfigRequest, GetTopicSchemaConfigResponse,
-    ListVersionsRequest, ListVersionsResponse, RegisterSchemaRequest, RegisterSchemaResponse,
-    SchemaVersionInfo, SetCompatibilityModeRequest, SetCompatibilityModeResponse,
-    UpdateTopicValidationPolicyRequest, UpdateTopicValidationPolicyResponse,
-    ListSubjectsRequest, ListSubjectsResponse, SubjectSummary,
+    ListSubjectsRequest, ListSubjectsResponse, ListVersionsRequest, ListVersionsResponse,
+    RegisterSchemaRequest, RegisterSchemaResponse, SchemaVersionInfo, SetCompatibilityModeRequest,
+    SetCompatibilityModeResponse, SubjectSummary, UpdateTopicValidationPolicyRequest,
+    UpdateTopicValidationPolicyResponse,
 };
 use danube_schema::{SchemaRegistry, SchemaResources, ValidationPolicy};
 use std::sync::Arc;
@@ -623,14 +623,10 @@ impl SchemaRegistryTrait for SchemaRegistryService {
 
         info!("listing schema subjects");
 
-        let subjects = self
-            .registry
-            .list_subjects()
-            .await
-            .map_err(|e| {
-                error!(error = %e, "failed to list subjects");
-                Status::internal(format!("Failed to list subjects: {}", e))
-            })?;
+        let subjects = self.registry.list_subjects().await.map_err(|e| {
+            error!(error = %e, "failed to list subjects");
+            Status::internal(format!("Failed to list subjects: {}", e))
+        })?;
 
         let mut subject_summaries = Vec::new();
         for subject in subjects {
@@ -659,4 +655,3 @@ impl SchemaRegistryTrait for SchemaRegistryService {
         }))
     }
 }
-

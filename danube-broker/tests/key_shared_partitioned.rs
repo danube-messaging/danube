@@ -199,10 +199,7 @@ async fn key_shared_partitioned_multi_consumer_affinity() -> Result<()> {
     }
 
     // Distribution: at least 2 consumers should have received messages
-    let all_consumers: HashSet<&String> = key_to_consumer
-        .values()
-        .flat_map(|s| s.iter())
-        .collect();
+    let all_consumers: HashSet<&String> = key_to_consumer.values().flat_map(|s| s.iter()).collect();
     assert!(
         all_consumers.len() >= 2,
         "should distribute across consumers, got {:?}",

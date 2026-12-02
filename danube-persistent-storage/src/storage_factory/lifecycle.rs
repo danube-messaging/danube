@@ -1,10 +1,10 @@
 use super::{normalize_topic_path, CommitInfo, SealInfo, StorageFactory, StorageFactoryConfig};
 use crate::durable_history_reader::DurableHistoryReader;
-use crate::tiered_storage::TieredStorage;
-use crate::valkey::stream_reader::ValkeyStreamReader;
 use crate::durable_store::DurableStore;
 use crate::metadata::{StorageMetadata, StorageStateSealed};
 use crate::object_store_backend::ObjStoreDurable;
+use crate::tiered_storage::TieredStorage;
+use crate::valkey::stream_reader::ValkeyStreamReader;
 use crate::valkey::ValkeyClient;
 use crate::wal::deleter::{Deleter, DeleterConfig};
 use crate::wal_storage::WalStorage;
@@ -51,7 +51,8 @@ impl StorageFactory {
     }
 
     pub(super) fn local_broker_id(&self) -> u64 {
-        self.local_broker_id.load(std::sync::atomic::Ordering::Relaxed)
+        self.local_broker_id
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// True when sealed segments go to shared storage (shared filesystem or object store),
@@ -69,7 +70,10 @@ impl StorageFactory {
     }
 
     pub fn current_deleter_config(&self) -> Option<DeleterConfig> {
-        self.deleter_cfg.read().expect("deleter config lock").clone()
+        self.deleter_cfg
+            .read()
+            .expect("deleter config lock")
+            .clone()
     }
 
     pub fn current_write_buffer_config(&self) -> Option<crate::valkey::config::WriteBufferConfig> {
@@ -98,9 +102,7 @@ impl StorageFactory {
 
     /// Switch cluster storage mode back to local filesystem (no durable backend).
     pub fn configure_local_storage(&self, force: bool) -> Result<(), PersistentStorageError> {
-        if self.current_durable_store().is_some()
-            && !self.cloud_tiered_topics.is_empty()
-            && !force
+        if self.current_durable_store().is_some() && !self.cloud_tiered_topics.is_empty() && !force
         {
             return Err(PersistentStorageError::Other(
                 "cannot switch to local storage while cloud-tiered topics exist without force=true"
@@ -131,9 +133,7 @@ impl StorageFactory {
             ));
         }
 
-        if self.current_durable_store().is_some()
-            && !self.cloud_tiered_topics.is_empty()
-            && !force
+        if self.current_durable_store().is_some() && !self.cloud_tiered_topics.is_empty() && !force
         {
             return Err(PersistentStorageError::Other(
                 "cannot change shared_fs storage while cloud-tiered topics exist without force=true"
@@ -141,10 +141,11 @@ impl StorageFactory {
             ));
         }
 
-        let new_store =
-            ObjStoreDurable::from_backend(crate::object_store_backend::BackendConfig::Filesystem {
+        let new_store = ObjStoreDurable::from_backend(
+            crate::object_store_backend::BackendConfig::Filesystem {
                 root: cfg.root.clone(),
-            })?;
+            },
+        )?;
         {
             let mut store_guard = self.durable_store.write().expect("durable store lock");
             *store_guard = Some(Arc::new(new_store));
@@ -215,9 +216,7 @@ impl StorageFactory {
     ) -> Result<(), PersistentStorageError> {
         crate::probe_object_store(&cfg).await?;
 
-        if self.current_durable_store().is_some()
-            && !self.cloud_tiered_topics.is_empty()
-            && !force
+        if self.current_durable_store().is_some() && !self.cloud_tiered_topics.is_empty() && !force
         {
             return Err(PersistentStorageError::Other(
                 "cannot change or detach object store while cloud-tiered topics exist without force=true"
@@ -405,7 +404,10 @@ impl StorageFactory {
         Ok(descriptors
             .into_iter()
             .filter(|d| d.completed)
-            .map(|d| d.max_valid_offset.map_or(d.end_offset, |m| d.end_offset.min(m)))
+            .map(|d| {
+                d.max_valid_offset
+                    .map_or(d.end_offset, |m| d.end_offset.min(m))
+            })
             .max())
     }
 
@@ -413,12 +415,17 @@ impl StorageFactory {
     /// durable segment export is enabled for that topic.
     pub async fn flush_topic(&self, topic_name: &str) -> Result<(), PersistentStorageError> {
         let topic_path = normalize_topic_path(topic_name);
-        if let Some(wal) = self.topics.get(&topic_path).map(|entry| entry.value().clone()) {
+        if let Some(wal) = self
+            .topics
+            .get(&topic_path)
+            .map(|entry| entry.value().clone())
+        {
             wal.flush().await?;
             if self.should_start_background_export()
                 || self.cloud_tiered_topics.contains(&topic_path)
             {
-                self.cut_and_export_topic_segments(&topic_path, &wal).await?;
+                self.cut_and_export_topic_segments(&topic_path, &wal)
+                    .await?;
             }
         }
         Ok(())
@@ -542,9 +549,7 @@ impl StorageFactory {
         self.spawn_segment_exporter_if_needed(&topic_path, &topic_wal, durable_store.is_some());
 
         if self.should_run_retention_deleter() && !self.deleters.contains_key(&topic_path) {
-            if let (Some(_dir), Some(cfg)) =
-                (resolved_dir.clone(), self.current_deleter_config())
-            {
+            if let (Some(_dir), Some(cfg)) = (resolved_dir.clone(), self.current_deleter_config()) {
                 let store = ckpt_store.clone().ok_or_else(|| {
                     PersistentStorageError::Other(
                         "retention deleter requires wal.dir for checkpoint state".to_string(),

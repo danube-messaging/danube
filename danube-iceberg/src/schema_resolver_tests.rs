@@ -188,7 +188,11 @@ fn avro_schema_nullable_union() {
     let (names, types) = avro_schema_to_arrow_fields(schema).unwrap();
     assert_eq!(names, vec!["name", "value"]);
     assert_eq!(types[0], DataType::Utf8);
-    assert_eq!(types[1], DataType::Float64, "union [null, double] → Float64");
+    assert_eq!(
+        types[1],
+        DataType::Float64,
+        "union [null, double] → Float64"
+    );
 }
 
 /// Verifies that an Avro nested record (a record field whose type is itself

@@ -57,10 +57,7 @@ polling:
     assert_eq!(config.storage.backend, "s3");
     assert_eq!(config.storage.root, "s3://my-bucket/danube");
     assert_eq!(config.storage.output_prefix, "iceberg");
-    assert_eq!(
-        config.storage.options.get("region").unwrap(),
-        "us-east-1"
-    );
+    assert_eq!(config.storage.options.get("region").unwrap(), "us-east-1");
     assert_eq!(config.topics.len(), 2);
     assert_eq!(config.topics[0].namespace, "default");
     assert_eq!(config.topics[0].topic, "sensor-data");

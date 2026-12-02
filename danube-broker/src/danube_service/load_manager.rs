@@ -655,7 +655,10 @@ impl LoadManager {
         }
         let from = crate::resources::cluster::marker_from_broker(&current);
         let to = current.get("to_broker").and_then(|v| v.as_u64());
-        let ready = current.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+        let ready = current
+            .get("ready")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let registered = self.registered_brokers().await;
         let mut active = Vec::new();
         for b in &registered {
@@ -841,7 +844,11 @@ impl LoadManager {
                 }
             }
             if let Some(load_report) = brokers_usage.get_mut(&broker_id) {
-                if !load_report.topics.iter().any(|t| t.topic_name == topic_name) {
+                if !load_report
+                    .topics
+                    .iter()
+                    .any(|t| t.topic_name == topic_name)
+                {
                     load_report.topics.push(TopicLoad {
                         topic_name: topic_name.to_string(),
                         message_rate: 0,
@@ -1023,7 +1030,7 @@ impl LoadManager {
                 let topic_part = parts[5..].join("/");
                 let unassigned_path = join_path(&[
                     BASE_UNASSIGNED_PATH,
-                    &parts[4], // namespace
+                    &parts[4],   // namespace
                     &topic_part, // topic
                 ]);
 

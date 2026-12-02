@@ -167,7 +167,9 @@ impl Producer {
         loop {
             let send_result = {
                 let mut producers = self.producers.lock().await;
-                producers[partition].send(&data, attributes.as_ref(), None).await
+                producers[partition]
+                    .send(&data, attributes.as_ref(), None)
+                    .await
             };
 
             match send_result {

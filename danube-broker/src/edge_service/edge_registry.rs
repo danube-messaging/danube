@@ -63,11 +63,7 @@ impl<S: MetadataStore> EdgeRegistry<S> {
     }
 
     /// Store or update the edge state in Raft.
-    pub(crate) async fn store_edge_state(
-        &self,
-        edge_name: &str,
-        state: &EdgeState,
-    ) -> Result<()> {
+    pub(crate) async fn store_edge_state(&self, edge_name: &str, state: &EdgeState) -> Result<()> {
         let key = Self::edge_key(edge_name);
         let value = serde_json::to_value(state)
             .map_err(|e| anyhow!("failed to serialize edge state: {}", e))?;

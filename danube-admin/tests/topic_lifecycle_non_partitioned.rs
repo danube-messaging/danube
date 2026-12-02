@@ -14,14 +14,20 @@ fn topic_lifecycle_non_partitioned() {
 
     // create topic non-reliable
     let mut cmd = cli();
-    cmd.args(["topic", "create", &topic, "--dispatch-strategy", "non_reliable"])
-        .assert()
-        .success();
+    cmd.args([
+        "topic",
+        "create",
+        &topic,
+        "--dispatch-strategy",
+        "non_reliable",
+    ])
+    .assert()
+    .success();
 
     // assert it appears in namespace list (parse JSON for robustness)
     let mut list = cli();
     let out = list
-        .args(["topic", "list", "--namespace", &ns, "--output", "json"]) 
+        .args(["topic", "list", "--namespace", &ns, "--output", "json"])
         .output()
         .expect("run topic list");
     assert!(out.status.success());
@@ -29,10 +35,17 @@ fn topic_lifecycle_non_partitioned() {
     let arr: Vec<serde_json::Value> = serde_json::from_str(&body).expect("valid JSON array");
     let names: Vec<String> = arr
         .iter()
-        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .filter_map(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .map(|s| s.to_string())
+        })
         .collect();
     let expected = format!("/{}", list_name);
-    assert!(names.iter().any(|t| t == &expected), "missing {expected} in {names:?}");
+    assert!(
+        names.iter().any(|t| t == &expected),
+        "missing {expected} in {names:?}"
+    );
 
     // describe topic (json path contains schema fields)
     let mut describe = cli();
@@ -44,14 +57,19 @@ fn topic_lifecycle_non_partitioned() {
 
     // subscriptions should be an array (we only assert success here)
     let mut subs = cli();
-    subs.args(["topic", "subscription", "list", &topic, "--output", "json"]).assert().success();
+    subs.args(["topic", "subscription", "list", &topic, "--output", "json"])
+        .assert()
+        .success();
 
     // delete and verify removal
     let mut delete_cmd = cli();
-    delete_cmd.args(["topic", "delete", &topic]).assert().success();
+    delete_cmd
+        .args(["topic", "delete", &topic])
+        .assert()
+        .success();
     let mut list2 = cli();
     let out2 = list2
-        .args(["topic", "list", "--namespace", &ns, "--output", "json"]) 
+        .args(["topic", "list", "--namespace", &ns, "--output", "json"])
         .output()
         .expect("run topic list after delete");
     assert!(out2.status.success());
@@ -59,9 +77,16 @@ fn topic_lifecycle_non_partitioned() {
     let arr2: Vec<serde_json::Value> = serde_json::from_str(&body2).expect("valid JSON array");
     let names2: Vec<String> = arr2
         .iter()
-        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(|s| s.to_string()))
+        .filter_map(|v| {
+            v.get("name")
+                .and_then(|n| n.as_str())
+                .map(|s| s.to_string())
+        })
         .collect();
-    assert!(!names2.iter().any(|t| t == &expected), "{expected} still present: {names2:?}");
+    assert!(
+        !names2.iter().any(|t| t == &expected),
+        "{expected} still present: {names2:?}"
+    );
 
     // teardown
     delete_ns(&ns);

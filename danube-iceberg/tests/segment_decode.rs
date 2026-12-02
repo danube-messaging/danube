@@ -32,8 +32,7 @@
 mod common;
 
 use common::{
-    build_local_storage, build_segment_from_messages, make_test_message,
-    write_segment_to_storage,
+    build_local_storage, build_segment_from_messages, make_test_message, write_segment_to_storage,
 };
 use danube_persistent_storage::frames::decode_next_frame;
 use object_store::ObjectStoreExt;
@@ -154,7 +153,10 @@ async fn decode_truncated_segment() {
         }
     }
 
-    assert_eq!(count, 4, "should decode 4 of 5 messages (last one truncated)");
+    assert_eq!(
+        count, 4,
+        "should decode 4 of 5 messages (last one truncated)"
+    );
 }
 
 /// Simulates storage corruption by manually crafting a frame with an invalid
@@ -235,8 +237,13 @@ async fn read_segment_from_local_storage() {
     let segment_data = build_segment_from_messages(&messages);
 
     // Write it to the expected path
-    write_segment_to_storage(&storage, "default/test-topic", "seg-0000000000", &segment_data)
-        .await;
+    write_segment_to_storage(
+        &storage,
+        "default/test-topic",
+        "seg-0000000000",
+        &segment_data,
+    )
+    .await;
 
     // Read it back using the segment reader path directly via object_store
     let path = storage.path("storage/topics/default/test-topic/segments/seg-0000000000");
@@ -264,9 +271,6 @@ async fn read_segment_from_local_storage() {
     assert_eq!(decoded.len(), 5);
     for (i, (offset, msg)) in decoded.iter().enumerate() {
         assert_eq!(*offset, i as u64);
-        assert_eq!(
-            msg.payload.as_ref(),
-            format!("msg-{}", i).as_bytes()
-        );
+        assert_eq!(msg.payload.as_ref(), format!("msg-{}", i).as_bytes());
     }
 }

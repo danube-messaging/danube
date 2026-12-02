@@ -222,12 +222,7 @@ async fn test_retention_multi_topic_independence() {
         metadata.clone(),
         cfg.clone(),
     ));
-    let del_b = std::sync::Arc::new(Deleter::new(
-        "ns/b".into(),
-        store_b.clone(),
-        metadata,
-        cfg,
-    ));
+    let del_b = std::sync::Arc::new(Deleter::new("ns/b".into(), store_b.clone(), metadata, cfg));
     let cancel_a = CancellationToken::new();
     let cancel_b = CancellationToken::new();
     let ha = del_a.clone().start_with_cancel(cancel_a.clone());

@@ -246,10 +246,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
-                        let dispatcher = Dispatcher::reliable_exclusive(
-                            engine,
-                            replicator.clone(),
-                        );
+                        let dispatcher = Dispatcher::reliable_exclusive(engine, replicator.clone());
                         dispatcher.ready().await;
                         dispatcher
                     }
@@ -272,10 +269,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
-                        let dispatcher = Dispatcher::reliable_shared(
-                            engine,
-                            replicator.clone(),
-                        );
+                        let dispatcher = Dispatcher::reliable_shared(engine, replicator.clone());
                         dispatcher.ready().await;
                         dispatcher
                     }
@@ -298,10 +292,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
-                        let dispatcher = Dispatcher::reliable_exclusive(
-                            engine,
-                            replicator.clone(),
-                        );
+                        let dispatcher = Dispatcher::reliable_exclusive(engine, replicator.clone());
                         dispatcher
                     }
 
@@ -323,10 +314,8 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
-                        let dispatcher = Dispatcher::reliable_key_shared(
-                            engine,
-                            replicator.clone(),
-                        );
+                        let dispatcher =
+                            Dispatcher::reliable_key_shared(engine, replicator.clone());
                         dispatcher.ready().await;
                         dispatcher
                     }

@@ -79,7 +79,8 @@ pub const DURABLE_HISTORY_TO_HOT_TOTAL: Metric = Metric {
 
 pub const DURABLE_HISTORY_SEGMENTS_READ_TOTAL: Metric = Metric {
     name: "danube_durable_history_segments_read_total",
-    description: "Total number of durable history segments opened for reading (per topic, provider)",
+    description:
+        "Total number of durable history segments opened for reading (per topic, provider)",
 };
 
 pub const DURABLE_HISTORY_READ_BYTES_TOTAL: Metric = Metric {

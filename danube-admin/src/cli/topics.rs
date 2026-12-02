@@ -1,9 +1,10 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use danube_core::admin_proto::{
-    BranchTopicRequest, BrokerRequest, DescribeTopicRequest, DispatchStrategy as AdminDispatchStrategy,
-    GetSubscriptionFailurePolicyRequest, InferTopicSchemaRequest, NamespaceRequest, NewTopicRequest,
-    PartitionedTopicRequest, PeekMessagesRequest, ReplayDlqRequest, SeekSubscriptionRequest,
+    BranchTopicRequest, BrokerRequest, DescribeTopicRequest,
+    DispatchStrategy as AdminDispatchStrategy, GetSubscriptionFailurePolicyRequest,
+    InferTopicSchemaRequest, NamespaceRequest, NewTopicRequest, PartitionedTopicRequest,
+    PeekMessagesRequest, ReplayDlqRequest, SeekSubscriptionRequest,
     SetSubscriptionFailurePolicyRequest,
     SubscriptionBackoffStrategy as AdminSubscriptionBackoffStrategy,
     SubscriptionFailurePolicy as AdminSubscriptionFailurePolicy,
@@ -162,7 +163,11 @@ enum TopicsCommands {
         namespace: Option<String>,
         #[arg(long, default_value_t = 0, help = "Starting topic offset")]
         start_offset: u64,
-        #[arg(long, default_value_t = 10, help = "Number of messages to inspect (1..=100)")]
+        #[arg(
+            long,
+            default_value_t = 10,
+            help = "Number of messages to inspect (1..=100)"
+        )]
         count: u32,
     },
     #[command(
@@ -177,7 +182,10 @@ enum TopicsCommands {
         target_topic: String,
         #[arg(long, help = "Optional inclusive offset to branch up to")]
         at_offset: Option<u64>,
-        #[arg(long, help = "Optional publish timestamp (ns since epoch) to branch up to")]
+        #[arg(
+            long,
+            help = "Optional publish timestamp (ns since epoch) to branch up to"
+        )]
         at_timestamp_ns: Option<u64>,
     },
     #[command(
@@ -190,7 +198,10 @@ enum TopicsCommands {
         topic: String,
         #[arg(long, help = "Namespace (if topic provided without namespace)")]
         namespace: Option<String>,
-        #[arg(long, help = "Unload even if a reliable topic's stored messages stay behind (local storage)")]
+        #[arg(
+            long,
+            help = "Unload even if a reliable topic's stored messages stay behind (local storage)"
+        )]
         force: bool,
         #[arg(long, help = "Only report what would happen")]
         dry_run: bool,
@@ -282,7 +293,10 @@ enum SubscriptionCommands {
         subscription: String,
         #[arg(long, help = "Target offset to resume delivery from")]
         to_offset: Option<u64>,
-        #[arg(long, help = "Target publish timestamp (ns since epoch) to resume delivery from")]
+        #[arg(
+            long,
+            help = "Target publish timestamp (ns since epoch) to resume delivery from"
+        )]
         to_timestamp_ns: Option<u64>,
     },
     #[command(
@@ -325,9 +339,15 @@ enum FailurePolicyCommands {
         namespace: Option<String>,
         #[arg(short, long, help = "Subscription name")]
         subscription: String,
-        #[arg(long, help = "Maximum number of redeliveries before the poison policy applies")]
+        #[arg(
+            long,
+            help = "Maximum number of redeliveries before the poison policy applies"
+        )]
         max_redelivery_count: u32,
-        #[arg(long, help = "Ack timeout in milliseconds before a message is redelivered")]
+        #[arg(
+            long,
+            help = "Ack timeout in milliseconds before a message is redelivered"
+        )]
         ack_timeout_ms: u64,
         #[arg(long, help = "Base redelivery delay in milliseconds")]
         base_redelivery_delay_ms: u64,
@@ -417,7 +437,11 @@ enum TopicSchemaCommands {
         topic: String,
         #[arg(long, help = "Namespace (if topic provided without namespace)")]
         namespace: Option<String>,
-        #[arg(long, default_value_t = 100, help = "Number of recent messages to sample")]
+        #[arg(
+            long,
+            default_value_t = 100,
+            help = "Number of recent messages to sample"
+        )]
         sample_size: u32,
     },
 }
@@ -436,9 +460,16 @@ enum DlqCommands {
         namespace: Option<String>,
         #[arg(short, long, help = "Subscription name whose DLQ should be replayed")]
         subscription: String,
-        #[arg(long, help = "Explicit DLQ topic path (defaults to subscription's configured DLQ)")]
+        #[arg(
+            long,
+            help = "Explicit DLQ topic path (defaults to subscription's configured DLQ)"
+        )]
         dlq_topic: Option<String>,
-        #[arg(long, default_value_t = 100, help = "Maximum number of messages to replay")]
+        #[arg(
+            long,
+            default_value_t = 100,
+            help = "Maximum number of messages to replay"
+        )]
         max_messages: u32,
         #[arg(long, default_value_t = 0, help = "Starting offset in the DLQ topic")]
         start_offset: u64,
@@ -460,7 +491,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 let request = NamespaceRequest { name: ns };
                 let response = client.list_namespace_topics(request).await?;
                 let items = response.topics;
-                
+
                 if matches!(output.as_deref(), Some("json")) {
                     let json_items: Vec<serde_json::Value> = items
                         .iter()
@@ -489,7 +520,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 let request = BrokerRequest { broker_id: bid };
                 let response = client.list_broker_topics(request).await?;
                 let items = response.topics;
-                
+
                 if matches!(output.as_deref(), Some("json")) {
                     let json_items: Vec<serde_json::Value> = items
                         .iter()
@@ -578,22 +609,31 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         // Delete the topic
         TopicsCommands::Delete { topic, namespace } => {
             let name = normalize_topic(&topic, namespace.as_deref())?;
-            let request = TopicRequest { name, ..Default::default() };
+            let request = TopicRequest {
+                name,
+                ..Default::default()
+            };
             let response = client.delete_topic(request).await?;
             println!("Topic Deleted: {:?}", response.success);
         }
 
         // Get the list of subscriptions on the topic
-        TopicsCommands::Subscription { command: SubscriptionCommands::List {
-            topic,
-            namespace,
-            output,
-        } } => {
+        TopicsCommands::Subscription {
+            command:
+                SubscriptionCommands::List {
+                    topic,
+                    namespace,
+                    output,
+                },
+        } => {
             let name = normalize_topic(&topic, namespace.as_deref())?;
-            let request = TopicRequest { name, ..Default::default() };
+            let request = TopicRequest {
+                name,
+                ..Default::default()
+            };
             let response = client.list_subscriptions(request).await?;
             let subs = response.subscriptions;
-            
+
             if matches!(output.as_deref(), Some("json")) {
                 println!("{}", serde_json::to_string_pretty(&subs)?);
             } else {
@@ -664,11 +704,14 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         }
 
         // Delete a subscription from a topic
-        TopicsCommands::Subscription { command: SubscriptionCommands::Delete {
-            topic,
-            namespace,
-            subscription,
-        } } => {
+        TopicsCommands::Subscription {
+            command:
+                SubscriptionCommands::Delete {
+                    topic,
+                    namespace,
+                    subscription,
+                },
+        } => {
             let name = normalize_topic(&topic, namespace.as_deref())?;
             let request = SubscriptionRequest {
                 topic: name,
@@ -678,18 +721,24 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             println!("Unsubscribed: {:?}", response.success);
         }
 
-        TopicsCommands::Subscription { command: SubscriptionCommands::FailurePolicy { command: FailurePolicyCommands::Set {
-            topic,
-            namespace,
-            subscription,
-            max_redelivery_count,
-            ack_timeout_ms,
-            base_redelivery_delay_ms,
-            max_redelivery_delay_ms,
-            backoff_strategy,
-            dead_letter_topic,
-            poison_policy,
-        } } } => {
+        TopicsCommands::Subscription {
+            command:
+                SubscriptionCommands::FailurePolicy {
+                    command:
+                        FailurePolicyCommands::Set {
+                            topic,
+                            namespace,
+                            subscription,
+                            max_redelivery_count,
+                            ack_timeout_ms,
+                            base_redelivery_delay_ms,
+                            max_redelivery_delay_ms,
+                            backoff_strategy,
+                            dead_letter_topic,
+                            poison_policy,
+                        },
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
             let request = SetSubscriptionFailurePolicyRequest {
                 topic: topic_name.clone(),
@@ -699,7 +748,8 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     ack_timeout_ms,
                     base_redelivery_delay_ms,
                     max_redelivery_delay_ms,
-                    backoff_strategy: parse_subscription_backoff_strategy(&backoff_strategy)? as i32,
+                    backoff_strategy: parse_subscription_backoff_strategy(&backoff_strategy)?
+                        as i32,
                     dead_letter_topic,
                     poison_policy: parse_subscription_poison_policy(&poison_policy)? as i32,
                 }),
@@ -714,12 +764,18 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             }
         }
 
-        TopicsCommands::Subscription { command: SubscriptionCommands::FailurePolicy { command: FailurePolicyCommands::Get {
-            topic,
-            namespace,
-            subscription,
-            output,
-        } } } => {
+        TopicsCommands::Subscription {
+            command:
+                SubscriptionCommands::FailurePolicy {
+                    command:
+                        FailurePolicyCommands::Get {
+                            topic,
+                            namespace,
+                            subscription,
+                            output,
+                        },
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
             let response = client
                 .get_subscription_failure_policy(GetSubscriptionFailurePolicyRequest {
@@ -747,7 +803,10 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             } else {
                 println!("Topic: {}", topic_name);
                 println!("Subscription: {}", subscription);
-                println!("Max Redelivery Count: {}", failure_policy.max_redelivery_count);
+                println!(
+                    "Max Redelivery Count: {}",
+                    failure_policy.max_redelivery_count
+                );
                 println!("Ack Timeout Ms: {}", failure_policy.ack_timeout_ms);
                 println!(
                     "Base Redelivery Delay Ms: {}",
@@ -770,7 +829,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 );
             }
         }
-        
+
         // Unload a topic
         TopicsCommands::Unload {
             topic,
@@ -796,13 +855,16 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         }
 
         // Configure schema for a topic
-        TopicsCommands::Schema { command: TopicSchemaCommands::Configure {
-            topic,
-            namespace,
-            subject,
-            validation_policy,
-            enable_payload_validation,
-        } } => {
+        TopicsCommands::Schema {
+            command:
+                TopicSchemaCommands::Configure {
+                    topic,
+                    namespace,
+                    subject,
+                    validation_policy,
+                    enable_payload_validation,
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
 
             let request = ConfigureTopicSchemaRequest {
@@ -835,12 +897,15 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         }
 
         // Update validation policy for a topic
-        TopicsCommands::Schema { command: TopicSchemaCommands::ValidationPolicy {
-            topic,
-            namespace,
-            policy,
-            enable_payload_validation,
-        } } => {
+        TopicsCommands::Schema {
+            command:
+                TopicSchemaCommands::ValidationPolicy {
+                    topic,
+                    namespace,
+                    policy,
+                    enable_payload_validation,
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
 
             let request = UpdateTopicValidationPolicyRequest {
@@ -852,10 +917,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             let result = client.update_topic_validation_policy(request).await?;
 
             if result.success {
-                println!(
-                    "✅ Validation policy updated for topic '{}'",
-                    topic_name
-                );
+                println!("✅ Validation policy updated for topic '{}'", topic_name);
                 println!("   Policy: {}", policy.to_uppercase());
                 println!(
                     "   Payload Validation: {}",
@@ -877,11 +939,14 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         }
 
         // Get schema configuration for a topic
-        TopicsCommands::Schema { command: TopicSchemaCommands::Show {
-            topic,
-            namespace,
-            output,
-        } } => {
+        TopicsCommands::Schema {
+            command:
+                TopicSchemaCommands::Show {
+                    topic,
+                    namespace,
+                    output,
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
 
             let request = GetTopicSchemaConfigRequest {
@@ -903,7 +968,10 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 println!("Topic: {}", topic_name);
                 if !result.schema_subject.is_empty() {
                     println!("Schema Subject: {}", result.schema_subject);
-                    println!("Validation Policy: {}", result.validation_policy.to_uppercase());
+                    println!(
+                        "Validation Policy: {}",
+                        result.validation_policy.to_uppercase()
+                    );
                     println!(
                         "Payload Validation: {}",
                         if result.enable_payload_validation {
@@ -964,13 +1032,16 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 resp.copied_local_messages
             );
         }
-        TopicsCommands::Subscription { command: SubscriptionCommands::Seek {
-            topic,
-            namespace,
-            subscription,
-            to_offset,
-            to_timestamp_ns,
-        } } => {
+        TopicsCommands::Subscription {
+            command:
+                SubscriptionCommands::Seek {
+                    topic,
+                    namespace,
+                    subscription,
+                    to_offset,
+                    to_timestamp_ns,
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
             let resp = client
                 .seek_subscription(SeekSubscriptionRequest {
@@ -985,14 +1056,17 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 resp.topic, resp.subscription, resp.resolved_offset, resp.message
             );
         }
-        TopicsCommands::Dlq { command: DlqCommands::Replay {
-            topic,
-            namespace,
-            subscription,
-            dlq_topic,
-            max_messages,
-            start_offset,
-        } } => {
+        TopicsCommands::Dlq {
+            command:
+                DlqCommands::Replay {
+                    topic,
+                    namespace,
+                    subscription,
+                    dlq_topic,
+                    max_messages,
+                    start_offset,
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
             let resp = client
                 .replay_dlq(ReplayDlqRequest {
@@ -1038,11 +1112,14 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 );
             }
         }
-        TopicsCommands::Schema { command: TopicSchemaCommands::Infer {
-            topic,
-            namespace,
-            sample_size,
-        } } => {
+        TopicsCommands::Schema {
+            command:
+                TopicSchemaCommands::Infer {
+                    topic,
+                    namespace,
+                    sample_size,
+                },
+        } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
             let resp = client
                 .infer_topic_schema(InferTopicSchemaRequest {
@@ -1075,7 +1152,9 @@ fn normalize_topic(input: &str, namespace: Option<&str>) -> Result<String> {
         if validate_topic_format(s) {
             return Ok(s.to_string());
         }
-        return Err(anyhow::anyhow!("wrong topic format, should be /namespace/topic"));
+        return Err(anyhow::anyhow!(
+            "wrong topic format, should be /namespace/topic"
+        ));
     }
     let parts: Vec<&str> = s.split('/').collect();
     if parts.len() >= 2 {
@@ -1084,13 +1163,16 @@ fn normalize_topic(input: &str, namespace: Option<&str>) -> Result<String> {
             return Ok(candidate);
         }
     } else if parts.len() == 1 {
-        let ns = namespace.ok_or_else(|| anyhow::anyhow!("missing --namespace for topic without namespace"))?;
+        let ns = namespace
+            .ok_or_else(|| anyhow::anyhow!("missing --namespace for topic without namespace"))?;
         let candidate = format!("/{}/{}", ns, s);
         if validate_topic_format(&candidate) {
             return Ok(candidate);
         }
     }
-    Err(anyhow::anyhow!("wrong topic format, should be /namespace/topic"))
+    Err(anyhow::anyhow!(
+        "wrong topic format, should be /namespace/topic"
+    ))
 }
 
 #[cfg(test)]
@@ -1141,12 +1223,18 @@ mod tests {
         ])
         .expect("parse");
         let TestCmd::Topic(topics) = cli.cmd;
-        assert_eq!(topics.client.endpoint.as_deref(), Some("http://broker:6650"));
+        assert_eq!(
+            topics.client.endpoint.as_deref(),
+            Some("http://broker:6650")
+        );
         assert!(matches!(
             topics.command,
             TopicsCommands::Subscription {
                 command: SubscriptionCommands::FailurePolicy {
-                    command: FailurePolicyCommands::Set { max_redelivery_count: 5, .. }
+                    command: FailurePolicyCommands::Set {
+                        max_redelivery_count: 5,
+                        ..
+                    }
                 }
             }
         ));
@@ -1158,7 +1246,15 @@ mod tests {
             vec!["danube", "topic", "sub", "list", "/default/orders"],
             vec!["danube", "topic", "schema", "show", "/default/orders"],
             vec!["danube", "topic", "schema", "infer", "/default/orders"],
-            vec!["danube", "topic", "dlq", "replay", "/default/orders", "--subscription", "s"],
+            vec![
+                "danube",
+                "topic",
+                "dlq",
+                "replay",
+                "/default/orders",
+                "--subscription",
+                "s",
+            ],
         ] {
             TestCli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }

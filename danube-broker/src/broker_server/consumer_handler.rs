@@ -9,11 +9,11 @@ use danube_core::proto::{
 };
 
 use crate::broker_metrics::BROKER_RPC_TOTAL;
+use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use metrics::counter;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
-use crate::security::authz::{enforce_authorization, Permission, Resource};
-use crate::security::authn::get_security_context;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, trace, warn, Level};
 
@@ -35,7 +35,8 @@ impl ConsumerService for DanubeServerImpl {
             &Resource::Topic(req.topic_name.clone()),
             Permission::Consume,
             &self.service.resources.security,
-        ).await?;
+        )
+        .await?;
 
         info!(
             consumer_name = %req.consumer_name,
@@ -201,7 +202,9 @@ impl ConsumerService for DanubeServerImpl {
         let (token_for_task, session_id) = consumer.attach_stream(grpc_tx.clone()).await;
 
         // Reset dispatcher pending state and wake dispatcher to begin streaming immediately
-        self.service.trigger_dispatcher_on_reconnect(consumer_id).await;
+        self.service
+            .trigger_dispatcher_on_reconnect(consumer_id)
+            .await;
 
         let service_for_disconnect = self.service.clone();
 
@@ -317,7 +320,8 @@ impl ConsumerService for DanubeServerImpl {
                 Ok(tonic::Response::new(NackResponse { request_id }))
             }
             Err(err) => {
-                let status = Status::internal(format!("Error negatively acknowledging message: {}", err));
+                let status =
+                    Status::internal(format!("Error negatively acknowledging message: {}", err));
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"nack", "result"=>"error").increment(1);
                 Err(status)
             }

@@ -225,11 +225,7 @@ impl BrokerTelemetryStore {
         (now_ms, result)
     }
 
-    fn get_or_insert_counter(
-        &self,
-        key: &Key,
-        inner: Option<Counter>,
-    ) -> Arc<RingCounter> {
+    fn get_or_insert_counter(&self, key: &Key, inner: Option<Counter>) -> Arc<RingCounter> {
         let sk = Self::series_key(key);
         let mut guard = match self.slots.lock() {
             Ok(g) => g,
@@ -263,11 +259,7 @@ impl BrokerTelemetryStore {
         handle
     }
 
-    fn get_or_insert_histogram(
-        &self,
-        key: &Key,
-        inner: Option<Histogram>,
-    ) -> Arc<RingHistogram> {
+    fn get_or_insert_histogram(&self, key: &Key, inner: Option<Histogram>) -> Arc<RingHistogram> {
         let sk = Self::series_key(key);
         let mut guard = match self.slots.lock() {
             Ok(g) => g,
@@ -472,11 +464,16 @@ mod tests {
         assert_eq!(counter_series.current_value, 10.0);
         assert_eq!(counter_series.history.len(), 2); // bounded by capacity 2
 
-        let gauge_series = series.iter().find(|s| s.name == "danube_test_gauge").unwrap();
+        let gauge_series = series
+            .iter()
+            .find(|s| s.name == "danube_test_gauge")
+            .unwrap();
         assert_eq!(gauge_series.current_value, 15.0);
 
-        let hist_series = series.iter().find(|s| s.name == "danube_test_hist").unwrap();
+        let hist_series = series
+            .iter()
+            .find(|s| s.name == "danube_test_hist")
+            .unwrap();
         assert_eq!(hist_series.current_value, 15.0);
     }
 }
-

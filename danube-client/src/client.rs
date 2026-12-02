@@ -147,8 +147,7 @@ impl DanubeClient {
         timeout: Duration,
     ) -> Result<StreamMessage> {
         let correlation_id = format!("req-{:016x}", rand::random::<u64>());
-        let attrs =
-            build_request_reply_attributes(attributes, &correlation_id, reply_topic);
+        let attrs = build_request_reply_attributes(attributes, &correlation_id, reply_topic);
 
         let reply_topic_missing = match self
             .lookup_service
@@ -332,7 +331,10 @@ impl DanubeClientBuilder {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn with_token_supplier(mut self, supplier: impl Fn() -> String + Send + Sync + 'static) -> Self {
+    pub fn with_token_supplier(
+        mut self,
+        supplier: impl Fn() -> String + Send + Sync + 'static,
+    ) -> Self {
         self.connection_options.token_supplier = Some(Arc::new(supplier));
         if self.connection_options.tls_config.is_none() {
             self.connection_options.tls_config = Some(ClientTlsConfig::new());

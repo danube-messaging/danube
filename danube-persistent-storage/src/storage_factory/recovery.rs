@@ -237,7 +237,13 @@ impl StorageFactory {
             self.sealed_resumed_topics.remove(topic_path);
         }
         self.topics.insert(topic_path.to_string(), wal.clone());
-        Ok((wal, root_path, ckpt_store, recovery.resumed_from_sealed, rotation_rx))
+        Ok((
+            wal,
+            root_path,
+            ckpt_store,
+            recovery.resumed_from_sealed,
+            rotation_rx,
+        ))
     }
 
     pub(super) fn topic_wal_dir(&self, topic_path: &str) -> Option<PathBuf> {
@@ -259,14 +265,16 @@ impl StorageFactory {
                 && PathBuf::from(&wal_checkpoint.file_path).exists())
     }
 
-    pub(super) fn durable_store_for_topic(&self) -> Result<Option<Arc<dyn DurableStore>>, PersistentStorageError> {
+    pub(super) fn durable_store_for_topic(
+        &self,
+    ) -> Result<Option<Arc<dyn DurableStore>>, PersistentStorageError> {
         match self.current_durable_store() {
             Some(store) => Ok(Some(store)),
-            None if self.current_mode().requires_separate_durable_backend() => Err(
-                PersistentStorageError::Other(
+            None if self.current_mode().requires_separate_durable_backend() => {
+                Err(PersistentStorageError::Other(
                     "storage mode requires separate durable backend".to_string(),
-                ),
-            ),
+                ))
+            }
             None => Ok(None),
         }
     }
@@ -420,13 +428,17 @@ impl StorageFactory {
         // subscription cursors all work normally.
         let mode = self.current_mode();
         let valkey_start_offset = if mode.requires_separate_durable_backend() {
-            catalog_current_segment.as_ref().map(|s| s.end_offset.saturating_add(1)).unwrap_or(0)
+            catalog_current_segment
+                .as_ref()
+                .map(|s| s.end_offset.saturating_add(1))
+                .unwrap_or(0)
         } else {
             0
         };
 
-        if let Some((min_offset, messages)) =
-            self.download_valkey_unexported_stream(topic_path, valkey_start_offset).await
+        if let Some((min_offset, messages)) = self
+            .download_valkey_unexported_stream(topic_path, valkey_start_offset)
+            .await
         {
             let has_durable_backend = mode.requires_separate_durable_backend();
             return RecoveryStartDecision {

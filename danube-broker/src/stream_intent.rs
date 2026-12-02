@@ -195,7 +195,10 @@ mod tests {
             let expanded = parsed.expand();
             assert_eq!(expanded.intent, expected);
             if expected == StreamIntent::Realtime {
-                assert_eq!(expanded.dispatch_strategy, ConfigDispatchStrategy::NonReliable);
+                assert_eq!(
+                    expanded.dispatch_strategy,
+                    ConfigDispatchStrategy::NonReliable
+                );
             } else {
                 assert_eq!(expanded.dispatch_strategy, ConfigDispatchStrategy::Reliable);
             }

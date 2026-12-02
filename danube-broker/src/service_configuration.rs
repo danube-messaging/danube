@@ -1,7 +1,7 @@
 use crate::cli::up::NodeRole;
-use crate::security::config::{AuthConfig, AuthMode};
 use crate::danube_service::load_manager::config::LoadManagerConfig;
 use crate::policies::Policies;
+use crate::security::config::{AuthConfig, AuthMode};
 use crate::storage_configuration::StorageConfig;
 
 use anyhow::{Context, Result};
@@ -270,7 +270,12 @@ impl ServiceConfiguration {
         }
         let recovery: RecoveryConfig = serde_json::from_str(&raw)
             .or_else(|_| serde_yaml::from_str(&raw))
-            .with_context(|| format!("failed to parse recovery config {} as JSON or YAML", path.display()))?;
+            .with_context(|| {
+                format!(
+                    "failed to parse recovery config {} as JSON or YAML",
+                    path.display()
+                )
+            })?;
 
         if let Some(seed_nodes) = recovery.seed_nodes {
             self.meta_store.seed_nodes = seed_nodes;
@@ -348,15 +353,18 @@ mod tests {
 
     #[test]
     fn builds_standalone_service_configuration() {
-        let config = ServiceConfiguration::standalone(Path::new("local-data"))
-            .expect("standalone config");
+        let config =
+            ServiceConfiguration::standalone(Path::new("local-data")).expect("standalone config");
 
         assert_eq!(config.cluster_name, "STANDALONE");
         assert_eq!(config.broker_addr.to_string(), "127.0.0.1:6650");
         assert_eq!(config.admin_addr.to_string(), "127.0.0.1:6650");
         assert_eq!(config.raft_port, 7650);
         assert_eq!(config.meta_store.seed_nodes, Vec::<String>::new());
-        assert_eq!(config.meta_store.data_dir, Path::new("local-data").join("raft").to_string_lossy());
+        assert_eq!(
+            config.meta_store.data_dir,
+            Path::new("local-data").join("raft").to_string_lossy()
+        );
         assert_eq!(config.bootstrap_namespaces, vec!["default".to_string()]);
         assert!(config.auto_create_topics);
         assert_eq!(config.auth.mode, AuthMode::None);
@@ -385,19 +393,27 @@ mod tests {
         assert!(config.load_manager.is_some());
         assert_eq!(
             config.meta_store.data_dir,
-            Path::new("/tmp/danube-cluster").join("raft").to_string_lossy()
+            Path::new("/tmp/danube-cluster")
+                .join("raft")
+                .to_string_lossy()
         );
 
-        let rec_path = std::env::temp_dir().join(format!("danube_recovery_{}.json", std::process::id()));
+        let rec_path =
+            std::env::temp_dir().join(format!("danube_recovery_{}.json", std::process::id()));
         std::fs::write(
             &rec_path,
             r#"{"seed_nodes": ["node1:7650"], "super_admins": ["break-glass-admin"]}"#,
         )
         .unwrap();
-        config.apply_recovery_config(&rec_path).expect("apply recovery config");
+        config
+            .apply_recovery_config(&rec_path)
+            .expect("apply recovery config");
         let _ = std::fs::remove_file(&rec_path);
         assert_eq!(config.meta_store.seed_nodes, vec!["node1:7650".to_string()]);
-        assert_eq!(config.auth.super_admins, vec!["break-glass-admin".to_string()]);
+        assert_eq!(
+            config.auth.super_admins,
+            vec!["break-glass-admin".to_string()]
+        );
     }
 
     #[test]
@@ -415,7 +431,10 @@ mod tests {
         let edge_cfg = config.edge_config.expect("edge_config");
         assert_eq!(edge_cfg.token_override.as_deref(), Some("tok"));
         assert_eq!(edge_cfg.inline.edge.edge_name, "edge-custom");
-        assert_eq!(edge_cfg.inline.edge.cluster_url, "https://cloud.example:6650");
+        assert_eq!(
+            edge_cfg.inline.edge.cluster_url,
+            "https://cloud.example:6650"
+        );
         assert_eq!(
             edge_cfg.inline.mqtt.as_ref().map(|m| m.listener.as_str()),
             Some("0.0.0.0:1884")
@@ -436,7 +455,9 @@ mod tests {
                 wal: Default::default(),
                 write_buffer: None,
             }),
-            load_manager: Some(crate::danube_service::load_manager::config::LoadManagerConfig::default()),
+            load_manager: Some(
+                crate::danube_service::load_manager::config::LoadManagerConfig::default(),
+            ),
             broker_addr: Some("127.0.0.1:6650".to_string()),
             admin_addr: Some("127.0.0.1:50051".to_string()),
             ..Default::default()
@@ -448,8 +469,8 @@ mod tests {
         let rec_path = tmp_dir.join("recovery.yml");
         std::fs::write(&rec_path, &serialized).expect("write recovery.yml");
 
-        let mut cfg = ServiceConfiguration::cluster_zero_yaml(&tmp_dir)
-            .expect("cluster zero-YAML config");
+        let mut cfg =
+            ServiceConfiguration::cluster_zero_yaml(&tmp_dir).expect("cluster zero-YAML config");
         cfg.apply_recovery_config(&rec_path)
             .expect("apply exported YAML recovery config");
         let _ = std::fs::remove_dir_all(&tmp_dir);

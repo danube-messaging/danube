@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use axum::{extract::State, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 use crate::server::app::AppState;
 
@@ -52,11 +52,15 @@ pub struct BindingActionDto {
 pub async fn list_roles(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.client.list_roles().await {
         Ok(res) => {
-            let roles = res.roles.into_iter().map(|r| RoleDto {
-                name: r.name,
-                permissions: r.permissions,
-                system: r.system,
-            }).collect();
+            let roles = res
+                .roles
+                .into_iter()
+                .map(|r| RoleDto {
+                    name: r.name,
+                    permissions: r.permissions,
+                    system: r.system,
+                })
+                .collect();
             Json(RolesResponse { roles }).into_response()
         }
         Err(e) => {
@@ -69,14 +73,18 @@ pub async fn list_roles(State(state): State<Arc<AppState>>) -> impl IntoResponse
 pub async fn list_bindings(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     match state.client.list_all_bindings().await {
         Ok(res) => {
-            let bindings = res.bindings.into_iter().map(|b| BindingDto {
-                id: b.id,
-                principal_type: b.principal_type,
-                principal_name: b.principal_name,
-                role_names: b.role_names,
-                scope: b.scope,
-                resource_name: b.resource_name,
-            }).collect();
+            let bindings = res
+                .bindings
+                .into_iter()
+                .map(|b| BindingDto {
+                    id: b.id,
+                    principal_type: b.principal_type,
+                    principal_name: b.principal_name,
+                    role_names: b.role_names,
+                    scope: b.scope,
+                    resource_name: b.resource_name,
+                })
+                .collect();
             Json(BindingsResponse { bindings }).into_response()
         }
         Err(e) => {
@@ -108,9 +116,7 @@ pub async fn role_actions(
             }
         }
         "delete" => {
-            let req = danube_core::admin_proto::DeleteRoleRequest {
-                name: payload.name,
-            };
+            let req = danube_core::admin_proto::DeleteRoleRequest { name: payload.name };
             match state.client.delete_role(req).await {
                 Ok(_) => Json(serde_json::json!({ "success": true })).into_response(),
                 Err(e) => {
@@ -122,7 +128,8 @@ pub async fn role_actions(
         _ => (
             axum::http::StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "invalid action" })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }
 
@@ -167,6 +174,7 @@ pub async fn binding_actions(
         _ => (
             axum::http::StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": "invalid action" })),
-        ).into_response(),
+        )
+            .into_response(),
     }
 }

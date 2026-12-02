@@ -4,9 +4,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use danube_core::storage::PersistentStorageError;
 use object_store::path::Path;
-use object_store::{
-    GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart,
-};
+use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutPayload, WriteMultipart};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -69,10 +67,7 @@ impl ObjStore {
         } else {
             // Large object — multipart upload for parallel chunked transfer
             let upload = self.store.put_multipart(&location).await.map_err(|e| {
-                PersistentStorageError::Other(format!(
-                    "object_store put_multipart {}: {}",
-                    key, e
-                ))
+                PersistentStorageError::Other(format!("object_store put_multipart {}: {}", key, e))
             })?;
             let mut writer = WriteMultipart::new(upload);
             writer.write(data);
@@ -191,9 +186,7 @@ pub async fn probe_object_store(
 /// fetching more stream chunks only as needed.
 pub struct ObjStoreRangeReader {
     /// The underlying byte stream (consumed progressively, set to None at EOF).
-    stream: Option<
-        Pin<Box<dyn Stream<Item = Result<Bytes, object_store::Error>> + Send>>,
-    >,
+    stream: Option<Pin<Box<dyn Stream<Item = Result<Bytes, object_store::Error>> + Send>>>,
     /// Internal buffer of bytes received from the stream but not yet returned.
     buffer: VecDeque<u8>,
     /// Total bytes read so far (for remaining_bytes calculation).
@@ -254,10 +247,7 @@ impl DurableChunkReader for ObjStoreRangeReader {
         self.total_bytes.saturating_sub(self.bytes_read)
     }
 
-    async fn read_chunk(
-        &mut self,
-        chunk_size: usize,
-    ) -> Result<Vec<u8>, PersistentStorageError> {
+    async fn read_chunk(&mut self, chunk_size: usize) -> Result<Vec<u8>, PersistentStorageError> {
         ObjStoreRangeReader::read_chunk(self, chunk_size).await
     }
 }

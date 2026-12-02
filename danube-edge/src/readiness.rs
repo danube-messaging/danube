@@ -104,12 +104,10 @@ fn build_schema_definition(schema_type: &str, definition: &[u8]) -> Option<Schem
     // Fallback: treat the bytes as raw schema content (e.g. plain JSON schema text).
     let raw = String::from_utf8_lossy(definition).to_string();
     match schema_type {
-        "json_schema" | "json" => {
-            Some(SchemaDefinition::JsonSchema(JsonSchemaDefinition::new(
-                raw,
-                String::new(),
-            )))
-        }
+        "json_schema" | "json" => Some(SchemaDefinition::JsonSchema(JsonSchemaDefinition::new(
+            raw,
+            String::new(),
+        ))),
         "avro" => Some(SchemaDefinition::Avro(AvroSchema::new(raw, String::new()))),
         "string" => Some(SchemaDefinition::String),
         "bytes" => Some(SchemaDefinition::Bytes),

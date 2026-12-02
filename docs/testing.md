@@ -3,7 +3,8 @@
 How to run the test suites the same way CI does. Run them after a change and before you commit or open a PR.
 
 ```bash
-# Every change: no broker needed (Tier 1)
+# Every change: format, then unit tests, no broker needed (Tier 1)
+cargo fmt --all
 cargo test --workspace --lib --bins
 
 # Any change to broker, client, storage, schema or CLI: 3-broker cluster (Tier 2)
@@ -32,6 +33,7 @@ Report what you ran and the result. If a test fails, say so with the output; do 
 Same as the `unit-tests.yml` workflow, plus the integration tests that start their own in-process nodes.
 
 ```bash
+cargo fmt --all -- --check                              # formatting (CI fails otherwise)
 cargo test --workspace --lib --bins                     # all unit tests
 cargo check --workspace --features danube-broker/lakehouse
 cargo test --workspace --no-run                         # every integration test compiles
@@ -43,6 +45,7 @@ cargo test -p danube-broker --bin danube cli::          # CLI tree + `danube up`
 
 - `danube-raft` tests bind ports from `17650` upward, so they can run while a cluster is up.
 - Tests marked `#[ignore]` need external services. They run in Tier 4, never in Tier 1.
+- If the format check fails, run `cargo fmt --all` and commit the result. Keep formatting of code you did not change out of a feature commit: the whole workspace is formatted, so `cargo fmt` should only touch your own lines.
 
 ## Tier 2: broker integration tests on a 3-broker cluster
 

@@ -280,7 +280,10 @@ async fn schema_evolution_via_transaction() {
         .await
         .expect("create table");
 
-    assert_eq!(table.metadata().current_schema().as_struct().fields().len(), 4);
+    assert_eq!(
+        table.metadata().current_schema().as_struct().fields().len(),
+        4
+    );
 
     // Evolve schema by adding a new optional Float column
     let tx = Transaction::new(&table);
@@ -291,7 +294,11 @@ async fn schema_evolution_via_transaction() {
     let tx = action.apply(tx).expect("apply update_schema");
     let updated_table = tx.commit(&*catalog).await.expect("commit schema update");
 
-    let fields = updated_table.metadata().current_schema().as_struct().fields();
+    let fields = updated_table
+        .metadata()
+        .current_schema()
+        .as_struct()
+        .fields();
     assert_eq!(fields.len(), 5, "schema should now have 5 fields");
     assert_eq!(fields[4].name, "extra_metric");
     assert_eq!(*fields[4].field_type, Type::Primitive(PrimitiveType::Float));

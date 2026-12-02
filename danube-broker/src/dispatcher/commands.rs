@@ -37,7 +37,9 @@ pub(super) enum DispatcherCommand {
     /// `persist: true` saves checkpoints and flushes the cursor first (normal unload).
     /// `persist: false` writes nothing and stops all further progress writes. Used when
     /// this broker lost the topic to another owner and must not touch shared state.
-    DisconnectAllConsumers { persist: bool },
+    DisconnectAllConsumers {
+        persist: bool,
+    },
 
     MessageAcked(AckMessage),
 
@@ -50,8 +52,6 @@ pub(super) enum DispatcherCommand {
         reason: Option<String>,
         consumer_id: Option<u64>,
     },
-
-
 
     PollAndDispatch,
 

@@ -17,8 +17,7 @@ impl StorageFactory {
         topic_path: &str,
         wal: &Wal,
     ) -> Result<(), PersistentStorageError> {
-        if !self.should_start_background_export()
-            && !self.cloud_tiered_topics.contains(topic_path)
+        if !self.should_start_background_export() && !self.cloud_tiered_topics.contains(topic_path)
         {
             return Ok(());
         }
@@ -156,7 +155,8 @@ impl StorageFactory {
             Some(store) => store,
             None if self.current_mode().requires_separate_durable_backend() => {
                 return Err(PersistentStorageError::Other(
-                    "storage mode requires separate durable backend for segment deletion".to_string(),
+                    "storage mode requires separate durable backend for segment deletion"
+                        .to_string(),
                 ))
             }
             None => return Ok(()),
@@ -394,7 +394,10 @@ mod tests {
         delete_topic_segments_with_refcount(&catalog, &durable, "ns/branch")
             .await
             .expect("delete branch segments");
-        catalog.delete_topic("ns/branch").await.expect("delete branch meta");
+        catalog
+            .delete_topic("ns/branch")
+            .await
+            .expect("delete branch meta");
 
         assert!(durable.open_segment_reader(&obj_path, 0).await.is_ok());
 
@@ -468,7 +471,10 @@ mod tests {
         delete_topic_segments_with_refcount(&catalog, &durable, "ns/parent")
             .await
             .expect("delete parent segments");
-        catalog.delete_topic("ns/parent").await.expect("delete parent meta");
+        catalog
+            .delete_topic("ns/parent")
+            .await
+            .expect("delete parent meta");
         assert!(durable.open_segment_reader(&obj_path, 0).await.is_ok());
 
         let updated_child = storage_meta

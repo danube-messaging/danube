@@ -249,7 +249,6 @@ fn decode_avro_payloads(
     avro_schema_json: &str,
     schema_id: u64,
 ) -> anyhow::Result<RecordBatch> {
-
     // Register the Avro schema in a Confluent-style store keyed by numeric ID
     let mut store = arrow_avro::schema::SchemaStore::new_with_type(
         arrow_avro::schema::FingerprintAlgorithm::Id,

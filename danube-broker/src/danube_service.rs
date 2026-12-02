@@ -4,8 +4,8 @@ mod broker_watcher;
 mod leader_election;
 pub(crate) mod load_manager;
 pub(crate) mod load_report;
-mod reconcile;
 pub(crate) mod metrics_collector;
+mod reconcile;
 mod resource_monitor;
 mod syncronizer;
 
@@ -673,7 +673,9 @@ impl DanubeService {
                 return auto_joined;
             }
 
-            if !auto_joined && !self.service_config.meta_store.seed_nodes.is_empty() && attempt % 4 == 0
+            if !auto_joined
+                && !self.service_config.meta_store.seed_nodes.is_empty()
+                && attempt % 4 == 0
             {
                 if self.try_join_cluster_via_seeds(raft_addr).await {
                     auto_joined = true;
@@ -791,7 +793,8 @@ impl DanubeService {
     /// - restart > TTL       → **drained** (registration expired, admin must investigate)
     /// - first boot          → **active**
     async fn determine_initial_state(&self, cluster: &ClusterServices, _auto_joined: bool) {
-        let (initial_state, state_reason) = if self.service_config.node_role == NodeRole::Lakehouse {
+        let (initial_state, state_reason) = if self.service_config.node_role == NodeRole::Lakehouse
+        {
             ("drained", "lakehouse_only")
         } else if cluster.join_cluster {
             ("active", "joined")
@@ -1066,7 +1069,11 @@ async fn post_broker_load_report(
     loop {
         if !first_tick {
             let mut elapsed = 0u64;
-            while elapsed < interval_seconds.load(std::sync::atomic::Ordering::Relaxed).max(1) {
+            while elapsed
+                < interval_seconds
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .max(1)
+            {
                 time::sleep(Duration::from_secs(1)).await;
                 elapsed += 1;
             }
@@ -1167,7 +1174,10 @@ async fn run_shutdown<F: std::future::Future<Output = ()>>(broker_id: u64, work:
 fn spawn_shutdown_keep_topics(broker_id: u64, broker: Arc<BrokerService>) {
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        info!(broker_id, "shutdown signal received: saving progress and keeping topics");
+        info!(
+            broker_id,
+            "shutdown signal received: saving progress and keeping topics"
+        );
         run_shutdown(broker_id, async move {
             broker.topic_manager.shutdown_keep_topics().await;
         })
@@ -1317,7 +1327,11 @@ fn spawn_dead_node_reaper(
                         if let Err(err) = raft.change_membership(next_voters, false).await {
                             warn!(node_id, error = %err, "failed to reap dead Raft node");
                         } else {
-                            warn!(node_id, missing_secs = elapsed, "reaped dead Raft node after grace period");
+                            warn!(
+                                node_id,
+                                missing_secs = elapsed,
+                                "reaped dead Raft node after grace period"
+                            );
                             missing_since.remove(&node_id);
                         }
                     }
@@ -1397,22 +1411,20 @@ impl ClusterWriteBufferSpec {
         }
         let defaults = danube_persistent_storage::valkey::config::WriteBufferConfig::default();
         let on_wait_timeout = match self.on_wait_timeout.as_deref() {
-            Some(s) => {
-                match s.trim().to_ascii_lowercase().as_str() {
-                    "ack" | "fallback" | "fallback_local_only" => {
-                        danube_persistent_storage::valkey::config::WaitTimeoutPolicy::Ack
-                    }
-                    "fail" | "reject" => {
-                        danube_persistent_storage::valkey::config::WaitTimeoutPolicy::Fail
-                    }
-                    other => {
-                        return Err(format!(
-                            "invalid on_wait_timeout '{}'; expected 'fail' or 'ack'",
-                            other
-                        ));
-                    }
+            Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "ack" | "fallback" | "fallback_local_only" => {
+                    danube_persistent_storage::valkey::config::WaitTimeoutPolicy::Ack
                 }
-            }
+                "fail" | "reject" => {
+                    danube_persistent_storage::valkey::config::WaitTimeoutPolicy::Fail
+                }
+                other => {
+                    return Err(format!(
+                        "invalid on_wait_timeout '{}'; expected 'fail' or 'ack'",
+                        other
+                    ));
+                }
+            },
             None => defaults.on_wait_timeout,
         };
         Ok(Some(
@@ -1450,7 +1462,10 @@ pub(crate) struct ClusterWalRetentionSpec {
 }
 
 impl ClusterWalRetentionSpec {
-    pub(crate) fn apply_to_factory(&self, storage_factory: &danube_persistent_storage::StorageFactory) {
+    pub(crate) fn apply_to_factory(
+        &self,
+        storage_factory: &danube_persistent_storage::StorageFactory,
+    ) {
         let mut wal = storage_factory.current_wal_config();
         if let Some(cap) = self.cache_capacity {
             wal.cache_capacity = Some(cap);
@@ -1520,7 +1535,10 @@ pub(crate) async fn apply_stored_cluster_storage_config(
         }
         Some("object_store") | None => {}
         Some(other) => {
-            warn!(mode = other, "ignoring unknown /cluster/config/storage mode");
+            warn!(
+                mode = other,
+                "ignoring unknown /cluster/config/storage mode"
+            );
             return;
         }
     }
@@ -1558,7 +1576,10 @@ pub(crate) async fn apply_stored_cluster_storage_config(
     if let Err(err) = storage_factory.configure_object_store(cfg, true).await {
         warn!(error = %err, backend, root, "failed to apply cluster object store config");
     } else {
-        info!(backend, root, "reconciled cluster object store configuration");
+        info!(
+            backend,
+            root, "reconciled cluster object store configuration"
+        );
     }
 }
 
@@ -1583,7 +1604,10 @@ pub(crate) async fn apply_stored_write_buffer_config(
     if let Err(err) = storage_factory.configure_write_buffer(wb_cfg).await {
         warn!(error = %err, "failed to apply cluster write_buffer config");
     } else {
-        info!(enabled = spec.enabled, "reconciled cluster write_buffer configuration");
+        info!(
+            enabled = spec.enabled,
+            "reconciled cluster write_buffer configuration"
+        );
     }
 }
 
@@ -1635,7 +1659,8 @@ async fn spawn_cluster_config_watcher(
                             let Ok(key_str) = std::str::from_utf8(&key) else {
                                 continue;
                             };
-                            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&value) else {
+                            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&value)
+                            else {
                                 continue;
                             };
                             match key_str {

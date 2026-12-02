@@ -81,7 +81,10 @@ Use Cases:
         dry_run: bool,
         #[arg(long, default_value_t = 60, help = "Per-topic timeout seconds")]
         timeout_seconds: u32,
-        #[arg(long, help = "Unload even if reliable topics' stored messages stay behind (local storage)")]
+        #[arg(
+            long,
+            help = "Unload even if reliable topics' stored messages stay behind (local storage)"
+        )]
         force: bool,
     },
     #[command(
@@ -155,7 +158,10 @@ When to Use:
         dry_run: bool,
         #[arg(long, help = "Maximum number of topic moves to execute")]
         max_moves: Option<u32>,
-        #[arg(long, help = "Rebalance even if reliable topics' stored messages stay behind (local storage)")]
+        #[arg(
+            long,
+            help = "Rebalance even if reliable topics' stored messages stay behind (local storage)"
+        )]
         force: bool,
     },
 }
@@ -350,7 +356,9 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
 
                 if cv_percent >= 30.0 {
                     println!();
-                    println!("💡 Recommendation: Run 'danube broker rebalance' to balance the cluster");
+                    println!(
+                        "💡 Recommendation: Run 'danube broker rebalance' to balance the cluster"
+                    );
                 }
             }
         }

@@ -6,7 +6,6 @@
 /// - [`recovery`]           — Crash recovery: download active_segment for WAL replay
 /// - [`rotation_listener`]  — Background task: clean up Valkey on WAL rotation
 /// - [`stream_reader`]      — Warm-tier read path via XRANGE
-
 mod client;
 pub mod config;
 pub mod recovery;

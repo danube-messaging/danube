@@ -283,12 +283,17 @@ async fn reliable_shared_reconnection_failover_to_another_consumer() -> Result<(
     }
 
     // Phase 4: Verify the failover message was eventually delivered
-    let all_received: Vec<String> = received_by_c1.iter().chain(received_by_c2.iter()).cloned().collect();
+    let all_received: Vec<String> = received_by_c1
+        .iter()
+        .chain(received_by_c2.iter())
+        .cloned()
+        .collect();
     assert!(
         all_received.contains(&pending_payload),
         "CRITICAL: The surviving consumer must eventually receive the unacked message '{}'. \
          This validates automatic failover with dispatch window. Received: {:?}",
-        pending_payload, all_received
+        pending_payload,
+        all_received
     );
 
     // Verify all messages were received across both consumers

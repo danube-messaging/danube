@@ -38,7 +38,9 @@ impl TopicCluster {
         schema_ref: Option<SchemaReference>,
         policies: Option<Policies>,
     ) -> Result<(), Status> {
-        let ds = self.validate_topic_creation(topic_name, dispatch_strategy).await?;
+        let ds = self
+            .validate_topic_creation(topic_name, dispatch_strategy)
+            .await?;
 
         // A deletion of a topic with the same name is still running: its owner may still
         // be removing files, and storage is keyed by topic name.
@@ -76,7 +78,9 @@ impl TopicCluster {
         schema_ref: Option<SchemaReference>,
         policies: Option<Policies>,
     ) -> Result<(), Status> {
-        let ds = self.validate_topic_creation(topic_name, dispatch_strategy).await?;
+        let ds = self
+            .validate_topic_creation(topic_name, dispatch_strategy)
+            .await?;
 
         self.create_on_cluster_direct(topic_name, ds, schema_ref, policies)
             .await
@@ -373,10 +377,8 @@ impl TopicCluster {
                     .await?;
             }
             None => {
-                let path = crate::utils::join_path(&[
-                    crate::resources::BASE_UNASSIGNED_PATH,
-                    topic_name,
-                ]);
+                let path =
+                    crate::utils::join_path(&[crate::resources::BASE_UNASSIGNED_PATH, topic_name]);
                 let _ = self.resources.cluster.delete(&path).await;
             }
         }

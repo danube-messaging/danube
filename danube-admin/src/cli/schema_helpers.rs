@@ -30,4 +30,3 @@ pub fn validate_schema_format(data: &[u8], schema_type: SchemaType) -> Result<()
     }
     Ok(())
 }
-

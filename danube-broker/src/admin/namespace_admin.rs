@@ -1,6 +1,6 @@
 use crate::admin::DanubeAdminImpl;
-use crate::security::authz::{enforce_authorization, Permission, Resource};
 use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::admin_proto::{
     namespace_admin_server::NamespaceAdmin, NamespaceRequest, NamespaceResponse, PolicyResponse,
     TopicListResponse,
@@ -26,7 +26,8 @@ impl NamespaceAdmin for DanubeAdminImpl {
             &Resource::Namespace(req.name.clone()),
             Permission::ManageNamespace,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         let topics = self
             .resources
@@ -53,7 +54,8 @@ impl NamespaceAdmin for DanubeAdminImpl {
             &Resource::Namespace(req.name.clone()),
             Permission::ManageNamespace,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         let policies = match self.resources.namespace.get_policies(&req.name).await {
             Ok(policies) => policies,
@@ -100,7 +102,8 @@ impl NamespaceAdmin for DanubeAdminImpl {
             &Resource::Namespace(req.name.clone()),
             Permission::ManageNamespace,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
         let service = self.broker_service.as_ref();
 
         let success = match service.create_namespace_if_absent(&req.name).await {
@@ -141,7 +144,8 @@ impl NamespaceAdmin for DanubeAdminImpl {
             &Resource::Namespace(req.name.clone()),
             Permission::ManageNamespace,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
         let service = self.broker_service.as_ref();
 
         let success = match service.delete_namespace(&req.name).await {

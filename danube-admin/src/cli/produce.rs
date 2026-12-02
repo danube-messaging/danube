@@ -51,7 +51,12 @@ pub struct Produce {
     pub interval: u64,
 
     /// Producer name
-    #[arg(short = 'n', long, default_value = "danube-producer", help_heading = "Sending")]
+    #[arg(
+        short = 'n',
+        long,
+        default_value = "danube-producer",
+        help_heading = "Sending"
+    )]
     pub producer_name: String,
 
     /// Partitions to use when the topic is auto-created
@@ -68,7 +73,12 @@ pub struct Produce {
     pub schema_subject: Option<String>,
 
     /// Pin an exact schema version
-    #[arg(long, requires = "schema_subject", conflicts_with = "schema_min_version", help_heading = "Schema")]
+    #[arg(
+        long,
+        requires = "schema_subject",
+        conflicts_with = "schema_min_version",
+        help_heading = "Schema"
+    )]
     pub schema_version: Option<u32>,
 
     /// Require at least this schema version
@@ -188,7 +198,12 @@ pub async fn handle(produce: Produce) -> Result<()> {
 
         match send_res {
             Ok(message_id) => {
-                println!("Message {}/{} sent (ID: {})", i + 1, produce.count, message_id);
+                println!(
+                    "Message {}/{} sent (ID: {})",
+                    i + 1,
+                    produce.count,
+                    message_id
+                );
                 success_count += 1;
             }
             Err(e) => {

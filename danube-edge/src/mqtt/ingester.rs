@@ -130,14 +130,18 @@ impl MqttIngester {
             .storage_factory
             .for_topic(topic_name)
             .await
-            .map_err(|e| anyhow::anyhow!("failed to get storage for topic '{}': {}", topic_name, e))?;
+            .map_err(|e| {
+                anyhow::anyhow!("failed to get storage for topic '{}': {}", topic_name, e)
+            })?;
 
         let mut buffers = self.buffers.lock().await;
-        buffers.entry(topic_name.to_string()).or_insert(TopicBuffer {
-            messages: Vec::with_capacity(self.config.batch_size),
-            storage,
-            last_flush: Instant::now(),
-        });
+        buffers
+            .entry(topic_name.to_string())
+            .or_insert(TopicBuffer {
+                messages: Vec::with_capacity(self.config.batch_size),
+                storage,
+                last_flush: Instant::now(),
+            });
 
         info!(topic = %topic_name, "MQTT ingester: topic provisioned");
         Ok(())
@@ -281,11 +285,7 @@ impl MqttIngester {
             }
         }
 
-        info!(
-            flushed,
-            lost,
-            "MQTT ingester: shutdown flush complete"
-        );
+        info!(flushed, lost, "MQTT ingester: shutdown flush complete");
     }
 
     /// Flush a topic buffer to the WAL via `append_batch`.

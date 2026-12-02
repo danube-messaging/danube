@@ -20,19 +20,19 @@ pub(crate) struct TopicMetricsSnapshot {
     // Counters (cumulative)
     pub messages_in_total: u64,
     pub bytes_in_total: u64,
-    
+
     // Gauges (current values)
     pub active_producers: usize,
     pub active_consumers: usize,
     pub active_subscriptions: usize,
-    
+
     // Aggregated lag from all subscriptions (not currently used)
     #[allow(dead_code)]
     pub total_backlog_messages: u64,
 }
 
 /// Global metrics collector
-/// 
+///
 /// This structure pulls metrics directly from registered topics on demand for
 /// LoadReport generation, eliminating write-lock contention on message publishing.
 #[derive(Debug, Clone)]
@@ -61,7 +61,7 @@ impl MetricsCollector {
         let mut reg = self.topic_registry.write().await;
         *reg = Some(registry);
     }
-    
+
     /// Record a message published to a topic (legacy fallback)
     #[allow(dead_code)]
     pub async fn record_message_in(&self, topic_name: &str, bytes: u64) {
@@ -70,28 +70,28 @@ impl MetricsCollector {
         snapshot.messages_in_total += 1;
         snapshot.bytes_in_total += bytes;
     }
-    
+
     /// Update producer count for a topic
     pub async fn set_producer_count(&self, topic_name: &str, count: usize) {
         let mut topics = self.topics.write().await;
         let snapshot = topics.entry(topic_name.to_string()).or_default();
         snapshot.active_producers = count;
     }
-    
+
     /// Update consumer count for a topic
     pub async fn set_consumer_count(&self, topic_name: &str, count: usize) {
         let mut topics = self.topics.write().await;
         let snapshot = topics.entry(topic_name.to_string()).or_default();
         snapshot.active_consumers = count;
     }
-    
+
     /// Update subscription count for a topic
     pub async fn set_subscription_count(&self, topic_name: &str, count: usize) {
         let mut topics = self.topics.write().await;
         let snapshot = topics.entry(topic_name.to_string()).or_default();
         snapshot.active_subscriptions = count;
     }
-    
+
     /// Update total backlog for a topic (aggregate from all subscriptions)
     /// Not currently used - lag tracking was deferred
     #[allow(dead_code)]
@@ -100,13 +100,11 @@ impl MetricsCollector {
         let snapshot = topics.entry(topic_name.to_string()).or_default();
         snapshot.total_backlog_messages = backlog;
     }
-    
+
     /// Get snapshot for a specific topic
     #[allow(dead_code)]
     pub async fn get_topic_snapshot(&self, topic_name: &str) -> Option<TopicMetricsSnapshot> {
-        let registry_opt = {
-            self.topic_registry.read().await.clone()
-        };
+        let registry_opt = { self.topic_registry.read().await.clone() };
 
         if let Some(registry) = registry_opt {
             if let Some(topic) = registry.get_topic(topic_name) {
@@ -116,12 +114,10 @@ impl MetricsCollector {
         let topics = self.topics.read().await;
         topics.get(topic_name).cloned()
     }
-    
+
     /// Get all topic snapshots
     pub async fn get_all_snapshots(&self) -> HashMap<String, TopicMetricsSnapshot> {
-        let registry_opt = {
-            self.topic_registry.read().await.clone()
-        };
+        let registry_opt = { self.topic_registry.read().await.clone() };
 
         if let Some(registry) = registry_opt {
             let mut result = HashMap::new();
@@ -138,7 +134,7 @@ impl MetricsCollector {
             self.topics.read().await.clone()
         }
     }
-    
+
     /// Remove a topic (when it's deleted)
     /// Not currently called - topics remain in metrics map
     #[allow(dead_code)]

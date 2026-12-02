@@ -25,9 +25,7 @@ mod common;
 use arrow_array::cast::AsArray;
 use arrow_schema::{DataType as ArrowType, Field, Schema as ArrowSchema};
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
-use iceberg::spec::{
-    NestedField, PrimitiveType, Schema as IcebergSchema, Type,
-};
+use iceberg::spec::{NestedField, PrimitiveType, Schema as IcebergSchema, Type};
 use std::collections::HashMap;
 
 // ============================================================================
@@ -35,14 +33,10 @@ use std::collections::HashMap;
 // ============================================================================
 
 fn arrow_to_iceberg_schema(arrow_schema: &ArrowSchema) -> IcebergSchema {
-    arrow_schema_to_schema_auto_assign_ids(arrow_schema)
-        .expect("arrow to iceberg conversion")
+    arrow_schema_to_schema_auto_assign_ids(arrow_schema).expect("arrow to iceberg conversion")
 }
 
-fn schema_diff(
-    existing: &IcebergSchema,
-    new: &IcebergSchema,
-) -> Result<Vec<NestedField>, String> {
+fn schema_diff(existing: &IcebergSchema, new: &IcebergSchema) -> Result<Vec<NestedField>, String> {
     let existing_fields: HashMap<&str, &NestedField> = existing
         .as_struct()
         .fields()
@@ -94,13 +88,25 @@ fn arrow_to_iceberg_primitive_types() {
     let fields: Vec<_> = iceberg_schema.as_struct().fields().iter().collect();
 
     assert_eq!(fields.len(), 7);
-    assert_eq!(*fields[0].field_type, Type::Primitive(PrimitiveType::Boolean));
+    assert_eq!(
+        *fields[0].field_type,
+        Type::Primitive(PrimitiveType::Boolean)
+    );
     assert_eq!(*fields[1].field_type, Type::Primitive(PrimitiveType::Int));
     assert_eq!(*fields[2].field_type, Type::Primitive(PrimitiveType::Long));
     assert_eq!(*fields[3].field_type, Type::Primitive(PrimitiveType::Float));
-    assert_eq!(*fields[4].field_type, Type::Primitive(PrimitiveType::Double));
-    assert_eq!(*fields[5].field_type, Type::Primitive(PrimitiveType::String));
-    assert_eq!(*fields[6].field_type, Type::Primitive(PrimitiveType::Binary));
+    assert_eq!(
+        *fields[4].field_type,
+        Type::Primitive(PrimitiveType::Double)
+    );
+    assert_eq!(
+        *fields[5].field_type,
+        Type::Primitive(PrimitiveType::String)
+    );
+    assert_eq!(
+        *fields[6].field_type,
+        Type::Primitive(PrimitiveType::Binary)
+    );
 }
 
 /// Verifies that field names are preserved and IDs are auto-assigned.
@@ -122,10 +128,16 @@ fn arrow_to_iceberg_field_names_and_required() {
     assert!(fields[0].required, "offset should be required");
 
     assert_eq!(fields[1].name, "temperature");
-    assert!(!fields[1].required, "temperature should be optional (not required)");
+    assert!(
+        !fields[1].required,
+        "temperature should be optional (not required)"
+    );
 
     assert_eq!(fields[2].name, "unit");
-    assert!(!fields[2].required, "unit should be optional (not required)");
+    assert!(
+        !fields[2].required,
+        "unit should be optional (not required)"
+    );
 }
 
 /// Verifies that the Danube envelope schema (binary payloads) converts correctly.
@@ -148,8 +160,14 @@ fn arrow_to_iceberg_envelope_schema() {
     assert_eq!(fields.len(), 4);
     assert_eq!(*fields[0].field_type, Type::Primitive(PrimitiveType::Long));
     assert_eq!(*fields[1].field_type, Type::Primitive(PrimitiveType::Long));
-    assert_eq!(*fields[2].field_type, Type::Primitive(PrimitiveType::String));
-    assert_eq!(*fields[3].field_type, Type::Primitive(PrimitiveType::Binary));
+    assert_eq!(
+        *fields[2].field_type,
+        Type::Primitive(PrimitiveType::String)
+    );
+    assert_eq!(
+        *fields[3].field_type,
+        Type::Primitive(PrimitiveType::Binary)
+    );
 }
 
 /// Verifies that schema_diff detects new fields (additive schema evolution).
@@ -192,13 +210,17 @@ fn schema_diff_no_changes() {
 /// that's an incompatible change. The diff should return an error.
 #[test]
 fn schema_diff_incompatible_type_change() {
-    let existing = arrow_to_iceberg_schema(&ArrowSchema::new(vec![
-        Field::new("temperature", ArrowType::Float64, true),
-    ]));
+    let existing = arrow_to_iceberg_schema(&ArrowSchema::new(vec![Field::new(
+        "temperature",
+        ArrowType::Float64,
+        true,
+    )]));
 
-    let new = arrow_to_iceberg_schema(&ArrowSchema::new(vec![
-        Field::new("temperature", ArrowType::Utf8, true),
-    ]));
+    let new = arrow_to_iceberg_schema(&ArrowSchema::new(vec![Field::new(
+        "temperature",
+        ArrowType::Utf8,
+        true,
+    )]));
 
     let result = schema_diff(&existing, &new);
     assert!(result.is_err(), "type change should be rejected");
@@ -269,9 +291,9 @@ fn envelope_batch_roundtrip() {
     use arrow_array::RecordBatch;
     use std::sync::Arc;
 
-    let messages: Vec<DecodedMessage> = (0..5).map(|i| {
-        make_decoded(i, format!("payload-{}", i).as_bytes())
-    }).collect();
+    let messages: Vec<DecodedMessage> = (0..5)
+        .map(|i| make_decoded(i, format!("payload-{}", i).as_bytes()))
+        .collect();
 
     let schema = Arc::new(ArrowSchema::new(vec![
         Field::new("offset", ArrowType::Int64, false),
@@ -300,12 +322,15 @@ fn envelope_batch_roundtrip() {
             Arc::new(producers.finish()),
             Arc::new(payloads.finish()),
         ],
-    ).unwrap();
+    )
+    .unwrap();
 
     assert_eq!(batch.num_rows(), 5);
     assert_eq!(batch.num_columns(), 4);
 
-    let read_offsets = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
+    let read_offsets = batch
+        .column(0)
+        .as_primitive::<arrow_array::types::Int64Type>();
     for i in 0..5 {
         assert_eq!(read_offsets.value(i), i as i64);
     }

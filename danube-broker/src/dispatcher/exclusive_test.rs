@@ -28,7 +28,7 @@ use std::time::Duration;
 use danube_core::message::{MessageID, StreamMessage};
 use danube_core::storage::PersistentStorage;
 use danube_persistent_storage::wal::{Wal, WalConfig};
-use danube_persistent_storage::{WalStorage, TieredStorage};
+use danube_persistent_storage::{TieredStorage, WalStorage};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -54,7 +54,7 @@ fn make_msg(req_id: u64, topic_off: u64, topic: &str) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -95,10 +95,7 @@ async fn reliable_single_ack_gating() {
 
     // Dispatcher with reliable engine (start: Latest)
     let engine = SubscriptionEngine::new("sub-a".to_string(), Arc::new(ts.clone()));
-    let dispatcher = Dispatcher::reliable_exclusive(
-        engine,
-        None,
-    );
+    let dispatcher = Dispatcher::reliable_exclusive(engine, None);
 
     // Consumer wiring: use a channel to capture dispatched messages
     let (tx, mut rx) = mpsc::channel(8);
@@ -200,7 +197,10 @@ async fn non_reliable_single_full_channel_drops_without_blocking() {
     let (tx, mut rx) = mpsc::channel(1);
     let fill_tx = tx.clone();
     let consumer = Consumer::new_with_stream(44, "c3", 0, topic, "sub", tx);
-    dispatcher.add_consumer(consumer).await.expect("add consumer");
+    dispatcher
+        .add_consumer(consumer)
+        .await
+        .expect("add consumer");
 
     let proto_msg: danube_core::proto::StreamMessage = make_msg(300, 0, topic).into();
     fill_tx

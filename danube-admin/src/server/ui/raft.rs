@@ -1,6 +1,6 @@
-use std::sync::Arc;
 use axum::{extract::State, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use tracing::info;
 
 use crate::server::app::AppState;

@@ -1,15 +1,15 @@
-use std::sync::Arc;
-use std::time::Instant;
 use axum::{
     extract::{Path, State},
     response::IntoResponse,
     Json,
 };
-use serde::{Deserialize, Serialize};
 use danube_core::proto::danube_schema::{
-    GetLatestSchemaRequest, ListVersionsRequest, ListSubjectsRequest,
-    SetCompatibilityModeRequest, DeleteSchemaVersionRequest,
+    DeleteSchemaVersionRequest, GetLatestSchemaRequest, ListSubjectsRequest, ListVersionsRequest,
+    SetCompatibilityModeRequest,
 };
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+use std::time::Instant;
 
 use crate::server::app::{AppState, CacheEntry};
 
@@ -78,9 +78,7 @@ pub struct SchemaActionResponse {
     pub message: String,
 }
 
-pub async fn list_schemas(
-    State(state): State<Arc<AppState>>,
-) -> impl IntoResponse {
+pub async fn list_schemas(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     // Check Cache
     {
         let cache = state.schemas_cache.lock().await;
@@ -165,12 +163,16 @@ pub async fn schema_detail(
 
     let latest_res = match latest_fut.await {
         Ok(r) => r,
-        Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     };
 
     let versions_res = match versions_fut.await {
         Ok(r) => r,
-        Err(e) => return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => {
+            return (axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
     };
 
     let latest_schema = match latest_res {
@@ -258,7 +260,8 @@ pub async fn schema_actions(
                         axum::http::StatusCode::BAD_REQUEST,
                         Json(SchemaActionResponse {
                             success: false,
-                            message: "Missing compatibility_mode for set_compatibility action".to_string(),
+                            message: "Missing compatibility_mode for set_compatibility action"
+                                .to_string(),
                         }),
                     )
                         .into_response()
@@ -268,7 +271,11 @@ pub async fn schema_actions(
                 subject: req.subject.clone(),
                 compatibility_mode: mode,
             };
-            state.client.set_compatibility_mode(request).await.map(|r| r.success)
+            state
+                .client
+                .set_compatibility_mode(request)
+                .await
+                .map(|r| r.success)
         }
         "delete_version" => {
             let version = match req.version {
@@ -288,7 +295,11 @@ pub async fn schema_actions(
                 subject: req.subject.clone(),
                 version,
             };
-            state.client.delete_schema_version(request).await.map(|r| r.success)
+            state
+                .client
+                .delete_schema_version(request)
+                .await
+                .map(|r| r.success)
         }
         _ => Err(anyhow::anyhow!("Unsupported action: {}", action)),
     };
@@ -313,12 +324,10 @@ pub async fn schema_actions(
             })
             .into_response()
         }
-        Err(e) => {
-            Json(SchemaActionResponse {
-                success: false,
-                message: e.to_string(),
-            })
-            .into_response()
-        }
+        Err(e) => Json(SchemaActionResponse {
+            success: false,
+            message: e.to_string(),
+        })
+        .into_response(),
     }
 }

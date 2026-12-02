@@ -154,7 +154,12 @@ replicates them to the cloud Danube cluster at --cloud-endpoint.",
 #[derive(Debug, Args, Clone, Default)]
 pub(crate) struct NetworkArgs {
     /// Client + admin gRPC listen address [default: 127.0.0.1:6650]
-    #[arg(long, value_name = "ADDR", env = "DANUBE_LISTEN", help_heading = "Network")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        env = "DANUBE_LISTEN",
+        help_heading = "Network"
+    )]
     pub(crate) listen: Option<String>,
 
     /// Serve the admin gRPC API on a separate address (default: shared with --listen)
@@ -166,7 +171,12 @@ pub(crate) struct NetworkArgs {
     pub(crate) metrics_listen: Option<String>,
 
     /// Host[:port] clients and peers use to reach this node
-    #[arg(long, value_name = "HOST:PORT", env = "DANUBE_ADVERTISED_ADDR", help_heading = "Network")]
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        env = "DANUBE_ADVERTISED_ADDR",
+        help_heading = "Network"
+    )]
     pub(crate) advertised_addr: Option<String>,
 
     /// External proxy / ingress URL handed to clients
@@ -178,7 +188,13 @@ pub(crate) struct NetworkArgs {
 #[derive(Debug, Args, Clone, Default)]
 pub(crate) struct SecurityArgs {
     /// Authentication mode [default: none]
-    #[arg(long, value_enum, value_name = "MODE", env = "DANUBE_AUTH", help_heading = "Security")]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        env = "DANUBE_AUTH",
+        help_heading = "Security"
+    )]
     pub(crate) auth: Option<AuthMode>,
 
     /// Server TLS certificate (PEM)
@@ -197,13 +213,22 @@ pub(crate) struct SecurityArgs {
     pub(crate) ca_cert: Option<String>,
 
     /// JWT HMAC signing secret
-    #[arg(long, value_name = "SECRET", env = "DANUBE_JWT_SECRET", hide_env_values = true,
-          help_heading = "Security")]
+    #[arg(
+        long,
+        value_name = "SECRET",
+        env = "DANUBE_JWT_SECRET",
+        hide_env_values = true,
+        help_heading = "Security"
+    )]
     pub(crate) jwt_secret: Option<String>,
 
     /// JWT subject granted super-admin rights (repeatable or comma-separated)
-    #[arg(long = "super-admin", value_name = "SUBJECT", value_delimiter = ',',
-          help_heading = "Security")]
+    #[arg(
+        long = "super-admin",
+        value_name = "SUBJECT",
+        value_delimiter = ',',
+        help_heading = "Security"
+    )]
     pub(crate) super_admins: Vec<String>,
 }
 
@@ -242,7 +267,12 @@ pub(crate) struct StandaloneArgs {
     pub(crate) data_dir: Option<String>,
 
     /// Raft transport port of the local metadata log
-    #[arg(long, value_name = "PORT", default_value_t = 7650, help_heading = "Network")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = 7650,
+        help_heading = "Network"
+    )]
     pub(crate) raft_port: u16,
 
     #[command(flatten)]
@@ -273,8 +303,13 @@ pub(crate) struct ClusterArgs {
     pub(crate) single_node: bool,
 
     /// Raft addresses of the initial members; the lowest node id bootstraps
-    #[arg(long, value_name = "HOST:PORT,...", value_delimiter = ',', env = "DANUBE_SEED_NODES",
-          help_heading = "Membership")]
+    #[arg(
+        long,
+        value_name = "HOST:PORT,...",
+        value_delimiter = ',',
+        env = "DANUBE_SEED_NODES",
+        help_heading = "Membership"
+    )]
     pub(crate) seed_nodes: Vec<String>,
 
     /// Wait to be added via `danube cluster node add` (pair with --admin-listen)
@@ -282,7 +317,12 @@ pub(crate) struct ClusterArgs {
     pub(crate) join: bool,
 
     /// Raft transport port
-    #[arg(long, value_name = "PORT", default_value_t = 7650, help_heading = "Network")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = 7650,
+        help_heading = "Network"
+    )]
     pub(crate) raft_port: u16,
 
     #[command(flatten)]
@@ -303,17 +343,32 @@ pub(crate) struct EdgeArgs {
     pub(crate) data_dir: String,
 
     /// Unique name of this edge node
-    #[arg(long, value_name = "NAME", env = "DANUBE_EDGE_NAME", help_heading = "Edge")]
+    #[arg(
+        long,
+        value_name = "NAME",
+        env = "DANUBE_EDGE_NAME",
+        help_heading = "Edge"
+    )]
     pub(crate) name: String,
 
     /// Cloud Danube cluster endpoint, e.g. https://danube.example.com:6650
-    #[arg(long, value_name = "URL", env = "DANUBE_CLOUD_ENDPOINT",
-          required_unless_present = "recovery_config", help_heading = "Edge")]
+    #[arg(
+        long,
+        value_name = "URL",
+        env = "DANUBE_CLOUD_ENDPOINT",
+        required_unless_present = "recovery_config",
+        help_heading = "Edge"
+    )]
     pub(crate) cloud_endpoint: Option<String>,
 
     /// Token used to authenticate to the cloud cluster
-    #[arg(long, value_name = "TOKEN", env = "DANUBE_CLOUD_TOKEN", hide_env_values = true,
-          help_heading = "Edge")]
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = "DANUBE_CLOUD_TOKEN",
+        hide_env_values = true,
+        help_heading = "Edge"
+    )]
     pub(crate) cloud_token: Option<String>,
 
     /// MQTT listen address [default: 0.0.0.0:1883]
@@ -321,7 +376,12 @@ pub(crate) struct EdgeArgs {
     pub(crate) mqtt_listen: Option<String>,
 
     /// Raft transport port of the local metadata log
-    #[arg(long, value_name = "PORT", default_value_t = 7650, help_heading = "Network")]
+    #[arg(
+        long,
+        value_name = "PORT",
+        default_value_t = 7650,
+        help_heading = "Network"
+    )]
     pub(crate) raft_port: u16,
 
     #[command(flatten)]
@@ -587,7 +647,11 @@ fn absolute(path: &str) -> String {
 }
 
 /// Human-readable startup summary (printed to stderr) plus safety warnings.
-pub(crate) fn render_summary(opts: &UpOptions, state: &DataDirState, view: &ResolvedView) -> String {
+pub(crate) fn render_summary(
+    opts: &UpOptions,
+    state: &DataDirState,
+    view: &ResolvedView,
+) -> String {
     let mut out = String::new();
     let line = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {:<14}{}\n", k, v));
 
@@ -608,7 +672,11 @@ pub(crate) fn render_summary(opts: &UpOptions, state: &DataDirState, view: &Reso
         &format!(
             "{}{}  [{}]",
             absolute(&opts.data_dir),
-            if opts.data_dir_defaulted { " (default)" } else { "" },
+            if opts.data_dir_defaulted {
+                " (default)"
+            } else {
+                ""
+            },
             state_txt
         ),
     );
@@ -637,11 +705,17 @@ pub(crate) fn render_summary(opts: &UpOptions, state: &DataDirState, view: &Reso
         Membership::Join => line(&mut out, "membership", "join existing cluster"),
     }
     if opts.mode == BrokerMode::Edge {
-        line(&mut out, "edge name", opts.edge_name.as_deref().unwrap_or("-"));
+        line(
+            &mut out,
+            "edge name",
+            opts.edge_name.as_deref().unwrap_or("-"),
+        );
         line(
             &mut out,
             "cloud",
-            opts.cloud_endpoint.as_deref().unwrap_or("(from recovery config)"),
+            opts.cloud_endpoint
+                .as_deref()
+                .unwrap_or("(from recovery config)"),
         );
         line(
             &mut out,
@@ -650,7 +724,11 @@ pub(crate) fn render_summary(opts: &UpOptions, state: &DataDirState, view: &Reso
         );
     }
     if let Some(rc) = &opts.recovery_config {
-        line(&mut out, "recovery", &format!("{} (break-glass override)", rc));
+        line(
+            &mut out,
+            "recovery",
+            &format!("{} (break-glass override)", rc),
+        );
     }
 
     for warning in warnings(opts, state) {
@@ -677,7 +755,10 @@ pub(crate) fn warnings(opts: &UpOptions, state: &DataDirState) -> Vec<String> {
                 .to_string(),
         );
     }
-    if opts.membership == Membership::Join && opts.admin_addr.is_none() && *state == DataDirState::Fresh {
+    if opts.membership == Membership::Join
+        && opts.admin_addr.is_none()
+        && *state == DataDirState::Fresh
+    {
         w.push(
             "--join without --admin-listen: the shared --listen port only opens after this node \
              becomes a member,\n           so `danube cluster node add --node-addr ...` cannot reach it. \
@@ -743,7 +824,14 @@ mod tests {
         assert_eq!(o.membership, Membership::Implicit);
         let o = up(&["cluster", "--data-dir", "/d", "--single-node"]).unwrap();
         assert_eq!(o.membership, Membership::SingleNode);
-        let o = up(&["cluster", "--data-dir", "/d", "--seed-nodes", "n1:7650, n2:7650"]).unwrap();
+        let o = up(&[
+            "cluster",
+            "--data-dir",
+            "/d",
+            "--seed-nodes",
+            "n1:7650, n2:7650",
+        ])
+        .unwrap();
         assert_eq!(o.membership, Membership::Seeds);
         assert_eq!(o.seed_nodes, vec!["n1:7650", "n2:7650"]);
         let o = up(&["cluster", "--data-dir", "/d", "--join"]).unwrap();
@@ -753,7 +841,15 @@ mod tests {
 
     #[test]
     fn cluster_membership_flags_conflict() {
-        let err = up(&["cluster", "--data-dir", "/d", "--join", "--seed-nodes", "a:1"]).unwrap_err();
+        let err = up(&[
+            "cluster",
+            "--data-dir",
+            "/d",
+            "--join",
+            "--seed-nodes",
+            "a:1",
+        ])
+        .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
         let err = up(&["cluster", "--data-dir", "/d", "--single-node", "--join"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
@@ -764,11 +860,27 @@ mod tests {
         let err = up(&["edge", "--data-dir", "/d", "--name", "e1"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
         assert!(err.to_string().contains("--cloud-endpoint"));
-        let err = up(&["edge", "--data-dir", "/d", "--cloud-endpoint", "http://c:6650"]).unwrap_err();
+        let err = up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--cloud-endpoint",
+            "http://c:6650",
+        ])
+        .unwrap_err();
         assert!(err.to_string().contains("--name"));
         let o = up(&[
-            "edge", "--data-dir", "/d", "--name", "e1", "--cloud-endpoint", "https://c:6650",
-            "--mqtt-listen", "0.0.0.0:1884", "--cloud-token", "t",
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--mqtt-listen",
+            "0.0.0.0:1884",
+            "--cloud-token",
+            "t",
         ])
         .unwrap();
         assert_eq!(o.mode, BrokerMode::Edge);
@@ -779,7 +891,16 @@ mod tests {
 
     #[test]
     fn edge_cloud_endpoint_optional_with_recovery_config() {
-        let o = up(&["edge", "--data-dir", "/d", "--name", "e1", "--recovery-config", "r.yaml"]).unwrap();
+        let o = up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--recovery-config",
+            "r.yaml",
+        ])
+        .unwrap();
         assert!(o.cloud_endpoint.is_none());
     }
 
@@ -788,10 +909,26 @@ mod tests {
         let err = up(&["standalone", "--auth", "tls"]).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
         let o = up(&[
-            "cluster", "--data-dir", "/d", "--single-node", "--auth", "tls",
-            "--tls-cert", "c.pem", "--tls-key", "k.pem", "--ca-cert", "ca.pem",
-            "--jwt-secret", "s", "--super-admin", "admin,ops", "--super-admin", "root",
-            "--role", "lakehouse",
+            "cluster",
+            "--data-dir",
+            "/d",
+            "--single-node",
+            "--auth",
+            "tls",
+            "--tls-cert",
+            "c.pem",
+            "--tls-key",
+            "k.pem",
+            "--ca-cert",
+            "ca.pem",
+            "--jwt-secret",
+            "s",
+            "--super-admin",
+            "admin,ops",
+            "--super-admin",
+            "root",
+            "--role",
+            "lakehouse",
         ])
         .unwrap();
         assert_eq!(o.auth, Some(AuthMode::Tls));
@@ -802,9 +939,21 @@ mod tests {
     #[test]
     fn network_and_node_flags() {
         let o = up(&[
-            "standalone", "--listen", "0.0.0.0:6650", "--admin-listen", "0.0.0.0:6651",
-            "--metrics-listen", "0.0.0.0:9040", "--advertised-addr", "broker1:6650",
-            "--connect-url", "https://proxy:443", "--wal-dir", "/mnt/nvme", "--raft-port", "7700",
+            "standalone",
+            "--listen",
+            "0.0.0.0:6650",
+            "--admin-listen",
+            "0.0.0.0:6651",
+            "--metrics-listen",
+            "0.0.0.0:9040",
+            "--advertised-addr",
+            "broker1:6650",
+            "--connect-url",
+            "https://proxy:443",
+            "--wal-dir",
+            "/mnt/nvme",
+            "--raft-port",
+            "7700",
             "--dry-run",
         ])
         .unwrap();
@@ -835,9 +984,15 @@ mod tests {
     fn data_dir_marker_guards_mode() {
         let tmp = std::env::temp_dir().join(format!("danube-marker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(inspect_data_dir(&tmp, BrokerMode::Cluster).unwrap(), DataDirState::Fresh);
+        assert_eq!(
+            inspect_data_dir(&tmp, BrokerMode::Cluster).unwrap(),
+            DataDirState::Fresh
+        );
         write_node_marker(&tmp, BrokerMode::Cluster).unwrap();
-        assert_eq!(inspect_data_dir(&tmp, BrokerMode::Cluster).unwrap(), DataDirState::Existing);
+        assert_eq!(
+            inspect_data_dir(&tmp, BrokerMode::Cluster).unwrap(),
+            DataDirState::Existing
+        );
         let err = inspect_data_dir(&tmp, BrokerMode::Standalone).unwrap_err();
         assert!(err.to_string().contains("refusing to start"));
         let _ = std::fs::remove_dir_all(&tmp);

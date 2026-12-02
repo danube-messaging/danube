@@ -48,10 +48,10 @@
 //! - Real-time analytics where sampling is sufficient
 //! - Non-durable shared subscriptions
 
+use super::super::shared::SharedConsumerState;
+use crate::consumer::ConsumerSendStatus;
 use anyhow::Result;
 use danube_core::message::StreamMessage;
-use crate::consumer::ConsumerSendStatus;
-use super::super::shared::SharedConsumerState;
 
 /// Direct non-reliable shared dispatch.
 ///
@@ -93,7 +93,9 @@ async fn dispatch_round_robin(state: &mut SharedConsumerState, msg: StreamMessag
     if saw_full {
         Ok(())
     } else if saw_healthy {
-        Err(anyhow::anyhow!("Failed to dispatch to any healthy consumer"))
+        Err(anyhow::anyhow!(
+            "Failed to dispatch to any healthy consumer"
+        ))
     } else {
         Err(anyhow::anyhow!("No consumers available"))
     }

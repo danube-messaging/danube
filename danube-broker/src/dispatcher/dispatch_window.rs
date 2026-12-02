@@ -287,11 +287,7 @@ impl DispatchWindow {
     /// Returns the list of all PendingDelivery entries.
     #[allow(dead_code)]
     pub(super) fn drain(&mut self) -> Vec<PendingDelivery> {
-        let entries: Vec<PendingDelivery> = self
-            .in_flight
-            .values()
-            .cloned()
-            .collect();
+        let entries: Vec<PendingDelivery> = self.in_flight.values().cloned().collect();
         self.in_flight.clear();
         entries
     }

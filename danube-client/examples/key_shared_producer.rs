@@ -32,23 +32,26 @@ async fn main() -> Result<()> {
         .build()?;
 
     producer.create().await?;
-    println!("✅ Producer '{}' created on topic '{}'", producer_name, topic);
+    println!(
+        "✅ Producer '{}' created on topic '{}'",
+        producer_name, topic
+    );
     println!();
 
     // Simulate order events with different routing keys.
     // In a Key-Shared subscription, all "payment" events go to the same
     // consumer, all "shipping" events go to the same consumer, etc.
     let events = [
-        ("payment",  "Payment received for order #1001"),
+        ("payment", "Payment received for order #1001"),
         ("shipping", "Order #1001 shipped via express"),
-        ("payment",  "Payment received for order #1002"),
-        ("return",   "Return request for order #998"),
+        ("payment", "Payment received for order #1002"),
+        ("return", "Return request for order #998"),
         ("shipping", "Order #1002 shipped via standard"),
-        ("payment",  "Payment received for order #1003"),
-        ("invoice",  "Invoice generated for order #1001"),
-        ("return",   "Return approved for order #998"),
+        ("payment", "Payment received for order #1003"),
+        ("invoice", "Invoice generated for order #1001"),
+        ("return", "Return approved for order #998"),
         ("shipping", "Order #1003 shipped via express"),
-        ("invoice",  "Invoice generated for order #1002"),
+        ("invoice", "Invoice generated for order #1002"),
     ];
 
     for (key, message) in &events {

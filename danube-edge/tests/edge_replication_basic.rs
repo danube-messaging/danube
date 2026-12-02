@@ -98,8 +98,7 @@ async fn edge_produce_cloud_consume_single_topic() -> Result<()> {
     // Step 3: Wait for topic to be available on cloud (should be quick — RegisterEdge
     // already created it), then subscribe
     let mut consumer =
-        wait_for_cloud_topic(&cloud, topic, "cloud-basic-consumer", "cloud-basic-sub", 30)
-            .await?;
+        wait_for_cloud_topic(&cloud, topic, "cloud-basic-consumer", "cloud-basic-sub", 30).await?;
     let mut stream = consumer.receive().await?;
 
     // Step 4: Consume from cloud — all messages should arrive
@@ -122,7 +121,12 @@ async fn edge_produce_cloud_consume_single_topic() -> Result<()> {
 
     timeout(Duration::from_secs(30), receive_future)
         .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for {} messages from cloud", message_count))??;
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "timed out waiting for {} messages from cloud",
+                message_count
+            )
+        })??;
 
     Ok(())
 }

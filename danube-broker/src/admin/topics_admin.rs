@@ -13,8 +13,8 @@ use danube_core::admin_proto::{
     GetSubscriptionDispatchConfigResponse, GetSubscriptionFailurePolicyRequest,
     GetSubscriptionFailurePolicyResponse, GetTopicTimeRangeResponse, InferTopicSchemaRequest,
     InferTopicSchemaResponse, NamespaceRequest, NewTopicRequest, PartitionedTopicRequest,
-    PeekMessagesRequest, PeekMessagesResponse, PeekedMessage, ReplayDlqRequest,
-    ReplayDlqResponse, SampleTopicJsonRequest, SampleTopicJsonResponse, SeekSubscriptionRequest,
+    PeekMessagesRequest, PeekMessagesResponse, PeekedMessage, ReplayDlqRequest, ReplayDlqResponse,
+    SampleTopicJsonRequest, SampleTopicJsonResponse, SeekSubscriptionRequest,
     SeekSubscriptionResponse, SetSubscriptionDispatchConfigRequest,
     SetSubscriptionFailurePolicyRequest,
     SubscriptionBackoffStrategy as AdminSubscriptionBackoffStrategy,
@@ -33,8 +33,8 @@ use danube_core::storage::StartPosition;
 use futures::StreamExt;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::security::authz::{enforce_authorization, Permission, Resource};
 use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use tonic::{Request, Response, Status};
 use tracing::{trace, Level};
 
@@ -53,7 +53,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Namespace(req.name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!("list topics with broker_id for a namespace");
 
@@ -105,7 +106,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Broker(req.broker_id.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!("list topics hosted by a broker");
 
@@ -146,7 +148,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(topic = %req.name, "creates a non-partitioned topic");
 
@@ -210,7 +213,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.base_name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(
             base_name = %req.base_name,
@@ -280,7 +284,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(topic = %req.name, "delete the topic");
 
@@ -316,7 +321,10 @@ impl TopicAdmin for DanubeAdminImpl {
             }
         };
 
-        let response = TopicResponse { success, ..Default::default() };
+        let response = TopicResponse {
+            success,
+            ..Default::default()
+        };
         Ok(tonic::Response::new(response))
     }
 
@@ -333,7 +341,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(
             topic = %req.name,
@@ -363,7 +372,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(
             subscription = %req.subscription,
@@ -411,7 +421,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(
             topic = %req.topic,
@@ -498,7 +509,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(
             topic = %req.topic,
@@ -548,7 +560,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         // Subscriptions
         let subscriptions = self
@@ -611,14 +624,15 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.name.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         // Unload requires cluster mode (≥2 brokers to move topic to)
         use crate::cli::up::BrokerMode;
         match self.broker_service.mode {
             BrokerMode::Standalone | BrokerMode::Edge => {
                 return Err(Status::unimplemented(
-                    "topic unload not available in standalone/edge mode"
+                    "topic unload not available in standalone/edge mode",
                 ));
             }
             BrokerMode::Cluster => {} // proceed
@@ -638,14 +652,21 @@ impl TopicAdmin for DanubeAdminImpl {
         // 2) A reliable topic on local cluster storage leaves its stored messages behind
         //    when it moves: the user must confirm with --force.
         let mut warnings = Vec::new();
-        if !service.node_bound_topics(&[req.name.clone()]).await.is_empty() {
+        if !service
+            .node_bound_topics(&[req.name.clone()])
+            .await
+            .is_empty()
+        {
             if req.dry_run {
                 warnings.push(format!(
                     "{}: {}",
                     req.name,
                     crate::broker_service::NODE_BOUND_WARNING
                 ));
-                return Ok(Response::new(TopicResponse { success: true, warnings }));
+                return Ok(Response::new(TopicResponse {
+                    success: true,
+                    warnings,
+                }));
             }
             if !req.force {
                 return Err(Status::failed_precondition(format!(
@@ -659,7 +680,10 @@ impl TopicAdmin for DanubeAdminImpl {
                 req.name
             ));
         } else if req.dry_run {
-            return Ok(Response::new(TopicResponse { success: true, warnings }));
+            return Ok(Response::new(TopicResponse {
+                success: true,
+                warnings,
+            }));
         }
 
         let _ = crate::audit::snapshot_topic_cursors(
@@ -684,7 +708,10 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({}),
                 )
                 .await;
-                Ok(Response::new(TopicResponse { success: true, warnings }))
+                Ok(Response::new(TopicResponse {
+                    success: true,
+                    warnings,
+                }))
             }
             Err(e) => Err(Status::not_found(format!(
                 "Unable to unload the topic {} due to {}",
@@ -706,7 +733,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         let dispatch_config = req
             .dispatch_config
@@ -723,9 +751,7 @@ impl TopicAdmin for DanubeAdminImpl {
             .topic
             .set_subscription_dispatch_config(&req.subscription, &req.topic, max_unacked)
             .await
-            .map_err(|e| {
-                Status::internal(format!("Failed to set dispatch config: {}", e))
-            })?;
+            .map_err(|e| Status::internal(format!("Failed to set dispatch config: {}", e)))?;
 
         trace!(
             topic = %req.topic,
@@ -762,21 +788,18 @@ impl TopicAdmin for DanubeAdminImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::ManageTopic,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         let max_unacked = self
             .resources
             .topic
             .get_subscription_dispatch_config(&req.subscription, &req.topic)
             .await
-            .map_err(|e| {
-                Status::internal(format!("Failed to get dispatch config: {}", e))
-            })?;
+            .map_err(|e| Status::internal(format!("Failed to get dispatch config: {}", e)))?;
 
-        let dispatch_config = max_unacked.map(|max| {
-            AdminSubscriptionDispatchConfig {
-                max_unacked_messages: max as u32,
-            }
+        let dispatch_config = max_unacked.map(|max| AdminSubscriptionDispatchConfig {
+            max_unacked_messages: max as u32,
         });
 
         Ok(Response::new(GetSubscriptionDispatchConfigResponse {
@@ -829,7 +852,9 @@ impl TopicAdmin for DanubeAdminImpl {
                     .topic
                     .set_topic_storage_mode(&req.topic_name, "cloud_tiered")
                     .await
-                    .map_err(|e| Status::internal(format!("failed to persist storage mode: {}", e)))?;
+                    .map_err(|e| {
+                        Status::internal(format!("failed to persist storage mode: {}", e))
+                    })?;
                 let _ = crate::audit::record_audit_event(
                     &self.resources.store,
                     security_context.principal.principal_name(),
@@ -838,7 +863,10 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({ "storage_mode": "cloud_tiered" }),
                 )
                 .await;
-                Ok(Response::new(TopicResponse { success: true, ..Default::default() }))
+                Ok(Response::new(TopicResponse {
+                    success: true,
+                    ..Default::default()
+                }))
             }
             "local" => {
                 if !req.force {
@@ -853,7 +881,9 @@ impl TopicAdmin for DanubeAdminImpl {
                     .topic
                     .set_topic_storage_mode(&req.topic_name, "local")
                     .await
-                    .map_err(|e| Status::internal(format!("failed to persist storage mode: {}", e)))?;
+                    .map_err(|e| {
+                        Status::internal(format!("failed to persist storage mode: {}", e))
+                    })?;
                 let _ = crate::audit::record_audit_event(
                     &self.resources.store,
                     security_context.principal.principal_name(),
@@ -862,7 +892,10 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({ "storage_mode": "local", "force": req.force }),
                 )
                 .await;
-                Ok(Response::new(TopicResponse { success: true, ..Default::default() }))
+                Ok(Response::new(TopicResponse {
+                    success: true,
+                    ..Default::default()
+                }))
             }
             other => Err(Status::invalid_argument(format!(
                 "Invalid storage_mode '{}'. Expected 'local' or 'cloud_tiered'",
@@ -949,7 +982,9 @@ impl TopicAdmin for DanubeAdminImpl {
             topic: req.name,
             has_messages: earliest.is_some() || latest.is_some(),
             min_offset: earliest.map(|m| m.msg_id.topic_offset).unwrap_or(0),
-            max_offset: latest.map(|m| m.msg_id.topic_offset).unwrap_or(head.saturating_sub(1)),
+            max_offset: latest
+                .map(|m| m.msg_id.topic_offset)
+                .unwrap_or(head.saturating_sub(1)),
             earliest_publish_time: earliest.map(|m| m.publish_time).unwrap_or(0),
             latest_publish_time: latest.map(|m| m.publish_time).unwrap_or(0),
         }))
@@ -1053,27 +1088,27 @@ impl TopicAdmin for DanubeAdminImpl {
                     .get_topic(req.topic.trim_start_matches('/'))
             });
 
-        let (consumer_count, max_unacked, wal_head, runtime_policy) =
-            if let Some(ref topic) = topic_opt {
-                if let Some((c, max_u, head, p)) = topic.inspect_subscription(&req.subscription).await
-                {
-                    (c as u64, max_u as u64, head, p)
-                } else {
-                    (
-                        0,
-                        1000,
-                        topic.topic_store().map(|s| s.current_offset()).unwrap_or(0),
-                        policy.clone(),
-                    )
-                }
+        let (consumer_count, max_unacked, wal_head, runtime_policy) = if let Some(ref topic) =
+            topic_opt
+        {
+            if let Some((c, max_u, head, p)) = topic.inspect_subscription(&req.subscription).await {
+                (c as u64, max_u as u64, head, p)
             } else {
-                let store_head = self
-                    .resolve_topic_store(&req.topic)
-                    .await
-                    .map(|s| s.current_offset())
-                    .unwrap_or(0);
-                (0, 1000, store_head, policy.clone())
-            };
+                (
+                    0,
+                    1000,
+                    topic.topic_store().map(|s| s.current_offset()).unwrap_or(0),
+                    policy.clone(),
+                )
+            }
+        } else {
+            let store_head = self
+                .resolve_topic_store(&req.topic)
+                .await
+                .map(|s| s.current_offset())
+                .unwrap_or(0);
+            (0, 1000, store_head, policy.clone())
+        };
 
         let backlog = if wal_head == 0 {
             0
@@ -1093,19 +1128,20 @@ impl TopicAdmin for DanubeAdminImpl {
                 false,
             )
         } else if consumer_count == 0 {
-            suggestions.push("Reconnect or start at least one consumer on this subscription.".into());
+            suggestions
+                .push("Reconnect or start at least one consumer on this subscription.".into());
             (
                 "no_active_consumers".to_string(),
-                format!(
-                    "{backlog} messages are backlogged, but 0 active consumers are connected."
-                ),
+                format!("{backlog} messages are backlogged, but 0 active consumers are connected."),
                 0,
                 false,
             )
         } else {
             let est_inflight = backlog.min(max_unacked);
-            let poison_block =
-                matches!(runtime_policy.poison_policy, BrokerSubscriptionPoisonPolicy::Block);
+            let poison_block = matches!(
+                runtime_policy.poison_policy,
+                BrokerSubscriptionPoisonPolicy::Block
+            );
             if poison_block {
                 suggestions.push(
                     "Subscription uses poison_policy=Block; inspect poison/head message or switch to DeadLetter."
@@ -1362,7 +1398,10 @@ impl TopicAdmin for DanubeAdminImpl {
                     if chunk.is_empty() {
                         break;
                     }
-                    let last_off = chunk.last().map(|m| m.msg_id.topic_offset).unwrap_or(cursor);
+                    let last_off = chunk
+                        .last()
+                        .map(|m| m.msg_id.topic_offset)
+                        .unwrap_or(cursor);
                     if let Some(m) = chunk.iter().find(|m| m.publish_time >= to_ts_ns) {
                         found = Some(m.msg_id.topic_offset);
                         break;
@@ -1453,10 +1492,18 @@ impl TopicAdmin for DanubeAdminImpl {
             .await
         {
             policy.dead_letter_topic.unwrap_or_else(|| {
-                format!("{}/{}-dlq", req.topic.trim_end_matches('/'), req.subscription)
+                format!(
+                    "{}/{}-dlq",
+                    req.topic.trim_end_matches('/'),
+                    req.subscription
+                )
             })
         } else {
-            format!("{}/{}-dlq", req.topic.trim_end_matches('/'), req.subscription)
+            format!(
+                "{}/{}-dlq",
+                req.topic.trim_end_matches('/'),
+                req.subscription
+            )
         };
 
         let max_messages = if req.max_messages == 0 {
@@ -1486,10 +1533,14 @@ impl TopicAdmin for DanubeAdminImpl {
                         | "x-failure-reason"
                 )
             });
-            msg.attributes
-                .insert("x-danube-replayed-from-dlq".to_string(), source_dlq_topic.clone());
-            msg.attributes
-                .insert("x-danube-replayed-subscription".to_string(), req.subscription.clone());
+            msg.attributes.insert(
+                "x-danube-replayed-from-dlq".to_string(),
+                source_dlq_topic.clone(),
+            );
+            msg.attributes.insert(
+                "x-danube-replayed-subscription".to_string(),
+                req.subscription.clone(),
+            );
             msg.msg_id.producer_id = 0;
             msg.msg_id.topic_name = req.topic.clone();
             msg.msg_id.topic_offset = 0;
@@ -1576,7 +1627,9 @@ async fn collect_topic_messages(
                 }
             }
             Ok(Some(Err(e))) => {
-                return Err(Status::internal(format!("failed reading message stream: {e}")));
+                return Err(Status::internal(format!(
+                    "failed reading message stream: {e}"
+                )));
             }
             Ok(None) | Err(_) => break,
         }
@@ -1626,10 +1679,7 @@ impl SchemaAccumulator {
                 self.object_count += 1;
                 for (k, v) in map {
                     *self.field_presence.entry(k.clone()).or_insert(0) += 1;
-                    self.object_fields
-                        .entry(k.clone())
-                        .or_default()
-                        .observe(v);
+                    self.object_fields.entry(k.clone()).or_default().observe(v);
                 }
             }
         }
@@ -1727,8 +1777,9 @@ pub(super) fn resolve_intent_and_strategy(
 fn admin_failure_policy_to_broker(
     failure_policy: AdminSubscriptionFailurePolicy,
 ) -> Result<BrokerSubscriptionFailurePolicy, Status> {
-    let backoff_strategy = AdminSubscriptionBackoffStrategy::try_from(failure_policy.backoff_strategy)
-        .map_err(|_| Status::invalid_argument("invalid backoff_strategy value"))?;
+    let backoff_strategy =
+        AdminSubscriptionBackoffStrategy::try_from(failure_policy.backoff_strategy)
+            .map_err(|_| Status::invalid_argument("invalid backoff_strategy value"))?;
     let poison_policy = AdminSubscriptionPoisonPolicy::try_from(failure_policy.poison_policy)
         .map_err(|_| Status::invalid_argument("invalid poison_policy value"))?;
 
@@ -1895,11 +1946,20 @@ mod tests {
             schema.get("$schema").and_then(|v| v.as_str()),
             Some("http://json-schema.org/draft-07/schema#")
         );
-        let props = schema.get("properties").and_then(|v| v.as_object()).unwrap();
+        let props = schema
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .unwrap();
         assert_eq!(props.get("id").unwrap().get("type").unwrap(), "integer");
         assert_eq!(props.get("score").unwrap().get("type").unwrap(), "number");
 
-        let name_types = props.get("name").unwrap().get("type").unwrap().as_array().unwrap();
+        let name_types = props
+            .get("name")
+            .unwrap()
+            .get("type")
+            .unwrap()
+            .as_array()
+            .unwrap();
         assert!(name_types.iter().any(|v| v == "null"));
         assert!(name_types.iter().any(|v| v == "string"));
 
@@ -1920,7 +1980,8 @@ fn node_bound_warning(
     service: &crate::broker_service::BrokerService,
     dispatch_strategy: CoreDispatchStrategy,
 ) -> Vec<String> {
-    if service.storage_is_node_bound() && matches!(dispatch_strategy, CoreDispatchStrategy::Reliable)
+    if service.storage_is_node_bound()
+        && matches!(dispatch_strategy, CoreDispatchStrategy::Reliable)
     {
         vec![crate::broker_service::NODE_BOUND_WARNING.to_string()]
     } else {

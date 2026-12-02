@@ -7,9 +7,9 @@
 //! - **Binding** — attaches roles to principals at a specific scope
 //! - **Authorizer** — `enforce_authorization()` evaluates bindings across scopes with default-deny
 
+use crate::broker_metrics::{AUTHZ_ALLOW_TOTAL, AUTHZ_DENY_TOTAL};
 use crate::resources::SecurityResources;
 use crate::security::authn::{Principal, SecurityContext};
-use crate::broker_metrics::{AUTHZ_ALLOW_TOTAL, AUTHZ_DENY_TOTAL};
 use metrics::counter;
 use serde::{Deserialize, Serialize};
 use tonic::Status;
@@ -100,12 +100,13 @@ pub(crate) async fn enforce_authorization(
     security: &SecurityResources,
 ) -> Result<(), Status> {
     let decision = authorize(context, resource, permission.clone(), security).await;
-    
+
     let (resource_type, _) = resource_to_scope(resource);
     let perm_str = format!("{:?}", permission);
 
     if decision.allowed {
-        counter!(AUTHZ_ALLOW_TOTAL.name, "resource" => resource_type, "permission" => perm_str).increment(1);
+        counter!(AUTHZ_ALLOW_TOTAL.name, "resource" => resource_type, "permission" => perm_str)
+            .increment(1);
         trace!(
             principal = context.principal.principal_name(),
             principal_type = context.principal.principal_type(),
@@ -116,7 +117,8 @@ pub(crate) async fn enforce_authorization(
         );
         Ok(())
     } else {
-        counter!(AUTHZ_DENY_TOTAL.name, "resource" => resource_type, "permission" => perm_str).increment(1);
+        counter!(AUTHZ_DENY_TOTAL.name, "resource" => resource_type, "permission" => perm_str)
+            .increment(1);
         warn!(
             principal = context.principal.principal_name(),
             principal_type = context.principal.principal_type(),
@@ -163,14 +165,14 @@ async fn authorize(
     let (scope, resource_name) = resource_to_scope(resource);
 
     // Fetch all bindings that could grant access (cluster + parent scopes)
-    let bindings = match security.list_bindings_for_resource(scope, &resource_name).await {
+    let bindings = match security
+        .list_bindings_for_resource(scope, &resource_name)
+        .await
+    {
         Ok(b) => b,
         Err(e) => {
             error!("failed to read authorization bindings: {}", e);
-            return AuthorizationDecision::deny(format!(
-                "authorization check failed: {}",
-                e
-            ));
+            return AuthorizationDecision::deny(format!("authorization check failed: {}", e));
         }
     };
 

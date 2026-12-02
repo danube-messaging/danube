@@ -2,13 +2,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use crate::persistent_metrics::WAL_DELETE_TOTAL;
+use metrics::counter;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::interval;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
-use metrics::counter;
-use crate::persistent_metrics::WAL_DELETE_TOTAL;
 
 use crate::checkpoint::{CheckpointStore, WalCheckpoint};
 use crate::metadata::StorageMetadata;
@@ -116,7 +116,9 @@ impl Deleter {
             }
         };
 
-        let candidates = self.collect_candidates(&wal_ckpt, durable_end_offset).await?;
+        let candidates = self
+            .collect_candidates(&wal_ckpt, durable_end_offset)
+            .await?;
         if candidates.is_empty() {
             debug!(target = "wal_deleter", topic = %self.topic_path, "no candidates eligible for retention");
             return Ok(());

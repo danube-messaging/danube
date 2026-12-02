@@ -68,19 +68,15 @@ pub async fn cluster_actions(
                 timeout_seconds,
                 ..Default::default()
             };
-            state
-                .client
-                .unload_broker(request)
-                .await
-                .map(|r| {
-                    (
-                        r.started,
-                        format!(
-                            "started={} total={} succeeded={} failed={} pending={}",
-                            r.started, r.total, r.succeeded, r.failed, r.pending
-                        ),
-                    )
-                })
+            state.client.unload_broker(request).await.map(|r| {
+                (
+                    r.started,
+                    format!(
+                        "started={} total={} succeeded={} failed={} pending={}",
+                        r.started, r.total, r.succeeded, r.failed, r.pending
+                    ),
+                )
+            })
         }
         "activate" => {
             let reason = req.reason.unwrap_or_else(|| "admin_activate".to_string());

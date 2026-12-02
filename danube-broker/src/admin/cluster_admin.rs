@@ -45,12 +45,17 @@ impl ClusterAdmin for DanubeAdminImpl {
         request: Request<Empty>,
     ) -> Result<Response<ClusterStatusResponse>, Status> {
         let security_context = get_security_context(&request)?;
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageCluster, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
 
-        let cluster = self.cluster.as_ref()
-            .ok_or_else(|| Status::unimplemented(
-                "cluster operations not available in standalone/edge mode"
-            ))?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Status::unimplemented("cluster operations not available in standalone/edge mode")
+        })?;
 
         let metrics = cluster.raft.metrics().borrow().clone();
 
@@ -87,12 +92,17 @@ impl ClusterAdmin for DanubeAdminImpl {
         let security_context = get_security_context(&request)?;
         let req = request.into_inner();
 
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageCluster, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
 
-        let cluster = self.cluster.as_ref()
-            .ok_or_else(|| Status::unimplemented(
-                "cluster operations not available in standalone/edge mode"
-            ))?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Status::unimplemented("cluster operations not available in standalone/edge mode")
+        })?;
 
         if req.addr.is_empty() {
             return Err(Status::invalid_argument("addr is required"));
@@ -105,7 +115,8 @@ impl ClusterAdmin for DanubeAdminImpl {
 
         info!(node_id = req.node_id, addr = %req.addr, "adding learner node");
 
-        cluster.raft
+        cluster
+            .raft
             .add_learner(
                 req.node_id,
                 BasicNode {
@@ -142,12 +153,17 @@ impl ClusterAdmin for DanubeAdminImpl {
         let security_context = get_security_context(&request)?;
         let req = request.into_inner();
 
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageCluster, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
 
-        let cluster = self.cluster.as_ref()
-            .ok_or_else(|| Status::unimplemented(
-                "cluster operations not available in standalone/edge mode"
-            ))?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Status::unimplemented("cluster operations not available in standalone/edge mode")
+        })?;
 
         if req.node_id == 0 {
             return Err(Status::invalid_argument("node_id is required"));
@@ -182,7 +198,8 @@ impl ClusterAdmin for DanubeAdminImpl {
 
         voters.insert(req.node_id);
 
-        cluster.raft
+        cluster
+            .raft
             .change_membership(voters, false)
             .await
             .map_err(|e| Status::internal(format!("failed to promote node: {}", e)))?;
@@ -212,12 +229,17 @@ impl ClusterAdmin for DanubeAdminImpl {
         let security_context = get_security_context(&request)?;
         let req = request.into_inner();
 
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageCluster, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
 
-        let cluster = self.cluster.as_ref()
-            .ok_or_else(|| Status::unimplemented(
-                "cluster operations not available in standalone/edge mode"
-            ))?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            Status::unimplemented("cluster operations not available in standalone/edge mode")
+        })?;
 
         if req.node_id == 0 {
             return Err(Status::invalid_argument("node_id is required"));
@@ -248,7 +270,8 @@ impl ClusterAdmin for DanubeAdminImpl {
             ));
         }
 
-        cluster.raft
+        cluster
+            .raft
             .change_membership(voters, false)
             .await
             .map_err(|e| Status::internal(format!("failed to remove node: {}", e)))?;
@@ -455,7 +478,10 @@ impl ClusterAdmin for DanubeAdminImpl {
                 details: format!(
                     "enabled={} endpoints={:?}",
                     wb.enabled,
-                    wb.endpoints.iter().map(|e| redact_url_password(e)).collect::<Vec<_>>()
+                    wb.endpoints
+                        .iter()
+                        .map(|e| redact_url_password(e))
+                        .collect::<Vec<_>>()
                 ),
             });
         }
@@ -488,21 +514,13 @@ impl ClusterAdmin for DanubeAdminImpl {
                     applied.push(action.clone());
                 }
                 "create_topic" => {
-                    if let Some(spec) = manifest
-                        .topics
-                        .iter()
-                        .find(|t| t.name == action.resource)
-                    {
+                    if let Some(spec) = manifest.topics.iter().find(|t| t.name == action.resource) {
                         self.apply_create_topic_spec(spec).await?;
                         applied.push(action.clone());
                     }
                 }
                 "update_config" if action.resource != "cluster/object_store" => {
-                    if let Some(spec) = manifest
-                        .topics
-                        .iter()
-                        .find(|t| t.name == action.resource)
-                    {
+                    if let Some(spec) = manifest.topics.iter().find(|t| t.name == action.resource) {
                         if let Some(ref mode) = spec.storage_mode {
                             if matches!(
                                 mode.trim().to_ascii_lowercase().as_str(),
@@ -628,7 +646,9 @@ impl ClusterAdmin for DanubeAdminImpl {
                 true,
             )
             .await
-            .map_err(|e| Status::internal(format!("failed to add learner {}: {}", req.node_id, e)))?;
+            .map_err(|e| {
+                Status::internal(format!("failed to add learner {}: {}", req.node_id, e))
+            })?;
 
         let target_cap = self.target_voter_count(req.target_voter_count).await;
         if voters.len() < target_cap {
@@ -650,7 +670,10 @@ impl ClusterAdmin for DanubeAdminImpl {
                 success: true,
                 promoted_to_voter: true,
                 role: "voter".to_string(),
-                message: format!("Node {} joined as voter (voter cap={})", req.node_id, target_cap),
+                message: format!(
+                    "Node {} joined as voter (voter cap={})",
+                    req.node_id, target_cap
+                ),
             }))
         } else {
             let _ = crate::audit::record_audit_event(
@@ -693,16 +716,24 @@ impl ClusterAdmin for DanubeAdminImpl {
                 self.broker_service
                     .storage_factory()
                     .configure_local_storage(req.force)
-                    .map_err(|e| Status::failed_precondition(format!("local storage config failed: {}", e)))?;
+                    .map_err(|e| {
+                        Status::failed_precondition(format!("local storage config failed: {}", e))
+                    })?;
                 let stored_doc = serde_json::json!({ "mode": "local" });
                 self.resources
                     .cluster
                     .create("/cluster/config/storage", stored_doc)
                     .await
                     .map_err(|e| {
-                        Status::internal(format!("failed to persist /cluster/config/storage: {}", e))
+                        Status::internal(format!(
+                            "failed to persist /cluster/config/storage: {}",
+                            e
+                        ))
                     })?;
-                ("local".to_string(), "Configured cluster storage mode: local".to_string())
+                (
+                    "local".to_string(),
+                    "Configured cluster storage mode: local".to_string(),
+                )
             }
             "shared_fs" | "shared-fs" => {
                 let spec = DesiredSharedFsSpec {
@@ -815,10 +846,13 @@ impl ClusterAdmin for DanubeAdminImpl {
 
         self.apply_write_buffer_spec(&spec).await?;
 
-        let effective_profile = spec
-            .profile
-            .take()
-            .unwrap_or_else(|| if spec.enabled { "custom".to_string() } else { "disabled".to_string() });
+        let effective_profile = spec.profile.take().unwrap_or_else(|| {
+            if spec.enabled {
+                "custom".to_string()
+            } else {
+                "disabled".to_string()
+            }
+        });
 
         let _ = crate::audit::record_audit_event(
             &self.resources.store,
@@ -913,14 +947,15 @@ impl ClusterAdmin for DanubeAdminImpl {
             spec.flush_max_batch_bytes = Some(batch as usize);
         }
 
-        let stored_doc = serde_json::to_value(&spec).map_err(|e| {
-            Status::internal(format!("failed to serialize WAL config: {}", e))
-        })?;
+        let stored_doc = serde_json::to_value(&spec)
+            .map_err(|e| Status::internal(format!("failed to serialize WAL config: {}", e)))?;
         self.resources
             .cluster
             .create("/cluster/config/wal", stored_doc.clone())
             .await
-            .map_err(|e| Status::internal(format!("failed to persist /cluster/config/wal: {}", e)))?;
+            .map_err(|e| {
+                Status::internal(format!("failed to persist /cluster/config/wal: {}", e))
+            })?;
 
         spec.apply_to_factory(&factory);
 
@@ -960,8 +995,8 @@ impl ClusterAdmin for DanubeAdminImpl {
         let mut cfg = cluster.load_manager.current_config();
 
         if let Some(ref strategy_str) = req.assignment_strategy {
-            cfg.assignment_strategy =
-                AssignmentStrategy::from_str_name(strategy_str).map_err(Status::invalid_argument)?;
+            cfg.assignment_strategy = AssignmentStrategy::from_str_name(strategy_str)
+                .map_err(Status::invalid_argument)?;
         }
         if let Some(interval) = req.load_report_interval_seconds {
             if interval == 0 {
@@ -1088,13 +1123,19 @@ impl ClusterAdmin for DanubeAdminImpl {
             "json" => (
                 "json".to_string(),
                 serde_json::to_string_pretty(&recovery).map_err(|e| {
-                    Status::internal(format!("failed to serialize recovery config to JSON: {}", e))
+                    Status::internal(format!(
+                        "failed to serialize recovery config to JSON: {}",
+                        e
+                    ))
                 })?,
             ),
             "" | "yaml" | "yml" => (
                 "yaml".to_string(),
                 serde_yaml::to_string(&recovery).map_err(|e| {
-                    Status::internal(format!("failed to serialize recovery config to YAML: {}", e))
+                    Status::internal(format!(
+                        "failed to serialize recovery config to YAML: {}",
+                        e
+                    ))
                 })?,
             ),
             other => {
@@ -1187,7 +1228,9 @@ impl DanubeAdminImpl {
             .storage_factory()
             .configure_write_buffer(wb_cfg)
             .await
-            .map_err(|e| Status::failed_precondition(format!("write_buffer config failed: {}", e)))?;
+            .map_err(|e| {
+                Status::failed_precondition(format!("write_buffer config failed: {}", e))
+            })?;
 
         let stored_doc = serde_json::to_value(&effective).map_err(|e| {
             Status::internal(format!("failed to serialize write_buffer config: {}", e))
@@ -1226,12 +1269,15 @@ impl DanubeAdminImpl {
     }
 
     async fn apply_object_store_spec(&self, spec: &DesiredObjectStoreSpec) -> Result<(), Status> {
-        let cfg = build_object_store_config(&spec.backend, spec.root.clone(), spec.options.clone())?;
+        let cfg =
+            build_object_store_config(&spec.backend, spec.root.clone(), spec.options.clone())?;
         self.broker_service
             .storage_factory()
             .configure_object_store(cfg, spec.force)
             .await
-            .map_err(|e| Status::failed_precondition(format!("object store config failed: {}", e)))?;
+            .map_err(|e| {
+                Status::failed_precondition(format!("object store config failed: {}", e))
+            })?;
 
         let stored_doc = serde_json::json!({
             "mode": "object_store",
@@ -1401,7 +1447,11 @@ pub(crate) fn redact_recovery_secrets(recovery: &mut RecoveryConfig) {
         }
     };
     if let Some(wb) = write_buffer.as_mut() {
-        wb.endpoints = wb.endpoints.iter().map(|e| redact_url_password(e)).collect();
+        wb.endpoints = wb
+            .endpoints
+            .iter()
+            .map(|e| redact_url_password(e))
+            .collect();
     }
 }
 
@@ -1426,8 +1476,7 @@ fn build_export_storage_config(factory: &StorageFactory) -> StorageConfig {
         },
         advanced: None,
         cache_capacity: wal_cfg.cache_capacity,
-        file_sync: if wal_cfg.flush_interval_ms.is_some()
-            || wal_cfg.flush_max_batch_bytes.is_some()
+        file_sync: if wal_cfg.flush_interval_ms.is_some() || wal_cfg.flush_max_batch_bytes.is_some()
         {
             Some(WalFlushNode {
                 interval_ms: wal_cfg.flush_interval_ms,
@@ -1589,11 +1638,23 @@ mod redaction_tests {
         redact_recovery_secrets(&mut recovery);
         let yaml = serde_yaml::to_string(&recovery).unwrap();
 
-        for secret in ["super-secret", "AKIA123", "s3-secret", "sess-tok-999", "vk-pass"] {
+        for secret in [
+            "super-secret",
+            "AKIA123",
+            "s3-secret",
+            "sess-tok-999",
+            "vk-pass",
+        ] {
             assert!(!yaml.contains(secret), "secret {secret} leaked:\n{yaml}");
         }
         // Non-secret values are kept so the export stays useful.
-        for kept in ["s3://bucket", "eu-west-1", "admin", "redis://valkey-2:6379", "default:"] {
+        for kept in [
+            "s3://bucket",
+            "eu-west-1",
+            "admin",
+            "redis://valkey-2:6379",
+            "default:",
+        ] {
             assert!(yaml.contains(kept), "expected {kept} in:\n{yaml}");
         }
     }
@@ -1608,7 +1669,10 @@ mod redaction_tests {
             redact_url_password("redis://pw@host:6379"),
             "redis://<redacted>@host:6379"
         );
-        assert_eq!(redact_url_password("redis://host:6379"), "redis://host:6379");
+        assert_eq!(
+            redact_url_password("redis://host:6379"),
+            "redis://host:6379"
+        );
     }
 
     #[test]

@@ -29,7 +29,7 @@ fn make_msg_tagged(i: u64, topic: &str, tag: &str) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -49,7 +49,7 @@ fn make_msg_bin(topic: &str, off: u64, payload: &[u8]) -> StreamMessage {
         attributes: Default::default(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -260,7 +260,11 @@ async fn chaining_stream_handoff_memory() {
         12000,
     )
     .await;
-    assert!(uploaded, "no segment descriptors found under {}", topic_path);
+    assert!(
+        uploaded,
+        "no segment descriptors found under {}",
+        topic_path
+    );
 
     for i in 3..6u64 {
         storage

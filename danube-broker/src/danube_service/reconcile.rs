@@ -190,7 +190,10 @@ impl Reconciler {
                 if !self.leadership.ensure_linearizable().await {
                     continue;
                 }
-                info!(broker_id = self.broker_id, "leader: reconciling topic assignments");
+                info!(
+                    broker_id = self.broker_id,
+                    "leader: reconciling topic assignments"
+                );
                 was_leader = true;
                 self.scan().await;
                 last_scan = Instant::now();
@@ -233,7 +236,9 @@ impl Reconciler {
             .iter()
             .filter_map(|p| {
                 let parts: Vec<&str> = p.split('/').collect();
-                (parts.len() >= 6).then(|| parts[3].parse::<u64>().ok()).flatten()
+                (parts.len() >= 6)
+                    .then(|| parts[3].parse::<u64>().ok())
+                    .flatten()
             })
             .collect();
         self.missing_since
@@ -251,7 +256,10 @@ impl Reconciler {
             if since.elapsed() < wait {
                 continue;
             }
-            info!(broker_id = b, "broker gone past the failover delay, moving its topics");
+            info!(
+                broker_id = b,
+                "broker gone past the failover delay, moving its topics"
+            );
             if let Err(e) = self.load_manager.delete_topic_allocation(b).await {
                 warn!(broker_id = b, error = %e, "failover failed");
             }
@@ -392,7 +400,9 @@ impl Reconciler {
                         .compare_and_swap(&key, None, Value::Null)
                         .await
                     {
-                        Ok(true) => info!(topic = %topic, "topic had no owner, queued for assignment"),
+                        Ok(true) => {
+                            info!(topic = %topic, "topic had no owner, queued for assignment")
+                        }
                         _ => debug!(topic = %topic, "orphan marker not written"),
                     }
                 } else {
@@ -479,7 +489,11 @@ pub(crate) fn deletion_cleanup_due(
 }
 
 fn namespace_of(topic: &str) -> &str {
-    topic.trim_start_matches('/').split('/').next().unwrap_or("")
+    topic
+        .trim_start_matches('/')
+        .split('/')
+        .next()
+        .unwrap_or("")
 }
 
 #[cfg(test)]
@@ -501,13 +515,20 @@ mod tests {
 
         // Topic deleted again later: a different marker with the same key.
         store
-            .put(&key, serde_json::json!({"owner": 9, "id": "new"}), MetaOptions::None)
+            .put(
+                &key,
+                serde_json::json!({"owner": 9, "id": "new"}),
+                MetaOptions::None,
+            )
             .await
             .unwrap();
         assert!(!marker_still_current(&store, &key, &old).await);
 
         // The marker read is still the current one: go ahead, and it is unchanged.
-        store.put(&key, old.clone(), MetaOptions::None).await.unwrap();
+        store
+            .put(&key, old.clone(), MetaOptions::None)
+            .await
+            .unwrap();
         assert!(marker_still_current(&store, &key, &old).await);
         assert_eq!(store.get(&key, MetaOptions::None).await.unwrap(), Some(old));
     }
@@ -519,7 +540,11 @@ mod tests {
     fn deletion_cleanup_timing() {
         let zero = Duration::ZERO;
         assert!(deletion_cleanup_due(None, false, zero));
-        assert!(!deletion_cleanup_due(Some(7), true, DELETE_CLEANUP_TIMEOUT * 2));
+        assert!(!deletion_cleanup_due(
+            Some(7),
+            true,
+            DELETE_CLEANUP_TIMEOUT * 2
+        ));
         assert!(!deletion_cleanup_due(Some(7), false, zero));
         assert!(deletion_cleanup_due(Some(7), false, DELETE_CLEANUP_TIMEOUT));
     }

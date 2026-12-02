@@ -190,4 +190,3 @@ mod tests {
         assert!(!TopicPath::is_valid_canonical("orders.v1"));
     }
 }
-

@@ -27,13 +27,9 @@ impl AvroCompatibilityChecker {
         match mode {
             CompatibilityMode::None => Ok(CompatibilityResult::compatible()),
 
-            CompatibilityMode::Backward => {
-                self.check_backward(&old_schema, &new_schema)
-            }
+            CompatibilityMode::Backward => self.check_backward(&old_schema, &new_schema),
 
-            CompatibilityMode::Forward => {
-                self.check_forward(&old_schema, &new_schema)
-            }
+            CompatibilityMode::Forward => self.check_forward(&old_schema, &new_schema),
 
             CompatibilityMode::Full => {
                 let backward = self.check_backward(&old_schema, &new_schema)?;
@@ -104,12 +100,10 @@ impl AvroCompatibilityChecker {
                         w_rec.fields.iter().any(|wf| wf.name == reader_field.name);
                     if !field_exists_in_writer {
                         let has_default = match &reader_field.schema {
-                            Schema::Union(union_schema) => {
-                                union_schema
-                                    .variants()
-                                    .iter()
-                                    .any(|s| matches!(s, Schema::Null))
-                            }
+                            Schema::Union(union_schema) => union_schema
+                                .variants()
+                                .iter()
+                                .any(|s| matches!(s, Schema::Null)),
                             _ => reader_field.default.is_some(),
                         };
                         if !has_default {
@@ -162,9 +156,8 @@ mod tests {
     #[test]
     fn test_avro_backward_incompatible_removing_field() {
         let checker = AvroCompatibilityChecker::new();
-        let old_schema = create_avro_schema(
-            r#"{"name":"name","type":"string"},{"name":"age","type":"int"}"#,
-        );
+        let old_schema =
+            create_avro_schema(r#"{"name":"name","type":"string"},{"name":"age","type":"int"}"#);
         let new_schema = create_avro_schema(r#"{"name":"name","type":"string"}"#);
         let result = checker
             .check(&old_schema, &new_schema, CompatibilityMode::Backward)

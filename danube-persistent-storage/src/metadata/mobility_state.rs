@@ -23,7 +23,9 @@ impl MobilityState {
         topic_path: &str,
         state: &StorageStateSealed,
     ) -> Result<(), PersistentStorageError> {
-        self.metadata.put_storage_state_sealed(topic_path, state).await
+        self.metadata
+            .put_storage_state_sealed(topic_path, state)
+            .await
     }
 
     pub async fn clear(&self, topic_path: &str) -> Result<(), PersistentStorageError> {

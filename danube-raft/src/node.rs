@@ -188,11 +188,10 @@ impl RaftNode {
             if let Some(ref tls) = tls_for_server {
                 let identity = Identity::from_pem(&tls.cert_pem, &tls.key_pem);
                 let ca = Certificate::from_pem(&tls.ca_pem);
-                let tls_config = ServerTlsConfig::new()
-                    .identity(identity)
-                    .client_ca_root(ca);  // Require client certs (mutual TLS)
+                let tls_config = ServerTlsConfig::new().identity(identity).client_ca_root(ca); // Require client certs (mutual TLS)
 
-                server = server.tls_config(tls_config)
+                server = server
+                    .tls_config(tls_config)
                     .expect("failed to configure Raft server TLS");
                 info!(%grpc_addr, "starting Raft gRPC transport (mTLS)");
             } else {
@@ -283,7 +282,6 @@ impl RaftNode {
         let _ = self.raft.shutdown().await;
         Ok(())
     }
-
 
     /// Bootstrap the Raft cluster based on seed node configuration.
     ///
@@ -518,9 +516,6 @@ impl RaftNode {
         LeadershipHandle::new(self.raft.clone(), self.node_id)
     }
 }
-
-
-
 
 /// Watches Raft metrics for leader and membership changes, logging one line
 /// per state transition instead of per-request. This gives clean lifecycle

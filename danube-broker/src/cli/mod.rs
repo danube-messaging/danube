@@ -105,7 +105,10 @@ pub(crate) const ROOT_GROUPS: &[(&str, &[&str])] = &[
     ("Server", &["up", "mcp", "console"]),
     ("Messaging", &["produce", "consume"]),
     ("Resources", &["topic", "namespace", "schema"]),
-    ("Cluster operations", &["cluster", "broker", "auth", "apply"]),
+    (
+        "Cluster operations",
+        &["cluster", "broker", "auth", "apply"],
+    ),
     ("Utilities", &["context", "completions", "version"]),
 ];
 
@@ -154,7 +157,9 @@ fn root_help_template() -> String {
             ));
         }
     }
-    out.push_str(&format!("\n{header}Options:{header:#}\n{{options}}{{after-help}}"));
+    out.push_str(&format!(
+        "\n{header}Options:{header:#}\n{{options}}{{after-help}}"
+    ));
     out
 }
 
@@ -206,14 +211,20 @@ mod tests {
 
     #[test]
     fn every_command_is_listed_in_root_help() {
-        let grouped: Vec<&str> = ROOT_GROUPS.iter().flat_map(|(_, n)| n.iter().copied()).collect();
+        let grouped: Vec<&str> = ROOT_GROUPS
+            .iter()
+            .flat_map(|(_, n)| n.iter().copied())
+            .collect();
         for sub in command().get_subcommands() {
             if sub.is_hide_set() {
                 continue;
             }
             let name = sub.get_name();
             assert!(grouped.contains(&name), "`{name}` missing from ROOT_GROUPS");
-            assert!(root_summary(name).is_some(), "`{name}` missing a root summary");
+            assert!(
+                root_summary(name).is_some(),
+                "`{name}` missing a root summary"
+            );
         }
         for name in grouped {
             assert!(
@@ -232,7 +243,13 @@ mod tests {
     #[test]
     fn root_help_is_grouped() {
         let help = command().render_help().to_string();
-        for heading in ["Server:", "Messaging:", "Resources:", "Cluster operations:", "Utilities:"] {
+        for heading in [
+            "Server:",
+            "Messaging:",
+            "Resources:",
+            "Cluster operations:",
+            "Utilities:",
+        ] {
             assert!(help.contains(heading), "missing {heading} in\n{help}");
         }
         assert!(help.contains("Quick start:"));
@@ -241,7 +258,9 @@ mod tests {
 
     #[test]
     fn unknown_command_suggests() {
-        let err = command().try_get_matches_from(["danube", "topc"]).unwrap_err();
+        let err = command()
+            .try_get_matches_from(["danube", "topc"])
+            .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::InvalidSubcommand);
         assert!(err.to_string().contains("topic"));
     }
@@ -258,7 +277,13 @@ mod tests {
     #[test]
     fn data_plane_commands_take_positional_topic() {
         let cli = Cli::try_parse_from([
-            "danube", "produce", "/default/events", "-m", "hi", "--endpoint", "http://b:6650",
+            "danube",
+            "produce",
+            "/default/events",
+            "-m",
+            "hi",
+            "--endpoint",
+            "http://b:6650",
         ])
         .unwrap();
         match cli.command {
@@ -271,7 +296,8 @@ mod tests {
         let err = Cli::try_parse_from(["danube", "produce", "/default/events"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
 
-        let cli = Cli::try_parse_from(["danube", "consume", "/default/events", "-s", "sub1"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["danube", "consume", "/default/events", "-s", "sub1"]).unwrap();
         assert!(matches!(cli.command, Some(Command::Consume(_))));
     }
 

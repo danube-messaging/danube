@@ -74,11 +74,13 @@ impl RedbLogStore {
                 Ok(Some(val)) => {
                     let bytes = val.value();
                     Some({
-                        let (v, _) = bincode::serde::decode_from_slice::<LogId<NodeId>, _>(bytes, bincode::config::standard())
-                            .map_err(|e| to_storage_err(e, "deserialize last_purged"))?;
+                        let (v, _) = bincode::serde::decode_from_slice::<LogId<NodeId>, _>(
+                            bytes,
+                            bincode::config::standard(),
+                        )
+                        .map_err(|e| to_storage_err(e, "deserialize last_purged"))?;
                         v
-                    },
-                    )
+                    })
                 }
                 _ => None,
             }
@@ -123,7 +125,8 @@ impl RedbLogStore {
         key: &str,
         value: &T,
     ) -> Result<(), StorageError<NodeId>> {
-        let bytes = bincode::serde::encode_to_vec(value, bincode::config::standard()).map_err(|e| to_storage_err(e, "serialize meta"))?;
+        let bytes = bincode::serde::encode_to_vec(value, bincode::config::standard())
+            .map_err(|e| to_storage_err(e, "serialize meta"))?;
         let write_txn = self
             .db
             .begin_write()

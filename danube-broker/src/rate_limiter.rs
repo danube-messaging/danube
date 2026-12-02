@@ -33,8 +33,8 @@ impl RateLimiter {
         let elapsed = now.duration_since(guard.last_refill);
         let secs = elapsed.as_secs_f64();
         if secs > 0.0 {
-            guard.tokens = (guard.tokens + (self.max_per_sec as f64) * secs)
-                .min(self.max_per_sec as f64);
+            guard.tokens =
+                (guard.tokens + (self.max_per_sec as f64) * secs).min(self.max_per_sec as f64);
             guard.last_refill = now;
         }
         if guard.tokens >= n as f64 {
@@ -110,7 +110,10 @@ mod tests {
             handles.push(tokio::spawn(async move { rl_cl.try_acquire(1).await }));
         }
         let results = futures::future::join_all(handles).await;
-        let success = results.into_iter().filter(|r| r.as_ref().unwrap().to_owned()).count();
+        let success = results
+            .into_iter()
+            .filter(|r| r.as_ref().unwrap().to_owned())
+            .count();
         assert_eq!(success, 3);
     }
 }

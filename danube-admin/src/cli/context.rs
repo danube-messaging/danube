@@ -141,7 +141,9 @@ pub async fn handle(cmd: Context) -> Result<()> {
         }
         ContextCommands::List => {
             if store.contexts.is_empty() {
-                println!("No contexts saved. Add one with: danube context add <NAME> --endpoint <URL>");
+                println!(
+                    "No contexts saved. Add one with: danube context add <NAME> --endpoint <URL>"
+                );
                 return Ok(());
             }
             println!("{:<3}{:<20}{}", "", "NAME", "ENDPOINT");
@@ -176,10 +178,17 @@ pub async fn handle(cmd: Context) -> Result<()> {
             println!("tls_ca:     {}", profile.tls_ca.as_deref().unwrap_or("-"));
             println!("tls_cert:   {}", profile.tls_cert.as_deref().unwrap_or("-"));
             println!("tls_key:    {}", profile.tls_key.as_deref().unwrap_or("-"));
-            println!("tls_domain: {}", profile.tls_domain.as_deref().unwrap_or("-"));
+            println!(
+                "tls_domain: {}",
+                profile.tls_domain.as_deref().unwrap_or("-")
+            );
             println!(
                 "token:      {}",
-                if profile.token.is_some() { "<set>" } else { "-" }
+                if profile.token.is_some() {
+                    "<set>"
+                } else {
+                    "-"
+                }
             );
         }
         ContextCommands::Delete { name } => {
@@ -195,4 +204,3 @@ pub async fn handle(cmd: Context) -> Result<()> {
     }
     Ok(())
 }
-

@@ -152,7 +152,15 @@ fn generate_ecdsa_ca(ca_cert_path: &Path, ca_key_path: &Path) -> Result<()> {
     let ca_key_str = ca_key_path.to_str().context("non-utf8 ca key path")?;
     let ca_cert_str = ca_cert_path.to_str().context("non-utf8 ca cert path")?;
 
-    run_openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", ca_key_str])?;
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        ca_key_str,
+    ])?;
     set_owner_only_perms(ca_key_path)?;
     run_openssl(&[
         "req",
@@ -198,7 +206,11 @@ fn sign_leaf_cert(
     let mut san_entries = vec!["DNS:localhost".to_string(), "IP:127.0.0.1".to_string()];
     for host in san_hosts {
         let trimmed = host.trim();
-        if trimmed.is_empty() || trimmed == "0.0.0.0" || trimmed == "127.0.0.1" || trimmed == "localhost" {
+        if trimmed.is_empty()
+            || trimmed == "0.0.0.0"
+            || trimmed == "127.0.0.1"
+            || trimmed == "localhost"
+        {
             continue;
         }
         if trimmed.parse::<std::net::IpAddr>().is_ok() {
@@ -216,7 +228,15 @@ fn sign_leaf_cert(
     );
     fs::write(&ext_path, ext_content)?;
 
-    run_openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", leaf_key_str])?;
+    run_openssl(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        leaf_key_str,
+    ])?;
     set_owner_only_perms(leaf_key_path)?;
     run_openssl(&[
         "req",
@@ -272,7 +292,11 @@ fn load_or_create_jwt_secret(data_dir: &Path) -> Result<String> {
     Ok(secret)
 }
 
-fn ensure_bootstrap_admin_token(data_dir: &Path, jwt_secret: &str, issuer: &str) -> Result<PathBuf> {
+fn ensure_bootstrap_admin_token(
+    data_dir: &Path,
+    jwt_secret: &str,
+    issuer: &str,
+) -> Result<PathBuf> {
     let token_path = data_dir.join("bootstrap_admin.token");
     if token_path.exists() {
         let existing = fs::read_to_string(&token_path)?;
@@ -352,7 +376,13 @@ pub(crate) fn provision_local_auto_tls(
         generate_ecdsa_ca(&ca_cert_path, &ca_key_path)?;
     }
     if !cert_path.exists() || !key_path.exists() {
-        sign_leaf_cert(&ca_cert_path, &ca_key_path, &cert_path, &key_path, san_hosts)?;
+        sign_leaf_cert(
+            &ca_cert_path,
+            &ca_key_path,
+            &cert_path,
+            &key_path,
+            san_hosts,
+        )?;
     }
 
     let jwt_secret = load_or_create_jwt_secret(data_dir)?;
@@ -393,11 +423,8 @@ pub(crate) async fn sync_cluster_ca_with_raft(
         let record: ClusterCaRecord =
             serde_json::from_value(existing_val).context("invalid cluster CA record in Raft")?;
         if record.ca_cert_pem != provisioned.ca_cert_pem {
-            let ca_key_bytes = decrypt_ca_key(
-                &record.nonce_b64,
-                &record.encrypted_ca_key_b64,
-                &secret,
-            )?;
+            let ca_key_bytes =
+                decrypt_ca_key(&record.nonce_b64, &record.encrypted_ca_key_b64, &secret)?;
             let tls_dir = data_dir.join("tls");
             let ca_cert_path = tls_dir.join("ca.pem");
             let ca_key_path = tls_dir.join("ca-key.pem");
@@ -429,7 +456,11 @@ pub(crate) async fn sync_cluster_ca_with_raft(
             created_at_secs,
         };
         if let Err(err) = store
-            .put(CLUSTER_CA_PATH, serde_json::to_value(record)?, MetaOptions::None)
+            .put(
+                CLUSTER_CA_PATH,
+                serde_json::to_value(record)?,
+                MetaOptions::None,
+            )
             .await
         {
             tracing::debug!(error = %err, "deferred /cluster/security/ca write (not leader)");
@@ -452,7 +483,8 @@ mod tests {
     impl TestTempDir {
         fn new(prefix: &str) -> Self {
             let n = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("danube_{prefix}_{}_{n}", std::process::id()));
+            let p =
+                std::env::temp_dir().join(format!("danube_{prefix}_{}_{n}", std::process::id()));
             fs::create_dir_all(&p).unwrap();
             Self(p)
         }
@@ -477,7 +509,10 @@ mod tests {
         // Multi-node on a fresh data dir: rejected with a clear message.
         let err = ensure_shared_ca_for_multi_node(dir.path(), true).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("ca.pem") && msg.contains("jwt.secret"), "{msg}");
+        assert!(
+            msg.contains("ca.pem") && msg.contains("jwt.secret"),
+            "{msg}"
+        );
 
         // After the shared CA and JWT secret are in place: allowed.
         let tls = dir.path().join("tls");
@@ -492,7 +527,8 @@ mod tests {
     fn test_encrypt_decrypt_ca_key_roundtrip() {
         let dir = TestTempDir::new("ca_rt");
         let secret = load_or_create_cluster_secret(dir.path()).unwrap();
-        let sample_key = b"-----BEGIN EC PRIVATE KEY-----\nTESTKEYDATA\n-----END EC PRIVATE KEY-----\n";
+        let sample_key =
+            b"-----BEGIN EC PRIVATE KEY-----\nTESTKEYDATA\n-----END EC PRIVATE KEY-----\n";
         let (nonce, ciphertext) = encrypt_ca_key(sample_key, &secret).unwrap();
         let decrypted = decrypt_ca_key(&nonce, &ciphertext, &secret).unwrap();
         assert_eq!(decrypted, sample_key);
@@ -557,4 +593,3 @@ mod tests {
         assert!(!rec.encrypted_ca_key_b64.contains("PRIVATE KEY"));
     }
 }
-

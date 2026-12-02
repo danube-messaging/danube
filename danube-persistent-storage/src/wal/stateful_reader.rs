@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::sync::{broadcast, mpsc, oneshot};
-use tokio_stream::{Stream, StreamExt};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
 use tracing::{info, warn};
 
 use danube_core::message::StreamMessage;
@@ -80,7 +80,16 @@ impl StatefulReader {
 
         let (tx, rx) = mpsc::channel(1024);
         tokio::spawn(async move {
-            if let Err(e) = Self::run(wal_inner, checkpoint_opt, from_offset, cache_start, live_rx, tx.clone()).await {
+            if let Err(e) = Self::run(
+                wal_inner,
+                checkpoint_opt,
+                from_offset,
+                cache_start,
+                live_rx,
+                tx.clone(),
+            )
+            .await
+            {
                 let _ = tx.send(Err(e)).await;
             }
         });
@@ -193,8 +202,13 @@ impl StatefulReader {
                         Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset)
                             .await?;
                         if observed > next_offset {
-                            Self::replay_from_files(&wal_inner, &checkpoint_opt, &tx, &mut next_offset)
-                                .await?;
+                            Self::replay_from_files(
+                                &wal_inner,
+                                &checkpoint_opt,
+                                &tx,
+                                &mut next_offset,
+                            )
+                            .await?;
                             Self::drain_cache(&wal_inner, &tx, &mut next_offset).await?;
                         }
                         if observed < next_offset {
@@ -215,9 +229,7 @@ impl StatefulReader {
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     warn!(
                         target = "stateful_reader",
-                        next_offset,
-                        skipped,
-                        "live stream lagged; refilling from files and cache"
+                        next_offset, skipped, "live stream lagged; refilling from files and cache"
                     );
                     // Resubscribe immediately so new appends during replay don't hit stale queue lag.
                     live_rx = wal_inner.tx.subscribe();
@@ -267,7 +279,12 @@ impl StatefulReader {
     ) -> Result<(), PersistentStorageError> {
         if wal_inner.checkpoint_path.is_some() {
             let (ack_tx, ack_rx) = oneshot::channel();
-            if wal_inner.cmd_tx.send(LogCommand::Flush(ack_tx)).await.is_ok() {
+            if wal_inner
+                .cmd_tx
+                .send(LogCommand::Flush(ack_tx))
+                .await
+                .is_ok()
+            {
                 let _ = ack_rx.await;
             }
         }

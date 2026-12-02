@@ -249,7 +249,10 @@ async fn handle_command(
             handle_nack(engine, &metric_context, nack_msg, window);
             handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
-        DispatcherCommand::RetryNow { reason, consumer_id } => {
+        DispatcherCommand::RetryNow {
+            reason,
+            consumer_id,
+        } => {
             handle_retry_now(engine, reason, consumer_id, window);
             handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
@@ -548,7 +551,9 @@ async fn handle_poll_and_dispatch(
 
             if !sent {
                 if let Some(pending) = window.get_mut(offset) {
-                    pending.schedule_retry_now(Some("no active shared consumer available".to_string()));
+                    pending.schedule_retry_now(Some(
+                        "no active shared consumer available".to_string(),
+                    ));
                 }
             }
         }
@@ -568,8 +573,7 @@ async fn handle_poll_and_dispatch(
         update_window_metrics(&metric_context, &failure_policy, window);
         return;
     }
-    while window.has_capacity()
-        && engine.has_unpolled_messages(window.highest_dispatched_offset())
+    while window.has_capacity() && engine.has_unpolled_messages(window.highest_dispatched_offset())
     {
         let next_message = match engine.poll_next().await {
             Ok(msg_opt) => msg_opt,

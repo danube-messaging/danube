@@ -24,7 +24,7 @@ fn make_message(topic_name: &str, topic_offset: u64) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -95,10 +95,7 @@ async fn run_delete_cleanup(cloud_native: bool, topic: &str) {
         .expect("list segment descriptors before delete");
     let descriptor_keys: Vec<_> = segment_children
         .into_iter()
-        .filter(|child| {
-            !child.ends_with('/')
-                && child.rsplit('/').next() != Some("cur")
-        })
+        .filter(|child| !child.ends_with('/') && child.rsplit('/').next() != Some("cur"))
         .map(|child| {
             if child.contains('/') {
                 child
@@ -147,10 +144,7 @@ async fn run_delete_cleanup(cloud_native: bool, topic: &str) {
         .unwrap_or_default();
     let remaining_descriptors: Vec<_> = remaining_children
         .into_iter()
-        .filter(|child| {
-            !child.ends_with('/')
-                && child.rsplit('/').next() != Some("cur")
-        })
+        .filter(|child| !child.ends_with('/') && child.rsplit('/').next() != Some("cur"))
         .collect();
     assert!(
         remaining_descriptors.is_empty(),
@@ -162,7 +156,10 @@ async fn run_delete_cleanup(cloud_native: bool, topic: &str) {
         .get(&state_key, MetaOptions::None)
         .await
         .expect("read state key after delete");
-    assert!(state.is_none(), "sealed state should be removed after delete");
+    assert!(
+        state.is_none(),
+        "sealed state should be removed after delete"
+    );
 
     for durable_path in durable_paths {
         assert!(

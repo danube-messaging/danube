@@ -37,7 +37,9 @@ impl LogRingHandle {
     /// Creates a new log ring buffer with the specified capacity.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: Arc::new(Mutex::new(VecDeque::with_capacity(capacity.min(DEFAULT_LOG_CAPACITY)))),
+            entries: Arc::new(Mutex::new(VecDeque::with_capacity(
+                capacity.min(DEFAULT_LOG_CAPACITY),
+            ))),
             capacity: capacity.max(1),
         }
     }
@@ -178,7 +180,8 @@ impl Visit for FieldExtractor {
         if field.name() == "message" {
             self.message = value.to_string();
         } else {
-            self.fields.insert(field.name().to_string(), value.to_string());
+            self.fields
+                .insert(field.name().to_string(), value.to_string());
         }
     }
 
@@ -220,4 +223,3 @@ mod tests {
         assert_eq!(warns[0].message, "event-4");
     }
 }
-

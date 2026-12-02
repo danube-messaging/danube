@@ -4,15 +4,14 @@
 /// writer. When warm caching is enabled, it keeps the last `max_cached` segments
 /// in the stream by delaying the trim operation. When the cache limit is exceeded,
 /// it trims the oldest segment from the stream using `XTRIM MINID`.
-
 use super::client::ValkeyClient;
+use crate::metadata::StorageMetadata;
 use crate::valkey::config::WriteBufferConfig;
 use crate::wal::RotationEvent;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
-use crate::metadata::StorageMetadata;
 
 /// Spawn a background task that listens for WAL rotation events and trims
 /// old segments from the Valkey stream.
@@ -65,7 +64,7 @@ pub fn spawn_rotation_listener(
                     // XTRIM MINID drops entries with IDs lower than the specified MINID.
                     // So we set MINID to oldest.end_offset + 1.
                     let min_id = format!("{}-1", oldest.end_offset + 1);
-                    
+
                     debug!(
                         target = "valkey_rotation",
                         topic = %topic_path,

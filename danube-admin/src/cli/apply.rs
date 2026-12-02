@@ -61,7 +61,10 @@ pub async fn handle(cmd: Apply) -> Result<()> {
 
     println!("Planned actions ({}):", plan.actions.len());
     for action in &plan.actions {
-        println!("  [{}] {} ({})", action.kind, action.resource, action.details);
+        println!(
+            "  [{}] {} ({})",
+            action.kind, action.resource, action.details
+        );
     }
 
     if cmd.dry_run {
@@ -73,4 +76,3 @@ pub async fn handle(cmd: Apply) -> Result<()> {
     println!("{}", res.message);
     Ok(())
 }
-

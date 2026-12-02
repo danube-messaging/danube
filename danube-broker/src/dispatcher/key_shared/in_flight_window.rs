@@ -163,8 +163,11 @@ impl InFlightWindow {
     /// Returns whether `key` may dispatch a message of `msg_cost` without exceeding its
     /// fair share of compute cost while other keys are active or waiting.
     pub(crate) fn can_dispatch_key_fair(&self, key: &str, msg_cost: u64) -> bool {
-        let mut distinct: HashSet<&str> =
-            self.key_in_flight_counts.keys().map(String::as_str).collect();
+        let mut distinct: HashSet<&str> = self
+            .key_in_flight_counts
+            .keys()
+            .map(String::as_str)
+            .collect();
         for msg in &self.blocked_queue {
             distinct.insert(msg.effective_routing_key());
         }
@@ -251,7 +254,10 @@ impl InFlightWindow {
         let Some(entry) = self.in_flight.get_mut(&offset) else {
             return false;
         };
-        entry.delivery.set_checkpoint(checkpoint, extension_ms).is_ok()
+        entry
+            .delivery
+            .set_checkpoint(checkpoint, extension_ms)
+            .is_ok()
     }
 
     pub(crate) fn collect_checkpoints(&self) -> std::collections::BTreeMap<u64, String> {
@@ -373,7 +379,11 @@ impl InFlightWindow {
 
     /// Check if a consumer has capacity for more in-flight messages.
     pub(crate) fn consumer_has_capacity(&self, consumer_id: u64) -> bool {
-        let count = self.per_consumer_in_flight.get(&consumer_id).copied().unwrap_or(0);
+        let count = self
+            .per_consumer_in_flight
+            .get(&consumer_id)
+            .copied()
+            .unwrap_or(0);
         count < self.max_per_consumer
     }
 
@@ -539,10 +549,7 @@ mod tests {
         // key-b is NOT active, so take_unblocked should return msg_b
         let unblocked = window.take_unblocked();
         assert!(unblocked.is_some());
-        assert_eq!(
-            unblocked.unwrap().effective_routing_key(),
-            "key-b"
-        );
+        assert_eq!(unblocked.unwrap().effective_routing_key(), "key-b");
     }
 
     #[test]
@@ -585,13 +592,15 @@ mod tests {
     fn fair_key_cost_tracking_and_throttling() {
         let mut window = InFlightWindow::new(4); // max_cost_budget = 40
         let mut heavy = make_msg(1, "heavy-key");
-        heavy
-            .attributes
-            .insert(danube_core::message::ATTR_COMPUTE_COST_UNITS.to_string(), "25".to_string());
+        heavy.attributes.insert(
+            danube_core::message::ATTR_COMPUTE_COST_UNITS.to_string(),
+            "25".to_string(),
+        );
         let mut light = make_msg(2, "light-key");
-        light
-            .attributes
-            .insert(danube_core::message::ATTR_COMPUTE_COST_UNITS.to_string(), "1".to_string());
+        light.attributes.insert(
+            danube_core::message::ATTR_COMPUTE_COST_UNITS.to_string(),
+            "1".to_string(),
+        );
 
         window.mark_dispatched(1, "heavy-key".to_string(), 100, PendingDelivery::new(heavy));
         assert_eq!(window.total_in_flight_cost(), 25);

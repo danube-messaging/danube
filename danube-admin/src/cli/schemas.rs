@@ -45,7 +45,11 @@ enum SchemasCommands {
         )]
         schema_type: String,
 
-        #[arg(long, conflicts_with = "schema", help = "Path to schema definition file")]
+        #[arg(
+            long,
+            conflicts_with = "schema",
+            help = "Path to schema definition file"
+        )]
         file: Option<String>,
 
         #[arg(long, conflicts_with = "file", help = "Inline schema definition")]
@@ -121,7 +125,10 @@ enum SchemasCommands {
         )]
         schema_type: String,
 
-        #[arg(long, help = "Override compatibility mode (none, backward, forward, full)")]
+        #[arg(
+            long,
+            help = "Override compatibility mode (none, backward, forward, full)"
+        )]
         mode: Option<String>,
     },
 
@@ -213,7 +220,9 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
             } else if let Some(inline) = schema {
                 inline.into_bytes()
             } else {
-                return Err(anyhow::anyhow!("Either --file or --schema must be provided"));
+                return Err(anyhow::anyhow!(
+                    "Either --file or --schema must be provided"
+                ));
             };
 
             let request = RegisterSchemaRequest {
@@ -256,10 +265,7 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
             output,
         } => {
             let result = if let Some(schema_id) = id {
-                let request = GetSchemaRequest {
-                    schema_id,
-                    version,
-                };
+                let request = GetSchemaRequest { schema_id, version };
                 client.get_schema(request).await?
             } else if let Some(subj) = subject {
                 let request = GetLatestSchemaRequest { subject: subj };
@@ -289,7 +295,10 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
                 println!("Version: {}", result.version);
                 println!("Subject: {}", result.subject);
                 println!("Type: {}", result.schema_type);
-                println!("Compatibility Mode: {}", result.compatibility_mode.to_uppercase());
+                println!(
+                    "Compatibility Mode: {}",
+                    result.compatibility_mode.to_uppercase()
+                );
                 if !result.description.is_empty() {
                     println!("Description: {}", result.description);
                 }
@@ -361,7 +370,9 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
             } else if let Some(inline) = schema {
                 inline.into_bytes()
             } else {
-                return Err(anyhow::anyhow!("Either --file or --schema must be provided"));
+                return Err(anyhow::anyhow!(
+                    "Either --file or --schema must be provided"
+                ));
             };
 
             let request = CheckCompatibilityRequest {
@@ -402,7 +413,10 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
                 println!("Subject: {}", subject);
-                println!("Compatibility Mode: {}", result.compatibility_mode.to_uppercase());
+                println!(
+                    "Compatibility Mode: {}",
+                    result.compatibility_mode.to_uppercase()
+                );
             }
         }
 
@@ -444,10 +458,7 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
             let result = client.delete_schema_version(request).await?;
 
             if result.success {
-                println!(
-                    "✅ Deleted version {} of subject '{}'",
-                    version, subject
-                );
+                println!("✅ Deleted version {} of subject '{}'", version, subject);
             } else {
                 println!("❌ Failed to delete schema version");
                 if !result.message.is_empty() {
@@ -480,10 +491,7 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
                 if result.subjects.is_empty() {
                     println!("No schema subjects found.");
                 } else {
-                    println!(
-                        "Found {} schema subject(s):\n",
-                        result.subjects.len()
-                    );
+                    println!("Found {} schema subject(s):\n", result.subjects.len());
                     for s in &result.subjects {
                         println!("Subject: {}", s.subject);
                         println!("  Type: {}", s.schema_type);

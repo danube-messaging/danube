@@ -17,8 +17,12 @@ impl PayloadValidator for ProtobufValidator {
     fn validate(&self, _data: &[u8]) -> Result<()> {
         unimplemented!("Protobuf validation not yet implemented")
     }
-    fn schema_type(&self) -> &str { "protobuf" }
-    fn description(&self) -> String { format!("Protobuf validator: {}", self.message_name) }
+    fn schema_type(&self) -> &str {
+        "protobuf"
+    }
+    fn description(&self) -> String {
+        format!("Protobuf validator: {}", self.message_name)
+    }
 }
 
 #[cfg(test)]
@@ -27,7 +31,10 @@ mod tests {
 
     #[test]
     fn test_protobuf_validator_creation() {
-        let validator = ProtobufValidator::new("syntax = \"proto3\"; message Test {}".to_string(), "Test".to_string());
+        let validator = ProtobufValidator::new(
+            "syntax = \"proto3\"; message Test {}".to_string(),
+            "Test".to_string(),
+        );
         assert!(validator.is_ok());
     }
 }

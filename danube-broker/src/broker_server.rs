@@ -11,13 +11,13 @@ use crate::admin::DanubeAdminImpl;
 use crate::broker_service::BrokerService;
 use crate::security::authn::authenticate_request;
 use crate::security::config::{AuthConfig, AuthMode};
+use danube_core::edge_proto::edge_replicator_service_server::EdgeReplicatorServiceServer;
 use danube_core::proto::{
     consumer_service_server::ConsumerServiceServer,
     danube_schema::schema_registry_server::SchemaRegistryServer, discovery_server::DiscoveryServer,
     health_check_server::HealthCheckServer, producer_service_server::ProducerServiceServer,
     storage_service_server::StorageServiceServer,
 };
-use danube_core::edge_proto::edge_replicator_service_server::EdgeReplicatorServiceServer;
 
 use crate::edge_service::EdgeReplicatorServiceImpl;
 
@@ -127,8 +127,7 @@ impl DanubeServerImpl {
 
         // Edge replicator service (only for Cluster/Standalone — edge brokers are the client)
         if let Some(ref edge_svc) = self.edge_service {
-            let edge_replicator_service =
-                EdgeReplicatorServiceServer::new(edge_svc.clone());
+            let edge_replicator_service = EdgeReplicatorServiceServer::new(edge_svc.clone());
             server_builder = server_builder.add_service(InterceptedService::new(
                 edge_replicator_service,
                 interceptor.clone(),
@@ -161,10 +160,7 @@ impl DanubeServerImpl {
                     security_admin_service,
                     interceptor.clone(),
                 ))
-                .add_service(InterceptedService::new(
-                    topic_admin_service,
-                    interceptor,
-                ));
+                .add_service(InterceptedService::new(topic_admin_service, interceptor));
         }
 
         let server = server_builder.serve(socket_addr);

@@ -14,7 +14,10 @@ impl JsonValidator {
             .map_err(|e| anyhow!("Failed to parse JSON schema: {}", e))?;
         let validator = jsonschema::validator_for(&schema_value)
             .map_err(|e| anyhow!("Failed to compile JSON schema: {}", e))?;
-        Ok(Self { validator, raw_schema })
+        Ok(Self {
+            validator,
+            raw_schema,
+        })
     }
 }
 
@@ -25,15 +28,27 @@ impl PayloadValidator for JsonValidator {
         if self.validator.is_valid(&json_value) {
             Ok(())
         } else {
-            let errors: Vec<String> = self.validator.iter_errors(&json_value).map(|e| e.to_string()).collect();
-            Err(anyhow!("JSON Schema validation failed: {}", errors.join(", ")))
+            let errors: Vec<String> = self
+                .validator
+                .iter_errors(&json_value)
+                .map(|e| e.to_string())
+                .collect();
+            Err(anyhow!(
+                "JSON Schema validation failed: {}",
+                errors.join(", ")
+            ))
         }
     }
 
-    fn schema_type(&self) -> &str { "json_schema" }
+    fn schema_type(&self) -> &str {
+        "json_schema"
+    }
 
     fn description(&self) -> String {
-        format!("JSON Schema validator: {}", self.raw_schema.chars().take(100).collect::<String>())
+        format!(
+            "JSON Schema validator: {}",
+            self.raw_schema.chars().take(100).collect::<String>()
+        )
     }
 }
 

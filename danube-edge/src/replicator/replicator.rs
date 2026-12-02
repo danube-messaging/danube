@@ -111,8 +111,15 @@ impl EdgeReplicator {
         let batch_timeout = self.config.batch_timeout;
 
         let handle = tokio::spawn(async move {
-            TopicReplicator::run(topic, storage, client, checkpoint, batch_size, batch_timeout)
-                .await;
+            TopicReplicator::run(
+                topic,
+                storage,
+                client,
+                checkpoint,
+                batch_size,
+                batch_timeout,
+            )
+            .await;
         });
 
         tasks.insert(topic_name.to_string(), handle);

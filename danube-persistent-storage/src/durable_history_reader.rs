@@ -3,10 +3,11 @@ use danube_core::storage::{PersistentStorageError, TopicStream};
 
 use crate::durable_store::{segment_object_path, DurableRangeReader, DurableStore};
 use crate::frames::{decode_next_frame, FrameDecodeError};
-use crate::persistent_metrics::{
-    DURABLE_HISTORY_SEGMENTS_READ_TOTAL, DURABLE_HISTORY_READER_ERRORS_TOTAL, DURABLE_HISTORY_READ_BYTES_TOTAL,
-};
 use crate::metadata::StorageMetadata;
+use crate::persistent_metrics::{
+    DURABLE_HISTORY_READER_ERRORS_TOTAL, DURABLE_HISTORY_READ_BYTES_TOTAL,
+    DURABLE_HISTORY_SEGMENTS_READ_TOTAL,
+};
 use metrics::counter;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -80,7 +81,9 @@ impl DurableHistoryReader {
             .await?;
         // Keep only overlapping descriptors and ensure ascending order by start_offset.
         descriptors.retain(|d| {
-            let effective_end = d.max_valid_offset.map_or(d.end_offset, |m| d.end_offset.min(m));
+            let effective_end = d
+                .max_valid_offset
+                .map_or(d.end_offset, |m| d.end_offset.min(m));
             effective_end >= start
         });
         if let Some(end) = end_inclusive {

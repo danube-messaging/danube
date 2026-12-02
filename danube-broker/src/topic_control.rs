@@ -10,7 +10,6 @@ use crate::broker_metrics::{TOPIC_ACTIVE_CONSUMERS, TOPIC_ACTIVE_PRODUCERS};
 use crate::danube_service::metrics_collector::MetricsCollector;
 use crate::replicator::Replicator;
 use crate::resources::BASE_TOPICS_PATH;
-use danube_schema::ValidationPolicy;
 use crate::utils::join_path;
 use crate::{
     broker_metrics::BROKER_TOPICS_OWNED,
@@ -22,6 +21,7 @@ use crate::{
 };
 use danube_core::dispatch_strategy::ConfigDispatchStrategy;
 use danube_persistent_storage::StorageFactory;
+use danube_schema::ValidationPolicy;
 
 /// Manages topics and their associated producers and consumers.
 #[derive(Debug, Clone)]
@@ -134,7 +134,11 @@ impl TopicManager {
 
         // Apply persisted intent + storage_mode settings before initializing local storage
         let topic_intent = self.resources.topic.get_topic_intent(topic_name).await;
-        let persisted_storage_mode = self.resources.topic.get_topic_storage_mode(topic_name).await;
+        let persisted_storage_mode = self
+            .resources
+            .topic
+            .get_topic_storage_mode(topic_name)
+            .await;
 
         match persisted_storage_mode.as_deref() {
             Some("cloud_tiered") | Some("cloud-tiered") | Some("object_store") => {
@@ -151,19 +155,20 @@ impl TopicManager {
                 }
             }
             Some("local") => {
-                self.storage_factory.disable_cloud_tiering_for_topic(topic_name);
+                self.storage_factory
+                    .disable_cloud_tiering_for_topic(topic_name);
             }
             _ => {}
         }
 
-        let wal_sync_mode = topic_intent
-            .as_ref()
-            .and_then(|intent| match intent.wal_sync_mode.trim().to_ascii_lowercase().as_str() {
+        let wal_sync_mode = topic_intent.as_ref().and_then(|intent| {
+            match intent.wal_sync_mode.trim().to_ascii_lowercase().as_str() {
                 "async" => Some(danube_persistent_storage::WalSyncMode::Async),
                 "os_cache_flush" => Some(danube_persistent_storage::WalSyncMode::OsCacheFlush),
                 "fsync_batch" => Some(danube_persistent_storage::WalSyncMode::FsyncBatch),
                 _ => None,
-            });
+            }
+        });
 
         // Build per-topic storage via the factory
         let storage = if dispatch_strategy == ConfigDispatchStrategy::Reliable {
@@ -833,12 +838,9 @@ impl TopicManager {
         );
 
         // Get the topic from the registry
-        let topic = self
-            .topic_registry
-            .get_topic(topic_name)
-            .ok_or_else(|| {
-                Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
-            })?;
+        let topic = self.topic_registry.get_topic(topic_name).ok_or_else(|| {
+            Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
+        })?;
 
         // Set schema subject for the topic
         topic
@@ -903,12 +905,9 @@ impl TopicManager {
         );
 
         // Get the topic from the registry
-        let topic = self
-            .topic_registry
-            .get_topic(topic_name)
-            .ok_or_else(|| {
-                Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
-            })?;
+        let topic = self.topic_registry.get_topic(topic_name).ok_or_else(|| {
+            Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
+        })?;
 
         // Update validation settings
         topic
@@ -963,12 +962,9 @@ impl TopicManager {
         info!(topic = %topic_name, "getting schema config for topic");
 
         // Get the topic from registry
-        let topic = self
-            .topic_registry
-            .get_topic(topic_name)
-            .ok_or_else(|| {
-                Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
-            })?;
+        let topic = self.topic_registry.get_topic(topic_name).ok_or_else(|| {
+            Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
+        })?;
 
         // Get schema subject
         let schema_subject = topic

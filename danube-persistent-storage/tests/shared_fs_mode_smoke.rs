@@ -3,7 +3,9 @@ use danube_core::metadata::{MemoryStore, MetadataStore};
 use danube_core::storage::StartPosition;
 use danube_persistent_storage::checkpoint::{CheckpointStore, WalCheckpoint};
 use danube_persistent_storage::wal::WalConfig;
-use danube_persistent_storage::{SegmentDescriptor, StorageFactory, StorageFactoryConfig, StorageMetadata};
+use danube_persistent_storage::{
+    SegmentDescriptor, StorageFactory, StorageFactoryConfig, StorageMetadata,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::time::{sleep, timeout, Duration};
@@ -25,7 +27,7 @@ fn make_message(topic_name: &str, topic_offset: u64) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -54,7 +56,10 @@ async fn shared_fs_seal_takeover_replay_continuity() {
         metadata_store.clone(),
     );
 
-    let storage_1 = factory_1.for_topic(topic).await.expect("create owner1 storage");
+    let storage_1 = factory_1
+        .for_topic(topic)
+        .await
+        .expect("create owner1 storage");
     for offset in 0..3u64 {
         let assigned = storage_1
             .append_message(topic, make_message(topic, offset))
@@ -102,7 +107,10 @@ async fn shared_fs_seal_takeover_replay_continuity() {
         metadata_store,
     );
 
-    let storage_2 = factory_2.for_topic(topic).await.expect("create owner2 storage");
+    let storage_2 = factory_2
+        .for_topic(topic)
+        .await
+        .expect("create owner2 storage");
     let assigned = storage_2
         .append_message(topic, make_message(topic, 3))
         .await

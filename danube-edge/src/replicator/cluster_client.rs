@@ -40,8 +40,8 @@ use danube_core::message::StreamMessage;
 use danube_core::proto::StreamMessage as ProtoStreamMessage;
 
 use crate::edge_service::{
-    EdgeChangeType, HeartbeatChange, HeartbeatResponse, RegisterEdgeResult,
-    ResolvedSchemaInfo, TopicRegistrationInfo,
+    EdgeChangeType, HeartbeatChange, HeartbeatResponse, RegisterEdgeResult, ResolvedSchemaInfo,
+    TopicRegistrationInfo,
 };
 
 type EdgeGrpcClient = EdgeReplicatorServiceClient<tonic::transport::Channel>;

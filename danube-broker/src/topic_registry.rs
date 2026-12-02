@@ -50,7 +50,10 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.publish_message_async(message).await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -63,7 +66,10 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.subscribe(&topic_name, options).await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -73,7 +79,10 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.ack_message(ack_msg).await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -82,7 +91,10 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.nack_message(nack_msg).await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -98,7 +110,10 @@ impl TopicRegistry {
                 .extend_visibility(subscription_name, offset, extension_ms)
                 .await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -115,7 +130,10 @@ impl TopicRegistry {
                 .report_progress(subscription_name, offset, checkpoint, extension_ms)
                 .await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -127,7 +145,10 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(topic_name) {
             topic.cancel_task_tree(root_msg_id).await
         } else {
-            Err(anyhow::anyhow!("Topic {} not found in registry", topic_name))
+            Err(anyhow::anyhow!(
+                "Topic {} not found in registry",
+                topic_name
+            ))
         }
     }
 
@@ -140,7 +161,10 @@ impl TopicRegistry {
 
     /// Get all topics currently managed by the registry
     pub fn get_all_topics(&self) -> Vec<String> {
-        self.topics.iter().map(|entry| entry.key().clone()).collect()
+        self.topics
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect()
     }
 
     /// Returns all registered topics and their Arc<Topic> handles.
@@ -162,7 +186,10 @@ impl TopicRegistry {
         self.topics
             .iter()
             .filter_map(|entry| {
-                if matches!(entry.value().dispatch_strategy, DispatchStrategy::NonReliable) {
+                if matches!(
+                    entry.value().dispatch_strategy,
+                    DispatchStrategy::NonReliable
+                ) {
                     Some(entry.value().clone())
                 } else {
                     None
@@ -185,5 +212,4 @@ impl TopicRegistry {
         };
         Some(std::mem::discriminant(&topic.dispatch_strategy) == std::mem::discriminant(&expected))
     }
-
 }

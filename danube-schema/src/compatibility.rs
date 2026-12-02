@@ -10,9 +10,16 @@ use anyhow::Result;
 pub struct CompatibilityChecker;
 
 impl CompatibilityChecker {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 
-    pub fn check(&self, old_schema: &SchemaDefinition, new_schema: &SchemaDefinition, mode: CompatibilityMode) -> Result<CompatibilityResult> {
+    pub fn check(
+        &self,
+        old_schema: &SchemaDefinition,
+        new_schema: &SchemaDefinition,
+        mode: CompatibilityMode,
+    ) -> Result<CompatibilityResult> {
         if matches!(mode, CompatibilityMode::None) {
             return Ok(CompatibilityResult::compatible());
         }
@@ -22,9 +29,15 @@ impl CompatibilityChecker {
             ]));
         }
         match (old_schema, new_schema) {
-            (SchemaDefinition::Bytes, SchemaDefinition::Bytes) => Ok(CompatibilityResult::compatible()),
-            (SchemaDefinition::String, SchemaDefinition::String) => Ok(CompatibilityResult::compatible()),
-            (SchemaDefinition::Number, SchemaDefinition::Number) => Ok(CompatibilityResult::compatible()),
+            (SchemaDefinition::Bytes, SchemaDefinition::Bytes) => {
+                Ok(CompatibilityResult::compatible())
+            }
+            (SchemaDefinition::String, SchemaDefinition::String) => {
+                Ok(CompatibilityResult::compatible())
+            }
+            (SchemaDefinition::Number, SchemaDefinition::Number) => {
+                Ok(CompatibilityResult::compatible())
+            }
             (SchemaDefinition::Avro(old), SchemaDefinition::Avro(new)) => {
                 AvroCompatibilityChecker::new().check(old, new, mode)
             }
@@ -34,13 +47,17 @@ impl CompatibilityChecker {
             (SchemaDefinition::Protobuf(old), SchemaDefinition::Protobuf(new)) => {
                 ProtobufCompatibilityChecker::new().check(old, new, mode)
             }
-            _ => Ok(CompatibilityResult::incompatible(vec!["Mismatched schema types".to_string()])),
+            _ => Ok(CompatibilityResult::incompatible(vec![
+                "Mismatched schema types".to_string(),
+            ])),
         }
     }
 }
 
 impl Default for CompatibilityChecker {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -50,7 +67,13 @@ mod tests {
     #[test]
     fn test_different_schema_types_incompatible() {
         let checker = CompatibilityChecker::new();
-        let result = checker.check(&SchemaDefinition::String, &SchemaDefinition::Number, CompatibilityMode::Backward).unwrap();
+        let result = checker
+            .check(
+                &SchemaDefinition::String,
+                &SchemaDefinition::Number,
+                CompatibilityMode::Backward,
+            )
+            .unwrap();
         assert!(!result.is_compatible);
     }
 }

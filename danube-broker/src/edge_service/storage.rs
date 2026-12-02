@@ -67,7 +67,11 @@ impl EdgeReplicationStorage {
     ) -> Result<u64> {
         // --- Deduplication check ---
         let replicated_key = Self::replicated_key(topic_name);
-        if let Ok(Some(val)) = self.meta_store.get(&replicated_key, MetaOptions::None).await {
+        if let Ok(Some(val)) = self
+            .meta_store
+            .get(&replicated_key, MetaOptions::None)
+            .await
+        {
             if let Some(last_ingested) = val.as_u64() {
                 if edge_batch_offset <= last_ingested {
                     debug!(

@@ -74,7 +74,12 @@ impl TopicResources {
         topic_name: &str,
     ) -> Option<crate::stream_intent::ExpandedStreamSettings> {
         let path = join_path(&[BASE_TOPICS_PATH, topic_name, "intent"]);
-        let value = self.store.get(&path, MetaOptions::None).await.ok().flatten()?;
+        let value = self
+            .store
+            .get(&path, MetaOptions::None)
+            .await
+            .ok()
+            .flatten()?;
         serde_json::from_value::<crate::stream_intent::ExpandedStreamSettings>(value).ok()
     }
 
@@ -86,7 +91,12 @@ impl TopicResources {
 
     pub(crate) async fn get_topic_storage_mode(&self, topic_name: &str) -> Option<String> {
         let path = join_path(&[BASE_TOPICS_PATH, topic_name, "storage_mode"]);
-        let value = self.store.get(&path, MetaOptions::None).await.ok().flatten()?;
+        let value = self
+            .store
+            .get(&path, MetaOptions::None)
+            .await
+            .ok()
+            .flatten()?;
         value
             .get("mode")
             .and_then(|v| v.as_str())
@@ -95,10 +105,7 @@ impl TopicResources {
 
     pub(crate) async fn get_topic_producers(&self, topic_name: &str) -> Vec<String> {
         let path = join_path(&[BASE_TOPICS_PATH, topic_name, "producers"]);
-        self.store
-            .get_childrens(&path)
-            .await
-            .unwrap_or_default()
+        self.store.get_childrens(&path).await.unwrap_or_default()
     }
 
     pub(crate) async fn delete_topic_schema(&self, topic_name: &str) -> Result<()> {

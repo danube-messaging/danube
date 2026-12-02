@@ -33,7 +33,13 @@ under /mcp, both backed by the broker admin API.",
 )]
 pub struct ConsoleArgs {
     /// HTTP listen address
-    #[arg(long, default_value = "0.0.0.0:8080", env = "DANUBE_CONSOLE_LISTEN", value_name = "ADDR", help_heading = "Server")]
+    #[arg(
+        long,
+        default_value = "0.0.0.0:8080",
+        env = "DANUBE_CONSOLE_LISTEN",
+        value_name = "ADDR",
+        help_heading = "Server"
+    )]
     pub listen: String,
 
     /// Require a bearer token on HTTP requests
@@ -41,7 +47,13 @@ pub struct ConsoleArgs {
     pub require_auth: bool,
 
     /// Bearer token accepted on HTTP requests
-    #[arg(long, env = "DANUBE_HTTP_TOKEN", hide_env_values = true, value_name = "TOKEN", help_heading = "Server")]
+    #[arg(
+        long,
+        env = "DANUBE_HTTP_TOKEN",
+        hide_env_values = true,
+        value_name = "TOKEN",
+        help_heading = "Server"
+    )]
     pub http_token: Option<String>,
 
     /// CORS allowed origin
@@ -49,7 +61,12 @@ pub struct ConsoleArgs {
     pub cors_allow_origin: Option<String>,
 
     /// Response cache TTL in milliseconds
-    #[arg(long, default_value_t = 3000, value_name = "MS", help_heading = "Server")]
+    #[arg(
+        long,
+        default_value_t = 3000,
+        value_name = "MS",
+        help_heading = "Server"
+    )]
     pub cache_ttl_ms: u64,
 
     #[command(flatten)]
@@ -92,15 +109,31 @@ pub struct BackendArgs {
     pub config: Option<std::path::PathBuf>,
 
     /// Admin API request timeout in milliseconds
-    #[arg(long, default_value_t = 5000, value_name = "MS", help_heading = "Backend")]
+    #[arg(
+        long,
+        default_value_t = 5000,
+        value_name = "MS",
+        help_heading = "Backend"
+    )]
     pub request_timeout_ms: u64,
 
     /// Prometheus base URL used for metrics tools
-    #[arg(long, default_value = "http://localhost:9090", env = "DANUBE_PROMETHEUS_URL", value_name = "URL", help_heading = "Backend")]
+    #[arg(
+        long,
+        default_value = "http://localhost:9090",
+        env = "DANUBE_PROMETHEUS_URL",
+        value_name = "URL",
+        help_heading = "Backend"
+    )]
     pub prometheus_url: String,
 
     /// Prometheus query timeout in milliseconds
-    #[arg(long, default_value_t = 5000, value_name = "MS", help_heading = "Backend")]
+    #[arg(
+        long,
+        default_value_t = 5000,
+        value_name = "MS",
+        help_heading = "Backend"
+    )]
     pub metrics_timeout_ms: u64,
 }
 

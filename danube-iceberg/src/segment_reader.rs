@@ -25,10 +25,7 @@ pub async fn read_segment(
     topic_path: &str,
     segment_id: &str,
 ) -> anyhow::Result<DecodeResult> {
-    let relative = format!(
-        "storage/topics/{}/segments/{}",
-        topic_path, segment_id
-    );
+    let relative = format!("storage/topics/{}/segments/{}", topic_path, segment_id);
     let path = storage.path(&relative);
 
     debug!(path = %path, "reading segment from object store");
