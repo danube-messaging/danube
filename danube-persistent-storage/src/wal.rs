@@ -7,8 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 // use tokio::io::AsyncReadExt; // no longer needed here; file IO for persisted reads moved to uploader
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
-use tokio_stream::wrappers::BroadcastStream;
-use tokio_stream::StreamExt;
 use tracing::{info, warn};
 
 // Submodules for writer and reader paths
@@ -527,26 +525,15 @@ impl Wal {
     /// - Replays any persisted (file) and cached messages with offsets `>= from_offset` (already ordered, no dedupe needed).
     /// - Then switches to live tail using the internal broadcast channel.
     ///
-    /// Implementation note
-    /// - This is a thin wrapper that snapshots inputs and delegates to `wal/reader.rs::build_tail_stream`.
+    /// Lag recovery
+    /// - A reader that falls behind the live channel (256 messages) refills the gap from WAL
+    ///   files and cache, so it never skips an offset. There is deliberately no raw
+    ///   broadcast "live only" reader: it dropped messages when it lagged
+    ///   (danube-messaging/danube#255). Read "from now" with `from_offset = current_offset()`.
     pub async fn tail_reader(
         &self,
         from_offset: u64,
-        live: bool,
     ) -> Result<TopicStream, PersistentStorageError> {
-        // Fast path: explicit live-tail request ("from now").
-        if live {
-            let rx = self.inner.tx.subscribe();
-            let live_stream = BroadcastStream::new(rx).map(|item| match item {
-                Ok((_off, msg)) => Ok(msg),
-                Err(e) => Err(PersistentStorageError::Other(format!(
-                    "broadcast error: {}",
-                    e
-                ))),
-            });
-            return Ok(Box::pin(live_stream));
-        }
-
         // Use the WAL-only StatefulReader to coordinate Files → Cache → Live dynamically.
         let checkpoint_opt = self.read_wal_checkpoint().await?;
         let reader =

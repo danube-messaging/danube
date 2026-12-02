@@ -154,6 +154,21 @@ impl Topic {
 
     /// Inspect live subscription diagnostics on this topic.
     /// Returns `(active_consumer_count, max_unacked_messages, wal_head, failure_policy)`.
+    /// Live window state of a subscription's reliable dispatcher. `None` when the
+    /// subscription is not loaded here, is non-reliable, or the dispatcher does not
+    /// answer within a second.
+    pub(crate) async fn subscription_window_status(
+        &self,
+        sub_name: &str,
+    ) -> Option<crate::dispatcher::commands::WindowStatus> {
+        // Clone the handle so the lock is not held while the dispatcher answers.
+        let dispatcher = {
+            let subs = self.subscriptions.read().await;
+            subs.get(sub_name)?.dispatcher.clone()?
+        };
+        dispatcher.window_status().await
+    }
+
     pub(crate) async fn inspect_subscription(
         &self,
         sub_name: &str,

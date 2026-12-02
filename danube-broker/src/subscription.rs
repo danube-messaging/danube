@@ -98,6 +98,9 @@ pub(crate) struct Subscription {
     pub(crate) topic_name: String,
     pub(crate) dispatcher: Option<Dispatcher>,
     pub(crate) consumers: HashMap<u64, Consumer>,
+    /// Key filters of each Key-Shared consumer, kept so a consumer that reconnects
+    /// under the same name can be put back in the dispatcher's ring.
+    pub(crate) key_filters: HashMap<u64, Vec<String>>,
     // optional per-subscription dispatch limiter (messages/sec)
     pub(crate) dispatch_rate_limiter: Option<Arc<RateLimiter>>,
     pub(crate) failure_policy: SubscriptionFailurePolicy,
@@ -137,6 +140,7 @@ impl Subscription {
             topic_name: topic_name.into(),
             dispatcher: None,
             consumers: HashMap::new(),
+            key_filters: HashMap::new(),
             dispatch_rate_limiter: None,
             failure_policy,
             idle_since: None,
@@ -176,6 +180,10 @@ impl Subscription {
 
         // Insert the consumer into the subscription's consumer list
         self.consumers.insert(consumer_id, consumer);
+        if options.subscription_type == 3 {
+            self.key_filters
+                .insert(consumer_id, options.key_filters.clone());
+        }
 
         // Gauge: active consumers per subscription ++
         gauge!(
@@ -193,6 +201,38 @@ impl Subscription {
         );
 
         Ok(consumer_id)
+    }
+
+    /// Replace the stored key filters of an existing Key-Shared consumer (a reconnect
+    /// under the same name sends them again). No-op for other subscription types.
+    pub(crate) fn update_key_filters(&mut self, consumer_id: u64, filters: Vec<String>) {
+        if self.subscription_type == 3 && self.consumers.contains_key(&consumer_id) {
+            self.key_filters.insert(consumer_id, filters);
+        }
+    }
+
+    /// Put a reconnecting Key-Shared consumer back in the dispatcher's ring. The
+    /// dispatcher evicts consumers that stay inactive, and a reconnect under the same
+    /// name reuses the consumer id, so without this no key would ever be routed to it
+    /// again (danube-messaging/danube#255). Adding a consumer that is still in the ring
+    /// only refreshes it. No-op for other subscription types.
+    pub(crate) async fn reattach_key_shared(&self, consumer_id: u64) -> Result<()> {
+        if self.subscription_type != 3 {
+            return Ok(());
+        }
+        let (Some(consumer), Some(dispatcher)) =
+            (self.consumers.get(&consumer_id), self.dispatcher.as_ref())
+        else {
+            return Ok(());
+        };
+        let filters = self
+            .key_filters
+            .get(&consumer_id)
+            .cloned()
+            .unwrap_or_default();
+        dispatcher
+            .add_consumer_with_filters(consumer.clone(), filters)
+            .await
     }
 
     pub(crate) async fn create_new_dispatcher(

@@ -45,6 +45,11 @@ pub(crate) struct DispatchWindow {
     /// The first offset we've seen (for contiguous cursor initialization).
     first_offset: Option<u64>,
 
+    /// Highest WAL offset polled into this window, dispatched, kept for retry or
+    /// skipped. Never goes back, so a gap in the acks cannot make the dispatcher think
+    /// there is more to poll (danube-messaging/danube#255).
+    highest_polled: Option<u64>,
+
     /// Maximum number of in-flight messages (backpressure).
     max_unacked: usize,
 }
@@ -60,6 +65,7 @@ impl DispatchWindow {
             acked_offsets: BTreeSet::new(),
             safe_cursor: None,
             first_offset: None,
+            highest_polled: None,
             max_unacked,
         }
     }
@@ -69,12 +75,19 @@ impl DispatchWindow {
         self.in_flight.len() < self.max_unacked
     }
 
+    /// Record that `offset` was read from the stream. Call it right after every poll,
+    /// whatever happens to the message next.
+    pub(crate) fn record_polled(&mut self, offset: u64) {
+        self.highest_polled = Some(self.highest_polled.map_or(offset, |h| h.max(offset)));
+    }
+
     /// Record a dispatched message.
     pub(super) fn mark_dispatched(&mut self, offset: u64, delivery: PendingDelivery) {
         self.in_flight.insert(offset, delivery);
         if self.first_offset.is_none() {
             self.first_offset = Some(offset);
         }
+        self.record_polled(offset);
     }
 
     /// Process an ACK. Returns the new safe_cursor if it advanced.
@@ -97,6 +110,7 @@ impl DispatchWindow {
         if self.first_offset.is_none() {
             self.first_offset = Some(offset);
         }
+        self.record_polled(offset);
         self.acked_offsets.insert(offset);
         self.advance_safe_cursor()
     }
@@ -169,18 +183,11 @@ impl DispatchWindow {
         self.in_flight.len()
     }
 
-    /// Get the highest offset dispatched into the window.
-    /// Returns `None` if the window is empty (and has no acked offsets).
-    pub(crate) fn highest_dispatched_offset(&self) -> Option<u64> {
-        // The highest offset is either the last in-flight key or the safe_cursor
-        // (acked offsets have been removed from in_flight).
-        let last_in_flight = self.in_flight.keys().next_back().copied();
-        match (last_in_flight, self.safe_cursor) {
-            (Some(inf), Some(sc)) => Some(inf.max(sc)),
-            (Some(inf), None) => Some(inf),
-            (None, Some(sc)) => Some(sc),
-            (None, None) => None,
-        }
+    /// Highest WAL offset polled into this window (dispatched, retried or skipped).
+    /// Unlike the in-flight entries and the safe cursor, it never goes back when acks
+    /// arrive out of order or leave a gap.
+    pub(crate) fn highest_polled_offset(&self) -> Option<u64> {
+        self.highest_polled
     }
 
     /// Check if the window is empty (no in-flight messages).
@@ -348,6 +355,33 @@ mod tests {
             schema_version: None,
             routing_key: None,
         }
+    }
+
+    /// danube-messaging/danube#255: offsets 1..=10 and 345..=600 polled (a gap), all
+    /// acked. The safe cursor stops at 10, but the highest polled offset must stay at
+    /// 600, or the dispatcher believes there is more to poll and blocks on the stream.
+    #[test]
+    fn highest_polled_does_not_go_back_after_an_ack_gap() {
+        let mut window = DispatchWindow::new(1000);
+        for off in (1..=10).chain(345..=600) {
+            window.record_polled(off);
+            window.mark_dispatched(off, PendingDelivery::new(make_msg(off)));
+        }
+        for off in (1..=10).chain(345..=600) {
+            window.on_ack(off);
+        }
+        assert!(window.is_empty());
+        assert_eq!(window.safe_cursor(), Some(10));
+        assert_eq!(window.highest_polled_offset(), Some(600));
+    }
+
+    /// A skipped tail message (cancelled root) still counts as polled.
+    #[test]
+    fn skipped_message_counts_as_polled() {
+        let mut window = DispatchWindow::new(10);
+        window.mark_dispatched(1, PendingDelivery::new(make_msg(1)));
+        window.on_skipped(2);
+        assert_eq!(window.highest_polled_offset(), Some(2));
     }
 
     #[test]

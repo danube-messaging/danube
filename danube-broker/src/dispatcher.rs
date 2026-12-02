@@ -360,6 +360,21 @@ impl Dispatcher {
         }
     }
 
+    /// Live window state of a reliable dispatcher. `None` for non-reliable dispatchers,
+    /// or when the dispatcher does not answer within one second (it is busy or stuck).
+    pub(crate) async fn window_status(&self) -> Option<commands::WindowStatus> {
+        let DispatcherHandle::Reliable { control_tx, .. } = &self.handle else {
+            return None;
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let limit = std::time::Duration::from_secs(1);
+        tokio::time::timeout(limit, control_tx.send(DispatcherCommand::WindowStatus(tx)))
+            .await
+            .ok()?
+            .ok()?;
+        tokio::time::timeout(limit, rx).await.ok()?.ok()
+    }
+
     pub(crate) async fn extend_visibility(
         &self,
         offset: u64,

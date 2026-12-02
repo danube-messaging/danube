@@ -1,5 +1,13 @@
 ## Unreleased
 
+### 🐛 Subscriptions that fall behind keep receiving every message ([#255](https://github.com/danube-messaging/danube/issues/255))
+
+* A new reliable subscription that fell more than 256 messages behind (a consumer away during a burst) lost the messages in between and then stopped: shared subscriptions delivered 266 messages, exclusive and fail-over 257, then nothing, and the cursor never moved. Every message now arrives, in order, however far behind the subscription is.
+* A Key-Shared consumer that reconnected under the same name after a few seconds received nothing. It gets its keys again.
+* `danube_subscription_lag_messages` reports the backlog of a new subscription before its first ack (it showed 0).
+* `ExplainConsumerStall` reports the real number of in-flight messages, and says when the dispatcher does not answer.
+* Already stuck on 0.17.x? Restarting the broker on this version resumes the subscription from its saved position. Messages after that position may be delivered again.
+
 ### 🐛 Restarts and topic moves keep topics and data ([#256](https://github.com/danube-messaging/danube/issues/256))
 
 * `up cluster --single-node` (the Docker default): after a SIGTERM restart every existing topic answered "served by another broker". A shutdown now keeps the topics when no other broker can take them, and topics already stranded by 0.17.1 recover on startup.

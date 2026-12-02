@@ -106,6 +106,10 @@ pub(crate) struct SubscriptionEngine {
     /// This is the subscription's "cursor" - used for lag detection and persistence
     pub(crate) last_acked: Option<u64>,
 
+    /// First offset this subscription reads (its saved start, or the head for a new
+    /// subscription). Before the first ack, lag is measured from here.
+    pub(crate) start_offset: Option<u64>,
+
     /// Dirty flag indicating cursor needs to be flushed to metadata
     /// Set on ack, cleared after successful flush
     pub(crate) dirty: bool,
@@ -154,6 +158,7 @@ impl SubscriptionEngine {
             stream: None,
             progress_resources: None,
             last_acked: None,
+            start_offset: None,
             dirty: false,
             last_flush_at: Instant::now(),
             sub_progress_flush_interval: Duration::from_secs(5),
@@ -247,29 +252,13 @@ impl SubscriptionEngine {
         s
     }
 
-    /// Initialize the message stream starting from the **latest** position.
-    ///
-    /// Used for brand-new subscriptions with no persisted cursor.
-    /// Messages produced before subscription creation are skipped.
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on successful stream creation, `Err` if TopicStore fails.
-    pub(crate) async fn init_stream_latest(&mut self) -> Result<()> {
-        let stream = self
-            .topic_store
-            .create_reader(StartPosition::Latest)
-            .await?;
-        self.stream = Some(stream);
-        Ok(())
-    }
-
     /// Initialize the message stream from **persisted cursor** or latest if none exists.
     ///
     /// This is the standard initialization for durable subscriptions:
     /// 1. Check metadata for persisted cursor (last acked offset)
     /// 2. If found, create stream starting at `cursor + 1`
-    /// 3. If not found, fall back to `init_stream_latest()`
+    /// 3. If not found, start at the WAL head: save it as the start position and read
+    ///    from that offset (never from the live channel, which drops messages on lag)
     ///
     /// Ensures subscriptions survive broker restarts without message loss.
     ///
@@ -290,6 +279,7 @@ impl SubscriptionEngine {
                     .create_reader(StartPosition::Offset(start_offset))
                     .await?;
                 self.stream = Some(stream);
+                self.start_offset = Some(start_offset);
                 return Ok(());
             }
         }
@@ -312,7 +302,16 @@ impl SubscriptionEngine {
                 );
             }
         }
-        self.init_stream_latest().await
+        // Read from that offset, not from the live channel: an offset reader refills
+        // from the WAL when the subscriber falls behind, so no message is skipped
+        // (danube-messaging/danube#255).
+        let stream = self
+            .topic_store
+            .create_reader(StartPosition::Offset(head))
+            .await?;
+        self.stream = Some(stream);
+        self.start_offset = Some(head);
+        Ok(())
     }
 
     /// Poll the next message from the topic stream.
@@ -582,9 +581,9 @@ impl SubscriptionEngine {
                 cursor < wal_head.saturating_sub(1)
             }
             None => {
-                // No acks yet - we might be at startup
-                // Check if stream was initialized and if there are messages
-                self.stream.is_some() && wal_head > 0
+                // No acks yet: lag is what was written since the start offset. Without a
+                // known start (tests), any message counts.
+                self.stream.is_some() && wal_head > self.start_offset.unwrap_or(0)
             }
         }
     }
@@ -597,7 +596,7 @@ impl SubscriptionEngine {
     /// in-flight.
     ///
     /// `window_highest` is the highest offset currently dispatched in the window
-    /// (from `DispatchWindow::highest_dispatched_offset()`). If `None`, falls
+    /// (from `DispatchWindow::highest_polled_offset()`). If `None`, falls
     /// back to `has_lag()`.
     pub(crate) fn has_unpolled_messages(&self, window_highest: Option<u64>) -> bool {
         let wal_head = self.topic_store.current_offset();
@@ -612,8 +611,10 @@ impl SubscriptionEngine {
             (Some(wh), None) => wh,
             (None, Some(la)) => la,
             (None, None) => {
-                // Nothing polled yet, nothing acked — use has_lag fallback
-                return self.stream.is_some() && wal_head > 0;
+                // Nothing polled yet, nothing acked: unread only if something was written
+                // at or after the start offset. Polling otherwise waits for the next
+                // message and blocks the dispatcher task.
+                return self.stream.is_some() && wal_head > self.start_offset.unwrap_or(0);
             }
         };
 
@@ -644,8 +645,10 @@ impl SubscriptionEngine {
         let wal_head = self.topic_store.current_offset();
         let cursor = self.last_acked;
 
-        let lag = match cursor {
-            Some(c) if wal_head > 0 => wal_head.saturating_sub(1).saturating_sub(c),
+        let lag = match (cursor, self.start_offset) {
+            (Some(c), _) if wal_head > 0 => wal_head.saturating_sub(1).saturating_sub(c),
+            // Before the first ack: everything written since the start offset.
+            (None, Some(start)) => wal_head.saturating_sub(start),
             _ => 0,
         };
 

@@ -1137,7 +1137,20 @@ impl TopicAdmin for DanubeAdminImpl {
                 false,
             )
         } else {
-            let est_inflight = backlog.min(max_unacked);
+            // Read the dispatcher's real window. It does not answer when it is stuck,
+            // which is itself the diagnosis.
+            let live = match topic_opt.as_ref() {
+                Some(topic) => topic.subscription_window_status(&req.subscription).await,
+                None => None,
+            };
+            if topic_opt.is_some() && live.is_none() {
+                suggestions.push(
+                    "The subscription's dispatcher did not report its window within 1s: it may be stuck. Reconnecting does not help; seek the subscription or restart the broker, and report it."
+                        .into(),
+                );
+            }
+            let (in_flight, ack_timeout_pending) =
+                live.map_or((0, false), |w| (w.in_flight as u64, w.ack_timeout_pending));
             let poison_block = matches!(
                 runtime_policy.poison_policy,
                 BrokerSubscriptionPoisonPolicy::Block
@@ -1159,10 +1172,10 @@ impl TopicAdmin for DanubeAdminImpl {
             (
                 "backlogged_or_stalled".to_string(),
                 format!(
-                    "{consumer_count} active consumer(s) connected with {backlog} unacked messages pending (window limit {max_unacked})."
+                    "{consumer_count} active consumer(s) connected with {backlog} unacked messages pending ({in_flight} in flight, window limit {max_unacked})."
                 ),
-                est_inflight,
-                est_inflight > 0,
+                in_flight,
+                ack_timeout_pending,
             )
         };
 

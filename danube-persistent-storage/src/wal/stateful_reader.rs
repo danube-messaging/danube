@@ -49,6 +49,11 @@ impl StatefulReader {
         };
 
         let live_rx = wal_inner.tx.subscribe();
+        // Head right after subscribing: every offset at or above it is assigned later, so
+        // it reaches this reader through the cache or the live channel.
+        let wal_head = wal_inner
+            .next_offset
+            .load(std::sync::atomic::Ordering::Acquire);
 
         if from_offset >= cache_start {
             info!(
@@ -85,6 +90,7 @@ impl StatefulReader {
                 checkpoint_opt,
                 from_offset,
                 cache_start,
+                wal_head,
                 live_rx,
                 tx.clone(),
             )
@@ -123,12 +129,18 @@ impl StatefulReader {
         checkpoint_opt: Option<WalCheckpoint>,
         from_offset: u64,
         cache_start: u64,
+        wal_head: u64,
         mut live_rx: broadcast::Receiver<(u64, StreamMessage)>,
         tx: mpsc::Sender<Result<StreamMessage, PersistentStorageError>>,
     ) -> Result<(), PersistentStorageError> {
         let mut next_offset = from_offset;
 
-        if from_offset < cache_start {
+        // A reader that starts at or past the head (a new subscription at the tail) has
+        // nothing to read from files: skip the scan. Compare with the WAL head, not the
+        // checkpoint: after a crash the checkpoint can trail the frames in the active file,
+        // while the head was set from a scan of that file.
+        let nothing_in_files = from_offset >= wal_head;
+        if from_offset < cache_start && !nothing_in_files {
             if let Some(ckpt) = checkpoint_opt.as_ref() {
                 let mut file_stream =
                     streaming_reader::stream_from_wal_files(ckpt, from_offset, 10 * 1024 * 1024)
@@ -168,24 +180,27 @@ impl StatefulReader {
             }
         }
 
-        loop {
-            let cache_first = {
+        // Catch up from the cache once, before tailing. In steady state each live message
+        // is the next offset and goes straight out, without taking the cache lock that
+        // `Wal::append` also needs. A gap or a lag goes through `recover_gap`.
+        let cache_first = {
+            let cache = wal_inner.cache.lock().await;
+            cache.first_offset()
+        };
+        if cache_first.is_some_and(|first| next_offset < first) {
+            Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset).await?;
+        } else {
+            Self::drain_cache(&wal_inner, &tx, &mut next_offset).await?;
+            let post_cache_first = {
                 let cache = wal_inner.cache.lock().await;
                 cache.first_offset()
             };
-            if cache_first.is_some_and(|first| next_offset < first) {
+            if post_cache_first.is_some_and(|first| next_offset < first) {
                 Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset).await?;
-            } else {
-                Self::drain_cache(&wal_inner, &tx, &mut next_offset).await?;
-                let post_cache_first = {
-                    let cache = wal_inner.cache.lock().await;
-                    cache.first_offset()
-                };
-                if post_cache_first.is_some_and(|first| next_offset < first) {
-                    Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset).await?;
-                }
             }
+        }
 
+        loop {
             match live_rx.recv().await {
                 Ok((_off, msg)) => {
                     let observed = msg.msg_id.topic_offset;
@@ -400,7 +415,7 @@ mod tests {
         let wal = Wal::with_config(cfg).await.expect("wal");
 
         // Start a reader from offset 0 before appending bursts
-        let mut reader = wal.tail_reader(0, false).await.expect("reader");
+        let mut reader = wal.tail_reader(0).await.expect("reader");
 
         // Write more messages than broadcast buffer (256) and cache_capacity (4) without polling reader
         for i in 0..300u64 {
@@ -476,7 +491,7 @@ mod tests {
         for i in 0..50u64 {
             wal.append(&make_msg(i)).await.expect("append initial");
         }
-        let mut reader = wal.tail_reader(0, false).await.expect("reader");
+        let mut reader = wal.tail_reader(0).await.expect("reader");
         let mut received = Vec::with_capacity(2_000);
         for _ in 0..50 {
             let msg = tokio::time::timeout(std::time::Duration::from_secs(5), reader.next())

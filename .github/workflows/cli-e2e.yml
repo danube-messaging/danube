@@ -185,6 +185,40 @@ jobs:
           $ADMIN_BIN cluster export-config --format json | jq -e '.load_manager.assignment_strategy == "weighted_load" and .load_manager.rebalancing.aggressiveness == "conservative"'
           echo "✅ Declarative apply with cluster config & canonical intents verified"
 
+      - name: Test a subscription far behind, reconnecting under the same name (#255)
+        env:
+          DANUBE_ENDPOINT: http://127.0.0.1:6650
+        run: |
+          # A subscription created at the tail, then 600 messages (more than the 256-slot
+          # live channel) while its consumer is away for over 10s. On 0.17.x shared got
+          # 266 and then stalled, exclusive and fail-over 257, and key-shared reconnecting
+          # under the same name got 0.
+          D=./target/release/danube
+          for TYPE in shared exclusive fail-over key-shared; do
+            T=/default/behind-$TYPE
+            $D produce $T -m seed -r > /dev/null
+            timeout 5 $D consume $T -s behind -t $TYPE -n same > /dev/null 2>&1 || true
+            $D produce $T -m n -c 600 -i 10 -r > /dev/null
+            sleep 10
+            timeout 60 $D consume $T -s behind -t $TYPE -n same -l 600 -o jsonl > behind-$TYPE.out 2> /dev/null || true
+            python3 - "$TYPE" "behind-$TYPE.out" <<'PY'
+          import json, sys
+          kind, path = sys.argv[1], sys.argv[2]
+          got = [json.loads(l)["offset"] for l in open(path) if l.startswith("{")]
+          if got != list(range(1, 601)):
+              print(f"FAIL {kind}: {len(got)}/600 delivered, first gap near {next((a for a, b in zip(got, got[1:]) if b != a + 1), None)}")
+              sys.exit(1)
+          print(f"OK {kind}: 600/600 in order")
+          PY
+            sleep 12   # the acked cursor is saved on the next heartbeat
+            LAG=$(curl -s 127.0.0.1:9040/metrics | grep "danube_subscription_lag_messages{" | grep "topic=\"$T\"" | grep -o '[0-9.]*$')
+            [ "${LAG%.*}" = "0" ] || { echo "FAIL $TYPE: lag metric is '$LAG', expected 0"; exit 1; }
+            AGAIN=$(timeout 8 $D consume $T -s behind -t $TYPE -n same -o jsonl 2> /dev/null | grep -c '"n"' || true)
+            [ "$AGAIN" = "0" ] || { echo "FAIL $TYPE: $AGAIN messages delivered again"; exit 1; }
+            echo "OK $TYPE: lag 0, nothing delivered again"
+          done
+          echo "✅ Far-behind subscriptions deliver every message for every type"
+
       - name: Upload broker logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

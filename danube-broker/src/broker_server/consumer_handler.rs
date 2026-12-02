@@ -71,6 +71,10 @@ impl ConsumerService for DanubeServerImpl {
                 consumer.cancel_stream().await;
                 consumer.set_status_inactive().await;
             }
+            // Key-Shared: keep the filters this reconnect sends (re-applied on attach).
+            service
+                .update_consumer_key_filters(consumer_id, req.key_filters.clone())
+                .await;
 
             let response = ConsumerResponse {
                 request_id: req.request_id,
@@ -200,6 +204,10 @@ impl ConsumerService for DanubeServerImpl {
 
         // Attach direct gRPC stream to consumer and obtain session cancellation token
         let (token_for_task, session_id) = consumer.attach_stream(grpc_tx.clone()).await;
+
+        // Key-Shared: put the consumer back in the ring (it may have been evicted while
+        // disconnected). Connect path only, never on disconnect.
+        self.service.reattach_consumer(consumer_id).await;
 
         // Reset dispatcher pending state and wake dispatcher to begin streaming immediately
         self.service

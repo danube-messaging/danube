@@ -276,6 +276,12 @@ async fn handle_command(
                 let _ = tx.send(());
             }
         }
+        DispatcherCommand::WindowStatus(reply) => {
+            let _ = reply.send(super::super::commands::WindowStatus {
+                in_flight: window.in_flight_count(),
+                ack_timeout_pending: window.find_ack_timed_out(Instant::now()).is_some(),
+            });
+        }
         DispatcherCommand::ExtendVisibility {
             offset,
             extension_ms,
@@ -581,8 +587,7 @@ async fn handle_poll_and_dispatch(
         // offset against WAL head) instead of has_lag (which only tracks
         // acked offsets) to prevent blocking when all WAL messages are
         // already in-flight in the window.
-        while window.has_capacity()
-            && engine.has_unpolled_messages(window.highest_dispatched_offset())
+        while window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset())
         {
             let next_message = match engine.poll_next().await {
                 Ok(msg_opt) => msg_opt,
@@ -598,6 +603,7 @@ async fn handle_poll_and_dispatch(
             };
 
             let offset = msg.msg_id.topic_offset;
+            window.record_polled(offset);
             if engine.should_skip_message(&msg) {
                 if let Some(safe) = window.on_skipped(offset) {
                     if let Err(e) = engine.advance_cursor_to(safe).await {

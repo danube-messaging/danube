@@ -317,3 +317,68 @@ async fn test_lag_info_edge_cases() {
     assert_eq!(info.lag_messages, 0); // (1-1) - 0 = 0
     assert!(!info.has_lag);
 }
+
+/// danube-messaging/danube#255: a new subscription at the head of a topic with one old
+/// message has nothing to read. It must not report lag or unread messages: polling then
+/// would wait for the next message and block the dispatcher.
+#[tokio::test]
+async fn new_subscription_at_head_has_nothing_unread() {
+    let topic_name = "test_new_at_head";
+    let topic_store = create_test_store(topic_name).await;
+    topic_store
+        .store_message(make_test_message(topic_name, 0))
+        .await
+        .expect("Store failed");
+
+    let mut engine = SubscriptionEngine::new("sub".to_string(), topic_store);
+    engine
+        .init_stream_from_progress_or_latest()
+        .await
+        .expect("init");
+
+    assert_eq!(engine.start_offset, Some(1));
+    assert!(!engine.has_lag());
+    assert!(!engine.has_unpolled_messages(None));
+    assert_eq!(engine.get_lag_info().lag_messages, 0);
+}
+
+/// danube-messaging/danube#255: a new subscription that falls far behind (more than the
+/// 256-message live channel) reads every message in order, with no gap, and reports the
+/// lag before its first ack.
+#[tokio::test]
+async fn new_subscription_far_behind_reads_every_message() {
+    let topic_name = "test_far_behind";
+    let topic_store = create_test_store(topic_name).await;
+    topic_store
+        .store_message(make_test_message(topic_name, 0))
+        .await
+        .expect("Store failed");
+
+    let mut engine = SubscriptionEngine::new("sub".to_string(), topic_store.clone());
+    engine
+        .init_stream_from_progress_or_latest()
+        .await
+        .expect("init");
+
+    // 600 messages while nobody reads.
+    for i in 1..=600u64 {
+        topic_store
+            .store_message(make_test_message(topic_name, i))
+            .await
+            .expect("Store failed");
+    }
+
+    assert!(engine.has_lag());
+    assert!(engine.has_unpolled_messages(None));
+    assert_eq!(engine.get_lag_info().lag_messages, 600);
+
+    for expected in 1..=600u64 {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), engine.poll_next())
+            .await
+            .expect("poll timed out")
+            .expect("poll error")
+            .expect("stream ended");
+        assert_eq!(msg.msg_id.topic_offset, expected, "no gap, in order");
+    }
+    assert!(!engine.has_unpolled_messages(Some(600)));
+}
