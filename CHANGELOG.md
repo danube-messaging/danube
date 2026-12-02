@@ -1,27 +1,44 @@
-## Unreleased
+<!-- v0.18.0 START -->
+## v0.18.0 - 2026-12-02
+
+**Restarts, topic moves and lagging consumers keep every message.**
+
+This release fixes the main durability and delivery hazards found in 0.17.x: single-node and whole-cluster restarts keep topics and data intact, moving or rebalancing reliable topics never deletes stored messages, and reliable subscriptions that fall behind recover and deliver every message. Upgrade if you run reliable topics, Docker single-node clusters, or multi-broker clusters.
+
+```bash
+danube broker rebalance --dry-run                             # preview moves and local-storage warnings
+danube cluster load-manager --failover-delay-seconds 32       # tune how long an unresponsive broker waits before failover
+```
 
 ### 🐛 Subscriptions that fall behind keep receiving every message ([#255](https://github.com/danube-messaging/danube/issues/255))
 
-* A new reliable subscription that fell more than 256 messages behind (a consumer away during a burst) lost the messages in between and then stopped: shared subscriptions delivered 266 messages, exclusive and fail-over 257, then nothing, and the cursor never moved. Every message now arrives, in order, however far behind the subscription is.
-* A Key-Shared consumer that reconnected under the same name after a few seconds received nothing. It gets its keys again.
-* `danube_subscription_lag_messages` reports the backlog of a new subscription before its first ack (it showed 0).
-* `ExplainConsumerStall` reports the real number of in-flight messages, and says when the dispatcher does not answer.
-* Already stuck on 0.17.x? Restarting the broker on this version resumes the subscription from its saved position. Messages after that position may be delivered again.
+* **No more stalling past 256 messages.** A new reliable subscription that fell more than 256 messages behind (for example, a consumer away during a burst) previously lost the messages in between and stopped delivering (at 266 messages for shared subscriptions, 257 for exclusive and fail-over). Every message now arrives in order, however far behind the subscription is.
+* **Key-Shared reconnects resume delivery.** A Key-Shared consumer that reconnects under the same name after a few seconds now receives its keys again instead of getting nothing.
+* **Accurate lag and stall diagnostics.** `danube_subscription_lag_messages` now reports the real backlog before a subscription's first ack (previously 0). `ExplainConsumerStall` reports the real number of in-flight messages and says when the dispatcher does not answer.
 
-### 🐛 Restarts and topic moves keep topics and data ([#256](https://github.com/danube-messaging/danube/issues/256))
+> **Already stuck on 0.17.x?** Restarting the broker on 0.18.0 resumes the subscription from its saved position. Messages after that position may be delivered again.
 
-* `up cluster --single-node` (the Docker default): after a SIGTERM restart every existing topic answered "served by another broker". A shutdown now keeps the topics when no other broker can take them, and topics already stranded by 0.17.1 recover on startup.
-* Stopping all brokers of a cluster at once no longer strands topics, and every broker exits within 25s (the last one could hang).
-* `danube broker rebalance` deleted the stored messages of reliable topics it moved, even with shared storage. Moving a topic never deletes its data now; only `danube topic delete` does.
-* A broker paused past its registration TTL (laptop sleep, VM pause) no longer deletes its topics' data when it resumes, and a single-broker cluster never fails over to itself.
-* `up standalone` and `up edge` handle SIGTERM: they save consumer positions and exit (as PID 1 in a container they ignored it).
-* With local cluster storage, creating a reliable topic warns that its stored messages stay on its broker if it moves. `danube topic unload`, `danube broker unload` and `danube broker rebalance` ask for `--force` before moving such topics (`--dry-run` lists them); automatic rebalancing skips them.
-* New `danube cluster load-manager --failover-delay-seconds` (default 32): how long a broker may stay unresponsive before its topics move.
-* A topic deleted and created again with the same name now delivers new messages to an existing subscription name (the deleted topic's consumer positions were written back).
-* Shared storage: a broker that gets a topic back after another broker served it continues after the shared history, instead of resuming its older local WAL and mixing two histories. The old WAL is kept aside.
-* A restarting broker confirms a topic deletion through Raft before deleting stored data, so a stale local copy of the metadata cannot delete a topic. Deleting a topic that has no owner is cleaned up at once.
-* `danube broker rebalance` asks for `--force` only when it would move something and a reliable topic on local storage could be picked (blacklisted topics do not count).
-* After a leader change, new topics are no longer all placed on the leader until load reports arrive.
+### 🔄 Restarts, shutdowns and topic moves keep topics and data ([#256](https://github.com/danube-messaging/danube/issues/256), [#254](https://github.com/danube-messaging/danube/issues/254))
+
+* **Single-node cluster restarts work again.** With `danube up cluster --single-node` (the Docker default), a SIGTERM restart no longer leaves existing topics answering "served by another broker". Shutdown keeps topics when no other broker can take them, and topics already stranded by 0.17.1 recover on startup.
+* **Clean shutdowns in every mode.** Stopping all brokers of a cluster at once no longer strands topics or hangs the last broker without Raft quorum: every broker exits within 25s, and a second SIGTERM or Ctrl-C exits at once. `up standalone` and `up edge` now handle SIGTERM, save consumer positions and exit cleanly (important when running as PID 1 in a container).
+* **Moving a topic never deletes its data.** `danube broker rebalance`, topic unloads and broker pauses (laptop sleep, VM pause) no longer delete stored messages of reliable topics. Only `danube topic delete` deletes topic data, and a restarting broker confirms deletions through Raft first so stale metadata cannot wipe a recreated topic.
+* **Clean topic recreation and shared-storage handback.** Deleting and recreating a topic with the same name delivers new messages to existing subscription names instead of reusing old consumer positions. On shared storage, a broker taking back a topic continues from shared history instead of mixing an older local WAL into it.
+* **Better placement after leader changes.** New topics are no longer all placed on the leader before load reports arrive, and deleting a topic with no owner cleans up right away.
+
+### 🛡️ Safer topic moves on local storage and configurable failover
+
+* **Local-storage safety checks.** Creating a reliable topic with local cluster storage warns that stored messages stay on its broker if the topic moves. `danube topic unload`, `danube broker unload` and `danube broker rebalance` require `--force` before moving a reliable topic on local storage (only when such a topic would actually move; blacklisted topics do not count). Use `--dry-run` to inspect planned moves; automatic rebalancing skips them.
+* **Configurable failover delay.** New `danube cluster load-manager --failover-delay-seconds` (default 32) controls how long a broker may stay unresponsive before its topics move, and a single-broker cluster never fails over to itself.
+
+### What's Changed
+* prepare release v0.18.0 by @danrusei in ceac737
+* Fix/255 subscription stall (#260) by @danrusei in fed7b39
+* updated the decisions based on the previous fixes by @danrusei in 2b4c6df
+* Chore/rustfmt (#259) by @danrusei in 5d6f181
+* Fix/256 followups (#258) by @danrusei in 75e2d01
+* Fix/issue 256 restart and moves (#257) by @danrusei in ae646f5
+<!-- v0.18.0 END -->
 
 <!-- v0.17.1 START -->
 ## v0.17.1 - 2026-11-27
