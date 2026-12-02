@@ -459,6 +459,18 @@ impl LoadManager {
                     }
                 };
 
+                // The leader is processing this event, so it is alive. Its own
+                // registration expired because it was paused (laptop sleep, VM pause,
+                // long GC): it registers again on its next renewal. Never fail over
+                // the leader's own topics, in particular on a single-broker cluster.
+                if remove_broker == self.broker_id {
+                    warn!(
+                        broker_id = %remove_broker,
+                        "own registration expired while this broker was paused, keeping its topics"
+                    );
+                    return Ok(());
+                }
+
                 info!(broker_id = %remove_broker, "broker is no longer alive");
 
                 // Remove from brokers usage

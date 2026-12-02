@@ -54,6 +54,12 @@ impl StorageFactory {
         self.local_broker_id.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// True when sealed segments go to shared storage (shared filesystem or object store),
+    /// so a sealed reliable topic keeps its data when it moves to another broker.
+    pub fn has_shared_storage(&self) -> bool {
+        !self.current_mode().is_local()
+    }
+
     pub fn current_mode(&self) -> super::StorageMode {
         self.mode.read().expect("storage mode lock").clone()
     }

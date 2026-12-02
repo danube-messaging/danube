@@ -482,6 +482,33 @@ impl TopicManager {
         Ok(())
     }
 
+    /// Stop serving all local topics for a shutdown that keeps them on this broker.
+    ///
+    /// Stops new publishes, waits for every reliable subscription to flush its cursor,
+    /// then closes local storage without sealing. Ownership and metadata are unchanged,
+    /// so after a restart this broker serves the same topics from the same WAL.
+    pub(crate) async fn shutdown_keep_topics(&self) {
+        let topics = self.topic_registry.get_all_topics();
+        for topic_name in &topics {
+            if let Some(topic) = self.topic_registry.get_topic(topic_name) {
+                topic.unavailable_topic().await;
+            }
+        }
+        for topic_name in &topics {
+            if let Err(e) = self.flush_subscription_cursors(topic_name).await {
+                warn!(topic = %topic_name, error = %e, "cursor flush on shutdown failed");
+            }
+            if let Err(e) = self.storage_factory.close_topic(topic_name).await {
+                warn!(topic = %topic_name, error = %e, "closing storage on shutdown failed");
+            }
+        }
+        info!(
+            broker_id = %self.broker_id,
+            topics = topics.len(),
+            "topics kept on this broker, progress saved"
+        );
+    }
+
     /// Delete the stored data of a topic that is not loaded on this broker.
     /// Used to finish an explicit `topic delete` addressed to this broker.
     pub(crate) async fn delete_storage_only(&self, topic_name: &str) -> Result<()> {
@@ -550,9 +577,11 @@ impl TopicManager {
     async fn flush_subscription_cursors(&self, topic_name: &str) -> Result<()> {
         if let Some(topic) = self.topic_registry.get_topic(topic_name) {
             let subscriptions = topic.subscriptions.read().await;
-            for (_sub_name, subscription) in subscriptions.iter() {
+            for (sub_name, subscription) in subscriptions.iter() {
                 if let Some(dispatcher) = &subscription.dispatcher {
-                    let _ = dispatcher.flush_progress_now().await;
+                    if let Err(e) = dispatcher.flush_progress_now().await {
+                        warn!(topic = %topic_name, subscription = %sub_name, error = %e, "cursor flush failed");
+                    }
                 }
             }
         }
