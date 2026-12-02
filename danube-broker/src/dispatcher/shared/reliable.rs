@@ -573,8 +573,7 @@ async fn handle_poll_and_dispatch(
         update_window_metrics(&metric_context, &failure_policy, window);
         return;
     }
-    while window.has_capacity() && engine.has_unpolled_messages(window.highest_dispatched_offset())
-    {
+    while window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset()) {
         let next_message = match engine.poll_next().await {
             Ok(msg_opt) => msg_opt,
             Err(e) => {
@@ -589,6 +588,7 @@ async fn handle_poll_and_dispatch(
         };
 
         let offset = msg.msg_id.topic_offset;
+        window.record_polled(offset);
         if engine.should_skip_message(&msg) {
             if let Some(safe) = window.on_skipped(offset) {
                 if let Err(e) = engine.advance_cursor_to(safe).await {
