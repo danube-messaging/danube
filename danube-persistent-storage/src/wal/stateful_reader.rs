@@ -180,24 +180,27 @@ impl StatefulReader {
             }
         }
 
-        loop {
-            let cache_first = {
+        // Catch up from the cache once, before tailing. In steady state each live message
+        // is the next offset and goes straight out, without taking the cache lock that
+        // `Wal::append` also needs. A gap or a lag goes through `recover_gap`.
+        let cache_first = {
+            let cache = wal_inner.cache.lock().await;
+            cache.first_offset()
+        };
+        if cache_first.is_some_and(|first| next_offset < first) {
+            Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset).await?;
+        } else {
+            Self::drain_cache(&wal_inner, &tx, &mut next_offset).await?;
+            let post_cache_first = {
                 let cache = wal_inner.cache.lock().await;
                 cache.first_offset()
             };
-            if cache_first.is_some_and(|first| next_offset < first) {
+            if post_cache_first.is_some_and(|first| next_offset < first) {
                 Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset).await?;
-            } else {
-                Self::drain_cache(&wal_inner, &tx, &mut next_offset).await?;
-                let post_cache_first = {
-                    let cache = wal_inner.cache.lock().await;
-                    cache.first_offset()
-                };
-                if post_cache_first.is_some_and(|first| next_offset < first) {
-                    Self::recover_gap(&wal_inner, &checkpoint_opt, &tx, &mut next_offset).await?;
-                }
             }
+        }
 
+        loop {
             match live_rx.recv().await {
                 Ok((_off, msg)) => {
                     let observed = msg.msg_id.topic_offset;
