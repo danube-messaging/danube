@@ -394,27 +394,6 @@ impl BrokerAdmin for DanubeAdminImpl {
             "trigger rebalance command received"
         );
 
-        // Reliable topics on local cluster storage leave their stored messages behind
-        // when they move. Rebalancing may pick any topic, so list them all and require
-        // --force (a dry run reports them).
-        let mut cluster_topics = Vec::new();
-        for b in self.resources.cluster.get_brokers().await {
-            cluster_topics.extend(self.resources.cluster.get_topics_for_broker(&b).await);
-        }
-        let node_bound = self.broker_service.node_bound_topics(&cluster_topics).await;
-        let warnings: Vec<String> = node_bound
-            .iter()
-            .map(|t| format!("{}: stored messages stay on its broker if it moves (local storage)", t))
-            .collect();
-        if !node_bound.is_empty() && !req.dry_run && !req.force {
-            return Err(tonic::Status::failed_precondition(format!(
-                "{} reliable topic(s) could move without their stored messages: {}. {} Run again with --force to rebalance anyway.",
-                node_bound.len(),
-                node_bound.join(", "),
-                crate::broker_service::NODE_BOUND_WARNING
-            )));
-        }
-
         // Get load manager config
         let config = cluster
             .load_manager
@@ -423,6 +402,25 @@ impl BrokerAdmin for DanubeAdminImpl {
             .ok_or_else(|| {
                 tonic::Status::failed_precondition("Rebalancing is not configured on this broker")
             })?;
+
+        // Reliable topics on local cluster storage leave their stored messages behind
+        // when they move. Rebalancing may pick any topic that is not blacklisted, so list
+        // those and require --force once a move is planned (a dry run reports them).
+        let mut cluster_topics = Vec::new();
+        for b in self.resources.cluster.get_brokers().await {
+            cluster_topics.extend(self.resources.cluster.get_topics_for_broker(&b).await);
+        }
+        let node_bound: Vec<String> = self
+            .broker_service
+            .node_bound_topics(&cluster_topics)
+            .await
+            .into_iter()
+            .filter(|t| !cluster.load_manager.is_topic_blacklisted(t, &config.blacklist_topics))
+            .collect();
+        let warnings: Vec<String> = node_bound
+            .iter()
+            .map(|t| format!("{}: stored messages stay on its broker if it moves (local storage)", t))
+            .collect();
 
         // Calculate imbalance
         let metrics = cluster.load_manager.calculate_imbalance().await.map_err(|e| {
@@ -461,6 +459,15 @@ impl BrokerAdmin for DanubeAdminImpl {
                 error_message: "No suitable topics found for rebalancing".to_string(),
                 warnings: warnings.clone(),
             }));
+        }
+
+        if !node_bound.is_empty() && !req.dry_run && !req.force {
+            return Err(tonic::Status::failed_precondition(format!(
+                "{} reliable topic(s) could move without their stored messages: {}. {} Run again with --force to rebalance anyway.",
+                node_bound.len(),
+                node_bound.join(", "),
+                crate::broker_service::NODE_BOUND_WARNING
+            )));
         }
 
         let first_move = first_candidate.unwrap();

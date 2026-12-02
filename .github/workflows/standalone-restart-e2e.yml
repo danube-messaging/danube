@@ -258,6 +258,32 @@ jobs:
           temp/start.sh temp/run3.log
           temp/usable.sh /default/events /default/live
 
+      - name: "Phase 5: delete and recreate a topic, the same subscription gets new messages"
+        run: |
+          # On 0.17.1 the deleted topic's cursors were written back, so the recreated
+          # topic's subscription started after the new messages (0/3 delivered).
+          $DANUBE topic create /default/recreate --intent event_stream
+          sleep 2
+          timeout 30 $DANUBE consume /default/recreate -s keep -l 3 > temp/r1.out 2>&1 &
+          CONSUMER=$!
+          sleep 3
+          $DANUBE produce /default/recreate -m old -c 3 -i 10
+          wait $CONSUMER
+          test "$(grep -c ": old$" temp/r1.out)" -eq 3
+          sleep 12
+          $DANUBE topic delete /default/recreate
+          sleep 5
+          $DANUBE topic create /default/recreate --intent event_stream
+          sleep 2
+          timeout 30 $DANUBE consume /default/recreate -s keep -l 3 > temp/r2.out 2>&1 &
+          CONSUMER=$!
+          sleep 3
+          $DANUBE produce /default/recreate -m new -c 3 -i 10
+          wait $CONSUMER || true
+          cat temp/r2.out
+          test "$(grep -c ": new$" temp/r2.out)" -eq 3 \
+            || { echo "ERROR: the recreated topic did not deliver its new messages"; exit 1; }
+
       - name: Stop broker
         if: always()
         run: kill $(cat temp/broker.pid) 2>/dev/null || true

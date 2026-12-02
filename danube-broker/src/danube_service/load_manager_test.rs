@@ -1094,3 +1094,32 @@ async fn assign_new_topic_and_no_broker() {
         AssignOutcome::NoMarker
     );
 }
+
+/// A `done` marker (written just before the reconciler deletes a leftover marker) never
+/// leads to an assignment, even when the topic has no owner or no longer exists.
+#[tokio::test]
+async fn assign_ignores_done_marker() {
+    let mut lm = create_test_load_manager().await;
+    let m = serde_json::json!({"reason": "done", "id": "x"});
+    store_marker(&lm, &[1, 2], "/default/gone", m.clone()).await;
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/gone")).await.unwrap(),
+        AssignOutcome::NoMarker
+    );
+    assert_eq!(owner_of(&lm, "/default/gone").await, None);
+    assert_eq!(
+        lm.meta_store.get(&marker_key("/default/gone"), MetaOptions::None).await.unwrap(),
+        Some(m),
+        "left for the reconciler to delete"
+    );
+}
+
+/// With no rankings yet (right after a leader change), assignment must not default to the
+/// leader itself: it falls back to the broker with the fewest topics.
+#[tokio::test]
+async fn pick_broker_without_rankings_does_not_default_to_leader() {
+    let mut lm = create_test_load_manager().await;
+    assert!(lm.rankings.lock().await.is_empty());
+    // Both brokers own no topics, so the first candidate wins the tie, not the leader (1).
+    assert_eq!(lm.pick_broker(&[2, 1], None, None).await, Some(2));
+}

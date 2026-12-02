@@ -85,17 +85,25 @@ pub(crate) async fn reclaim_interrupted_moves(
         .await
         .unwrap_or_default();
     for key in keys {
-        let owner = match meta_store.get(&key, MetaOptions::None).await {
-            Ok(Some(m)) => m.get("owner").and_then(|o| o.as_u64()),
+        let marker = match meta_store.get(&key, MetaOptions::None).await {
+            Ok(Some(m)) => m,
             _ => continue,
         };
-        if owner != Some(broker_id) {
+        if marker.get("owner").and_then(|o| o.as_u64()) != Some(broker_id) {
             continue;
         }
         let topic = match key.strip_prefix(BASE_DELETING_PATH) {
             Some(t) => t.to_string(),
             None => continue,
         };
+        // This broker reads its own replica, which can be behind after a long stop. The
+        // leader may have finished this deletion already, and the topic may have been
+        // recreated since: deleting its shared segments now would destroy the new topic.
+        // Confirm through Raft that the marker is still current before deleting anything.
+        if !marker_still_current(meta_store, &key, &marker).await {
+            info!(topic = %topic, "deletion already finished elsewhere, nothing to delete");
+            continue;
+        }
         match topic_manager.delete_storage_only(&topic).await {
             Ok(()) => {
                 let _ = resources.cluster.clear_deleting_marker(&topic).await;
@@ -104,6 +112,21 @@ pub(crate) async fn reclaim_interrupted_moves(
             Err(e) => warn!(topic = %topic, error = %e, "finishing topic deletion failed"),
         }
     }
+}
+
+/// True if `key` still holds exactly `marker`, decided on the leader's current state.
+///
+/// A compare-and-swap with the same value as expected and new value changes nothing, but
+/// it goes through Raft, so it cannot be fooled by a local replica that is behind.
+pub(crate) async fn marker_still_current(
+    meta_store: &MetadataStorage,
+    key: &str,
+    marker: &Value,
+) -> bool {
+    meta_store
+        .compare_and_swap(key, Some(marker.clone()), marker.clone())
+        .await
+        .unwrap_or(false)
 }
 
 /// Leader-side reconciliation of unassigned markers, failovers and deletions (fix 3b).
@@ -256,6 +279,15 @@ impl Reconciler {
                 None => continue,
             };
 
+            // A `done` marker left by an interrupted cleanup (crash between the swap and
+            // the delete): finish the cleanup.
+            if crate::resources::cluster::marker_reason(&marker) == Some("done") {
+                if self.delete_marker_if_unchanged(&key, &marker).await {
+                    debug!(key = %key, "removed leftover done marker");
+                }
+                continue;
+            }
+
             // Rule 1: the topic does not exist (deleted, or creation never finished).
             // `post_new_topic` writes the marker before the metadata, so only act when
             // the same marker is still there on the next scan.
@@ -315,6 +347,18 @@ impl Reconciler {
     /// Rule 7: a topic in its namespace with neither owner nor marker, seen on two scans
     /// in a row and not being deleted, gets a marker so the rules above apply.
     async fn orphans(&mut self) {
+        // Owned topics, read once per scan instead of one full scan per topic.
+        let owned: HashSet<String> = self
+            .meta_store
+            .get_childrens(BASE_BROKER_PATH)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                (parts.len() >= 6).then(|| format!("/{}/{}", parts[4], parts[5..].join("/")))
+            })
+            .collect();
         let mut orphans_now = HashSet::new();
         for ns in self.resources.cluster.get_namespaces().await {
             for topic in self.resources.namespace.get_topics_for_namespace(&ns).await {
@@ -323,7 +367,7 @@ impl Reconciler {
                 } else {
                     format!("/{}", topic)
                 };
-                if self.load_manager.topic_owner(&topic).await.is_some() {
+                if owned.contains(&topic) {
                     continue;
                 }
                 if self
@@ -375,7 +419,8 @@ impl Reconciler {
                 Ok(Some(m)) => m.get("owner").and_then(|o| o.as_u64()),
                 _ => continue,
             };
-            if owner.map_or(false, |o| registered.contains(&o)) {
+            let owner_registered = owner.map_or(false, |o| registered.contains(&o));
+            if owner_registered {
                 self.deleting_since.remove(&key);
                 continue;
             }
@@ -383,13 +428,26 @@ impl Reconciler {
                 .deleting_since
                 .entry(key.clone())
                 .or_insert_with(Instant::now);
-            if since.elapsed() < DELETE_CLEANUP_TIMEOUT {
+            if !deletion_cleanup_due(owner, owner_registered, since.elapsed()) {
                 continue;
             }
             let topic = match key.strip_prefix(BASE_DELETING_PATH) {
                 Some(t) => t.to_string(),
                 None => continue,
             };
+            // Never clean up a topic that is in use again: it has an owner or exists in
+            // its namespace (recreation is refused while the marker exists, so this only
+            // guards against inconsistent metadata).
+            if self.load_manager.topic_owner(&topic).await.is_some()
+                || self
+                    .resources
+                    .namespace
+                    .check_if_topic_exist(namespace_of(&topic), &topic)
+                    .await
+            {
+                warn!(topic = %topic, "delete marker for a topic that is in use, leaving it");
+                continue;
+            }
             if self.storage_factory.has_shared_storage() {
                 if let Err(e) = self.storage_factory.delete_storage_metadata(&topic).await {
                     warn!(topic = %topic, error = %e, "cleaning up shared storage of a deleted topic failed");
@@ -403,6 +461,66 @@ impl Reconciler {
     }
 }
 
+/// Whether the leader should finish a deletion itself now.
+///
+/// - No owner (the topic had no broker when it was deleted): nobody to wait for.
+/// - Owner registered: the owner deletes it, the leader never does.
+/// - Owner gone: wait `DELETE_CLEANUP_TIMEOUT` for it to come back first.
+pub(crate) fn deletion_cleanup_due(
+    owner: Option<u64>,
+    owner_registered: bool,
+    waited: Duration,
+) -> bool {
+    match owner {
+        None => true,
+        Some(_) if owner_registered => false,
+        Some(_) => waited >= DELETE_CLEANUP_TIMEOUT,
+    }
+}
+
 fn namespace_of(topic: &str) -> &str {
     topic.trim_start_matches('/').split('/').next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use danube_core::metadata::MemoryStore;
+
+    /// A broker that stopped for a long time still sees an old delete marker in its own
+    /// replica. If the deletion has finished and the topic name was reused since, the
+    /// marker is gone or different: nothing may be deleted.
+    #[tokio::test]
+    async fn stale_delete_marker_is_not_current() {
+        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
+        let key = format!("{}/default/t", BASE_DELETING_PATH);
+        let old = serde_json::json!({"owner": 7, "id": "old"});
+
+        // Marker removed by the leader after the cleanup timeout.
+        assert!(!marker_still_current(&store, &key, &old).await);
+
+        // Topic deleted again later: a different marker with the same key.
+        store
+            .put(&key, serde_json::json!({"owner": 9, "id": "new"}), MetaOptions::None)
+            .await
+            .unwrap();
+        assert!(!marker_still_current(&store, &key, &old).await);
+
+        // The marker read is still the current one: go ahead, and it is unchanged.
+        store.put(&key, old.clone(), MetaOptions::None).await.unwrap();
+        assert!(marker_still_current(&store, &key, &old).await);
+        assert_eq!(store.get(&key, MetaOptions::None).await.unwrap(), Some(old));
+    }
+
+    /// Deleting a topic that had no owner (stranded) must not block recreating it for the
+    /// full timeout; an owner that is alive does the deletion itself; a gone owner gets
+    /// the timeout to come back.
+    #[test]
+    fn deletion_cleanup_timing() {
+        let zero = Duration::ZERO;
+        assert!(deletion_cleanup_due(None, false, zero));
+        assert!(!deletion_cleanup_due(Some(7), true, DELETE_CLEANUP_TIMEOUT * 2));
+        assert!(!deletion_cleanup_due(Some(7), false, zero));
+        assert!(deletion_cleanup_due(Some(7), false, DELETE_CLEANUP_TIMEOUT));
+    }
 }

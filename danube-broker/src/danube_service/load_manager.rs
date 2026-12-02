@@ -60,6 +60,8 @@ pub(crate) struct LoadManager {
     rebalancing_config: Arc<std::sync::RwLock<Option<config::RebalancingConfig>>>,
     /// Total time a broker may stay unresponsive before its topics move (seconds).
     failover_delay_seconds: Arc<std::sync::atomic::AtomicU64>,
+    /// The broker's storage factory, to tell whether cluster storage is shared.
+    storage_factory: Arc<std::sync::RwLock<Option<danube_persistent_storage::StorageFactory>>>,
 }
 
 /// Result of [`LoadManager::try_assign_marker`].
@@ -111,6 +113,7 @@ impl LoadManager {
             failover_delay_seconds: Arc::new(std::sync::atomic::AtomicU64::new(
                 config::default_failover_delay(),
             )),
+            storage_factory: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -138,6 +141,21 @@ impl LoadManager {
             cfg.failover_delay_seconds,
             std::sync::atomic::Ordering::Relaxed,
         );
+    }
+
+    /// Give the load manager the broker's storage factory (cluster mode startup).
+    pub(crate) fn set_storage_factory(&self, factory: danube_persistent_storage::StorageFactory) {
+        *self.storage_factory.write().expect("storage factory lock") = Some(factory);
+    }
+
+    /// True when cluster storage is shared (shared filesystem or object store). Unknown
+    /// (not set yet) counts as local, the conservative answer.
+    pub(crate) fn has_shared_storage(&self) -> bool {
+        self.storage_factory
+            .read()
+            .expect("storage factory lock")
+            .as_ref()
+            .map_or(false, |f| f.has_shared_storage())
     }
 
     /// Total time a broker may stay unresponsive before its topics move (seconds).
@@ -630,6 +648,11 @@ impl LoadManager {
         }
 
         let reason = crate::resources::cluster::marker_reason(&current).map(str::to_string);
+        // `done` is the short-lived value the reconciler writes just before deleting a
+        // leftover marker. It never means "assign": the topic may not even exist.
+        if reason.as_deref() == Some("done") {
+            return Ok(AssignOutcome::NoMarker);
+        }
         let from = crate::resources::cluster::marker_from_broker(&current);
         let to = current.get("to_broker").and_then(|v| v.as_u64());
         let ready = current.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -748,9 +771,13 @@ impl LoadManager {
         }
         // Rankings may be empty or stale (for example right after a leader change), so
         // they only order the candidates.
-        let next = self.get_next_broker().await;
-        if candidates.contains(&next) {
-            return Some(next);
+        // `get_next_broker` falls back to this broker when rankings are empty, which
+        // would send every assignment to the leader: only use it with rankings.
+        if !self.rankings.lock().await.is_empty() {
+            let next = self.get_next_broker().await;
+            if candidates.contains(&next) {
+                return Some(next);
+            }
         }
         {
             let rankings = self.rankings.lock().await;
@@ -1026,8 +1053,7 @@ impl LoadManager {
         rebalancing::calculate_imbalance(self.rankings.clone(), is_broker_active).await
     }
 
-    /// Test helper: Checks if topic matches any blacklist pattern
-    #[cfg(test)]
+    /// True when the topic matches a rebalancing blacklist pattern.
     pub(crate) fn is_topic_blacklisted(&self, topic_name: &str, blacklist: &[String]) -> bool {
         rebalancing::is_topic_blacklisted(topic_name, blacklist)
     }
@@ -1119,6 +1145,10 @@ impl LoadManager {
             config,
             leader_election,
             is_broker_active,
+            {
+                let lm = self.clone();
+                Arc::new(move || lm.has_shared_storage())
+            },
         )
     }
 

@@ -214,14 +214,20 @@ async fn handle_delete_event(
                 error!(topic = %topic_name, error = %err, "Unable to delete topic");
             }
         }
-        // Always remove the stored data, also when the topic was not loaded here.
-        if let Err(err) = manager.delete_storage_only(&topic_name).await {
-            error!(topic = %topic_name, error = %err, "Unable to delete topic storage");
+        // Always remove the stored data, also when the topic was not loaded here. Keep the
+        // delete marker if that fails: this broker retries at its next startup, and a
+        // topic with the same name can not be recreated over the leftover data meanwhile.
+        match manager.delete_storage_only(&topic_name).await {
+            Ok(()) => {
+                if let Err(err) = cluster.clear_deleting_marker(&topic_name).await {
+                    warn!(topic = %topic_name, error = %err, "Unable to clear delete marker");
+                }
+                info!(topic = %topic_name, broker_id = %broker_id, "Topic deleted from broker");
+            }
+            Err(err) => {
+                error!(topic = %topic_name, error = %err, "Unable to delete topic storage, will retry at startup");
+            }
         }
-        if let Err(err) = cluster.clear_deleting_marker(&topic_name).await {
-            warn!(topic = %topic_name, error = %err, "Unable to clear delete marker");
-        }
-        info!(topic = %topic_name, broker_id = %broker_id, "Topic deleted from broker");
     } else if move_by_me {
         match manager.unload_topic(&topic_name).await {
             Ok(()) => info!(

@@ -441,6 +441,20 @@ jobs:
           echo "Phase 4: Reliable topics"
           echo "========================================="
           BROKER="--endpoint http://127.0.0.1:6650"
+          BROKER_3=$(cat broker-3-id.txt)
+
+          # Rebalance asks for --force only when it plans a move. Drain broker 3 (it holds
+          # only non-reliable topics so far), create the reliable topics on the others,
+          # then activate it: broker 3 is empty, so the cluster is imbalanced.
+          ./target/release/danube broker unload --broker-id $BROKER_3
+          DRAINED=""
+          for attempt in $(seq 1 30); do
+            N=$(./target/release/danube broker balance --output json | \
+              jq -r --arg b "$BROKER_3" '.brokers[] | select(.broker_id == ($b | tonumber)) | .topic_count')
+            if [ "${N:-0}" -eq 0 ]; then DRAINED=1; break; fi
+            sleep 2
+          done
+          [ -n "$DRAINED" ] || { echo "✗ broker 3 still owns topics after unload"; exit 1; }
 
           for i in 1 2 3; do
             ./target/release/danube topic create /default/reliable-$i --intent event_stream
@@ -454,6 +468,17 @@ jobs:
 
           echo ""
           echo "=== Local storage: moves need --force ==="
+          ./target/release/danube broker activate --broker-id $BROKER_3 --reason "phase-4"
+          # Wait for the load reports to show the empty broker: the dry run proposes a move.
+          PLANNED=""
+          for attempt in $(seq 1 20); do
+            if ! ./target/release/danube broker rebalance --dry-run 2>&1 | grep -q "Cluster is balanced"; then
+              PLANNED=1; break
+            fi
+            sleep 3
+          done
+          ./target/release/danube broker balance
+          [ -n "$PLANNED" ] || { echo "✗ no rebalancing move planned after activating broker 3"; exit 1; }
           if ./target/release/danube broker rebalance > rebalance-local.out 2>&1; then
             cat rebalance-local.out
             echo "✗ rebalance with reliable topics on local storage must ask for --force"
@@ -469,6 +494,7 @@ jobs:
             echo "✗ topic unload of a reliable topic on local storage must ask for --force"
             exit 1
           fi
+          grep -q -- "--force" unload-local.out || { cat unload-local.out; exit 1; }
           echo "✓ topic unload refused without --force"
 
           echo ""
@@ -482,6 +508,12 @@ jobs:
           echo "reliable-1 owner before: $OWNER"
           ./target/release/danube broker unload --broker-id "$OWNER"
           sleep 10
+          NEW_OWNER=$(./target/release/danube topic describe /default/reliable-1 | grep -oE 'Broker ID: *[0-9]+' | grep -oE '[0-9]+$')
+          if [ -z "$NEW_OWNER" ] || [ "$NEW_OWNER" = "$OWNER" ]; then
+            echo "✗ reliable-1 did not move off broker $OWNER (owner now: '$NEW_OWNER')"
+            exit 1
+          fi
+          echo "✓ reliable-1 moved from broker $OWNER to $NEW_OWNER"
           ./target/release/danube broker activate --broker-id "$OWNER" --reason "phase-4"
           sleep 5
           ./target/release/danube broker rebalance --max-moves 6 || true
