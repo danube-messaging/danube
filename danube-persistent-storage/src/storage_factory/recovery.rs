@@ -26,6 +26,10 @@ struct RecoveryStartDecision {
     /// Messages to replay into the WAL after creation.
     /// Only populated when `source == ValkeyWriteBuffer`.
     valkey_replay_messages: Vec<StreamMessage>,
+    /// The local WAL on disk does not belong to the current history of the topic
+    /// (older than the sealed offset, or a different history). Move it aside and start
+    /// a fresh WAL instead of appending to the old files.
+    discard_local_wal: bool,
 }
 
 impl StorageFactory {
@@ -121,9 +125,50 @@ impl StorageFactory {
                 None
             }
         };
+        let default_wal_path = cfg.wal_file_path();
         let recovery = self
-            .resolve_recovery_start(topic_path, local_wal_state_available, catalog_current_segment)
+            .resolve_recovery_start(
+                topic_path,
+                local_wal_state_available,
+                catalog_current_segment,
+                wal_checkpoint.as_ref(),
+                default_wal_path.as_deref(),
+            )
             .await;
+
+        // The local WAL is not part of this topic's current history: keep the files for
+        // manual recovery, but never append to them.
+        if recovery.discard_local_wal {
+            if let Some(dir) = cfg.dir.clone() {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis();
+                let mut aside = dir.clone().into_os_string();
+                aside.push(format!(".stale-{}", stamp));
+                let aside = PathBuf::from(aside);
+                match tokio::fs::rename(&dir, &aside).await {
+                    Ok(()) => warn!(
+                        target = "storage_factory",
+                        topic = %topic_path,
+                        moved_to = %aside.display(),
+                        "local WAL does not match the sealed topic state, moved aside"
+                    ),
+                    Err(e) => {
+                        return Err(PersistentStorageError::Io(format!(
+                            "move stale wal dir {} aside failed: {}",
+                            dir.display(),
+                            e
+                        )))
+                    }
+                }
+                tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+                    PersistentStorageError::Io(format!("recreate wal dir failed: {}", e))
+                })?;
+                // A fresh checkpoint store: the old one still holds the stale topology.
+                ckpt_store = Some(Arc::new(CheckpointStore::new(dir.join("wal.ckpt"))));
+            }
+        }
         let replay_count = recovery.valkey_replay_messages.len();
         info!(
             target = "storage_factory",
@@ -236,15 +281,67 @@ impl StorageFactory {
         topic_path: &str,
         local_wal_state_available: bool,
         catalog_current_segment: Option<SegmentDescriptor>,
+        wal_checkpoint: Option<&WalCheckpoint>,
+        default_wal_path: Option<&std::path::Path>,
     ) -> RecoveryStartDecision {
         // ── Step 1: Sealed mobility state (explicit topic handoff) ──────────
         match self.mobility_state.load(topic_path).await {
             Ok(Some(sealed_state)) if sealed_state.sealed => {
+                // Local mode keeps the WAL on disk when a topic is sealed. If that WAL
+                // is this topic's current history, resume it: starting a fresh WAL at
+                // the sealed offset would append to the old files out of order.
+                if !self.current_mode().requires_separate_durable_backend()
+                    && local_wal_state_available
+                {
+                    if let Some(path) = default_wal_path {
+                        if let Some(wal_last) =
+                            crate::wal::local_wal_last_offset(path, wal_checkpoint).await
+                        {
+                            let me = self.local_broker_id();
+                            let sealed_by_me = me != 0 && sealed_state.broker_id == me;
+                            let sealed_last = sealed_state.last_committed_offset;
+                            // Sealed here: anything written after the seal is ours too
+                            // (a failed clear of the sealed marker). Sealed elsewhere:
+                            // only an exact match means nobody wrote in between.
+                            let resume = if sealed_by_me {
+                                wal_last >= sealed_last
+                            } else {
+                                wal_last == sealed_last
+                            };
+                            info!(
+                                target = "storage_factory",
+                                topic = %topic_path,
+                                wal_last,
+                                sealed_last,
+                                sealed_by_me,
+                                resume,
+                                "sealed topic has a local WAL"
+                            );
+                            if resume {
+                                return RecoveryStartDecision {
+                                    initial_offset: None,
+                                    resumed_from_sealed: false,
+                                    source: RecoveryStartSource::LocalWalContinuity,
+                                    valkey_replay_messages: Vec::new(),
+                                    discard_local_wal: false,
+                                };
+                            }
+                            return RecoveryStartDecision {
+                                initial_offset: Some(sealed_last.saturating_add(1)),
+                                resumed_from_sealed: true,
+                                source: RecoveryStartSource::SealedMobilityState,
+                                valkey_replay_messages: Vec::new(),
+                                discard_local_wal: true,
+                            };
+                        }
+                    }
+                }
                 return RecoveryStartDecision {
                     initial_offset: Some(sealed_state.last_committed_offset.saturating_add(1)),
                     resumed_from_sealed: true,
                     source: RecoveryStartSource::SealedMobilityState,
                     valkey_replay_messages: Vec::new(),
+                    discard_local_wal: false,
                 };
             }
             Err(e) => {
@@ -259,6 +356,7 @@ impl StorageFactory {
                     resumed_from_sealed: false,
                     source: RecoveryStartSource::MobilityStateReadFailed,
                     valkey_replay_messages: Vec::new(),
+                    discard_local_wal: false,
                 };
             }
             Ok(_) => { /* not sealed — continue to next steps */ }
@@ -273,6 +371,7 @@ impl StorageFactory {
                 resumed_from_sealed: false,
                 source: RecoveryStartSource::LocalWalContinuity,
                 valkey_replay_messages: Vec::new(),
+                discard_local_wal: false,
             };
         }
 
@@ -298,6 +397,7 @@ impl StorageFactory {
                 resumed_from_sealed: has_durable_backend,
                 source: RecoveryStartSource::ValkeyWriteBuffer,
                 valkey_replay_messages: messages,
+                discard_local_wal: false,
             };
         }
 
@@ -312,6 +412,7 @@ impl StorageFactory {
                     resumed_from_sealed: true,
                     source: RecoveryStartSource::DurableSegmentCatalog,
                     valkey_replay_messages: Vec::new(),
+                    discard_local_wal: false,
                 };
             }
         }
@@ -322,6 +423,7 @@ impl StorageFactory {
             resumed_from_sealed: false,
             source: RecoveryStartSource::EmptyTopic,
             valkey_replay_messages: Vec::new(),
+            discard_local_wal: false,
         }
     }
 

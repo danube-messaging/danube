@@ -40,7 +40,18 @@ impl StorageFactory {
             metadata_root: config.metadata_root,
             write_buffer: Arc::new(std::sync::RwLock::new(config.write_buffer)),
             valkey_client: Arc::new(tokio::sync::RwLock::new(None)),
+            local_broker_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Record the id of the broker running this factory. Call once at startup.
+    pub fn set_local_broker_id(&self, broker_id: u64) {
+        self.local_broker_id
+            .store(broker_id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn local_broker_id(&self) -> u64 {
+        self.local_broker_id.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn current_mode(&self) -> super::StorageMode {
