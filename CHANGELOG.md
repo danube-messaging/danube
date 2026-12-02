@@ -1,3 +1,15 @@
+## Unreleased
+
+### 🐛 Restarts and topic moves keep topics and data ([#256](https://github.com/danube-messaging/danube/issues/256))
+
+* `up cluster --single-node` (the Docker default): after a SIGTERM restart every existing topic answered "served by another broker". A shutdown now keeps the topics when no other broker can take them, and topics already stranded by 0.17.1 recover on startup.
+* Stopping all brokers of a cluster at once no longer strands topics, and every broker exits within 25s (the last one could hang).
+* `danube broker rebalance` deleted the stored messages of reliable topics it moved, even with shared storage. Moving a topic never deletes its data now; only `danube topic delete` does.
+* A broker paused past its registration TTL (laptop sleep, VM pause) no longer deletes its topics' data when it resumes, and a single-broker cluster never fails over to itself.
+* `up standalone` and `up edge` handle SIGTERM: they save consumer positions and exit (as PID 1 in a container they ignored it).
+* With local cluster storage, creating a reliable topic warns that its stored messages stay on its broker if it moves. `danube topic unload`, `danube broker unload` and `danube broker rebalance` ask for `--force` before moving such topics (`--dry-run` lists them); automatic rebalancing skips them.
+* New `danube cluster load-manager --failover-delay-seconds` (default 32): how long a broker may stay unresponsive before its topics move.
+
 <!-- v0.17.1 START -->
 ## v0.17.1 - 2026-11-27
 

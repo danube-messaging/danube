@@ -430,3 +430,73 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+    use danube_core::metadata::MemoryStore;
+
+    async fn cluster() -> ClusterResources {
+        ClusterResources::new(
+            MetadataStorage::InMemory(MemoryStore::new().await.unwrap()),
+            None,
+        )
+    }
+
+    /// A second unload while the first is still pending is refused, so a running move
+    /// is never overwritten.
+    #[tokio::test]
+    async fn unload_marker_is_create_if_absent() {
+        let c = cluster().await;
+        c.mark_topic_for_unload("/default/t", 1).await.unwrap();
+        assert!(c.mark_topic_for_unload("/default/t", 2).await.is_err());
+        let m = c.get_unassigned_marker("/default/t").await.unwrap();
+        assert_eq!(marker_from_broker(&m), Some(1));
+        assert!(marker_is_pending_move(&m));
+        assert!(m.get("id").and_then(|v| v.as_str()).is_some(), "markers carry an id");
+    }
+
+    /// Marking ready keeps reason, target and id, and only works for the broker that
+    /// owns the pending move.
+    #[tokio::test]
+    async fn unload_ready_keeps_marker_and_checks_owner() {
+        let c = cluster().await;
+        let path = format!("{}/default/r", BASE_UNASSIGNED_PATH);
+        let marker = serde_json::json!({
+            "reason": "rebalance", "from_broker": 1, "to_broker": 2,
+            "ready": false, "id": "abc"
+        });
+        c.create(&path, marker).await.unwrap();
+
+        assert!(!c.mark_topic_unload_ready("/default/r", 9).await.unwrap(), "not this broker's move");
+        assert!(c.mark_topic_unload_ready("/default/r", 1).await.unwrap());
+        let m = c.get_unassigned_marker("/default/r").await.unwrap();
+        assert_eq!(m["reason"], "rebalance");
+        assert_eq!(m["to_broker"], 2);
+        assert_eq!(m["id"], "abc");
+        assert_eq!(m["ready"], true);
+        assert!(
+            !c.mark_topic_unload_ready("/default/r", 1).await.unwrap(),
+            "already ready: not a pending move any more"
+        );
+    }
+
+    /// A frozen broker that resumes after the leader removed its marker must not bring
+    /// back a stale `ready: true` marker.
+    #[tokio::test]
+    async fn unload_ready_without_marker_does_nothing() {
+        let c = cluster().await;
+        assert!(!c.mark_topic_unload_ready("/default/gone", 1).await.unwrap());
+        assert!(c.get_unassigned_marker("/default/gone").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn delete_marker_round_trip() {
+        let c = cluster().await;
+        c.mark_topic_deleting("/default/d", Some(7)).await.unwrap();
+        let m = c.get_deleting_marker("/default/d").await.unwrap();
+        assert_eq!(m["owner"], 7);
+        c.clear_deleting_marker("/default/d").await.unwrap();
+        assert!(c.get_deleting_marker("/default/d").await.is_none());
+    }
+}

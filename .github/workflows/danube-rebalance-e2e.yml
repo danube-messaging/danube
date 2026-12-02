@@ -427,6 +427,85 @@ jobs:
             echo "⚠ Broker 2 still has no topics, automatic rebalancing may need more time"
           fi
 
+      # =====================================================================
+      # Phase 4: Reliable topics (danube-messaging/danube#256)
+      # Local storage: moves that would leave stored messages behind need --force.
+      # Shared storage: unload and rebalance keep every stored message. On 0.17.1 a
+      # rebalance deleted the data of the reliable topics it moved.
+      # =====================================================================
+      - name: "Phase 4: Reliable topics keep their data across moves"
+        env:
+          DANUBE_ENDPOINT: http://127.0.0.1:50051
+        run: |
+          echo "========================================="
+          echo "Phase 4: Reliable topics"
+          echo "========================================="
+          BROKER="--endpoint http://127.0.0.1:6650"
+
+          for i in 1 2 3; do
+            ./target/release/danube topic create /default/reliable-$i --intent event_stream
+          done
+          sleep 5
+          # Subscription first (it starts at the end of the topic), then a backlog.
+          for i in 1 2 3; do
+            timeout 5 ./target/release/danube consume /default/reliable-$i -s keep $BROKER > /dev/null 2>&1 || true
+            ./target/release/danube produce /default/reliable-$i -m stored -c 5 -i 10 $BROKER
+          done
+
+          echo ""
+          echo "=== Local storage: moves need --force ==="
+          if ./target/release/danube broker rebalance > rebalance-local.out 2>&1; then
+            cat rebalance-local.out
+            echo "✗ rebalance with reliable topics on local storage must ask for --force"
+            exit 1
+          fi
+          grep -q -- "--force" rebalance-local.out || { cat rebalance-local.out; exit 1; }
+          echo "✓ rebalance refused without --force"
+          ./target/release/danube broker rebalance --dry-run 2>&1 | grep -q "warning" \
+            || { echo "✗ rebalance --dry-run should list the reliable topics"; exit 1; }
+          echo "✓ rebalance --dry-run lists the reliable topics"
+          if ./target/release/danube topic unload /default/reliable-1 > unload-local.out 2>&1; then
+            cat unload-local.out
+            echo "✗ topic unload of a reliable topic on local storage must ask for --force"
+            exit 1
+          fi
+          echo "✓ topic unload refused without --force"
+
+          echo ""
+          echo "=== Shared storage: moves keep the data ==="
+          mkdir -p ./danube-data/shared-fs
+          ./target/release/danube cluster storage shared-fs --root ./danube-data/shared-fs
+          sleep 3
+
+          # Move the reliable topics: unload the broker of reliable-1, then rebalance.
+          OWNER=$(./target/release/danube topic describe /default/reliable-1 | grep -oE 'Broker ID: *[0-9]+' | grep -oE '[0-9]+$')
+          echo "reliable-1 owner before: $OWNER"
+          ./target/release/danube broker unload --broker-id "$OWNER"
+          sleep 10
+          ./target/release/danube broker activate --broker-id "$OWNER" --reason "phase-4"
+          sleep 5
+          ./target/release/danube broker rebalance --max-moves 6 || true
+          sleep 15
+
+          for i in 1 2 3; do
+            echo "reliable-$i owner now: $(./target/release/danube topic describe /default/reliable-$i | grep -oE 'Broker ID: *[0-9]+' | grep -oE '[0-9]+$')"
+            timeout 30 ./target/release/danube consume /default/reliable-$i -s keep -l 5 $BROKER > consume-$i.out 2>&1 || true
+            GOT=$(grep -c stored consume-$i.out || true)
+            if [ "$GOT" -ne 5 ]; then
+              cat consume-$i.out
+              echo "✗ reliable-$i lost stored messages after moves ($GOT/5)"
+              exit 1
+            fi
+            echo "✓ reliable-$i kept 5/5 stored messages"
+          done
+
+          if grep -h "Topic deleted from broker" broker-*.log | grep -q "reliable-"; then
+            grep -h "Topic deleted from broker" broker-*.log
+            echo "✗ a move deleted reliable topic data"
+            exit 1
+          fi
+          echo "✓ no reliable topic data deleted by unload or rebalance"
+
       - name: "Final Verification"
         if: always()
         env:

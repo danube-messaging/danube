@@ -1,10 +1,15 @@
 name: Standalone Restart E2E
 
-# Restarts a `danube up standalone` node on the same data dir, after a graceful
-# stop (SIGTERM) and after a crash (kill -9), and checks that topics, unread
-# messages and subscription positions come back (danube-messaging/danube#252).
-# The node writes > 1000 Raft entries first, so a snapshot is built and the
-# Raft log is compacted before the restart.
+# Job standalone_restart: restarts a `danube up standalone` node on the same data
+# dir, after a graceful stop (SIGTERM) and after a crash (kill -9), and checks that
+# topics, unread messages and subscription positions come back
+# (danube-messaging/danube#252). The node writes > 1000 Raft entries first, so a
+# snapshot is built and the Raft log is compacted before the restart.
+#
+# Job cluster_single_node_restart: the same for `danube up cluster --single-node`
+# (the Docker image default), where a SIGTERM used to leave every existing topic
+# answering "served by another broker" (danube-messaging/danube#256). Also a
+# SIGTERM followed by SIGKILL, and a 45s pause past the registration TTL.
 
 on:
   pull_request:
@@ -139,4 +144,127 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: standalone-restart-logs
+          path: temp/
+
+  cluster_single_node_restart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      RUST_LOG: info,openraft=info
+      DANUBE: ./target/release/danube
+      DATA_DIR: ./danube-data/cluster-single
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y netcat-openbsd protobuf-compiler
+
+      - name: Build danube (release)
+        run: cargo build --release -p danube-broker
+
+      - name: Write helper script
+        run: |
+          mkdir -p temp
+          cat > temp/start.sh <<'EOF'
+          #!/usr/bin/env bash
+          # usage: start.sh <log>  (single-node cluster on $DATA_DIR, waits for port 6650)
+          $DANUBE up cluster --single-node --data-dir "$DATA_DIR" --listen 127.0.0.1:6650 \
+            --raft-port 7650 > "$1" 2>&1 &
+          echo $! > temp/broker.pid
+          for i in $(seq 1 60); do
+            if nc -z 127.0.0.1 6650 2>/dev/null; then sleep 5; exit 0; fi
+            if ! kill -0 "$(cat temp/broker.pid)" 2>/dev/null; then
+              echo "ERROR: broker exited during startup"; cat "$1"; exit 1
+            fi
+            sleep 1
+          done
+          echo "ERROR: broker did not open port 6650"; cat "$1"; exit 1
+          EOF
+          cat > temp/stop.sh <<'EOF'
+          #!/usr/bin/env bash
+          # usage: stop.sh <signal> [kill-after-ms]; fails if the broker does not exit within 30s
+          PID=$(cat temp/broker.pid)
+          kill -s "$1" $PID
+          if [ -n "${2:-}" ]; then sleep "0.$(printf %03d $2)"; kill -9 $PID 2>/dev/null || true; fi
+          for i in $(seq 1 30); do kill -0 $PID 2>/dev/null || exit 0; sleep 1; done
+          echo "ERROR: broker still running 30s after SIGTERM"; exit 1
+          EOF
+          cat > temp/usable.sh <<'EOF'
+          #!/usr/bin/env bash
+          # usage: usable.sh <topic>...  (each topic must accept a message)
+          for t in "$@"; do
+            if ! timeout 30 $DANUBE produce "$t" -m probe > temp/probe.out 2>&1; then
+              cat temp/probe.out; echo "ERROR: $t is not usable"; exit 1
+            fi
+          done
+          EOF
+          chmod +x temp/*.sh
+
+      - name: "Phase 1: topics, consumed messages and a backlog"
+        run: |
+          temp/start.sh temp/run1.log
+          $DANUBE topic create /default/events --intent event_stream
+          $DANUBE topic create /default/live --intent realtime
+          sleep 2
+          timeout 30 $DANUBE consume /default/events -s sub1 -l 3 > temp/c1.out 2>&1 &
+          CONSUMER=$!
+          sleep 3
+          $DANUBE produce /default/events -m first -c 3 -i 10
+          wait $CONSUMER
+          test "$(grep -c first temp/c1.out)" -eq 3
+          # Let the acked cursor flush (reliable topics flush every 10s).
+          sleep 12
+          $DANUBE produce /default/events -m backlog -c 5 -i 10
+
+      - name: "Phase 2: SIGTERM, restart, existing topics usable"
+        run: |
+          temp/stop.sh TERM
+          grep -q "keeping topics on this broker" temp/run1.log \
+            || { echo "ERROR: shutdown did not keep the topics"; tail -40 temp/run1.log; exit 1; }
+          temp/start.sh temp/run2.log
+          temp/usable.sh /default/events /default/live
+          timeout 30 $DANUBE consume /default/events -s sub1 -l 6 > temp/c2.out 2>&1 || true
+          cat temp/c2.out
+          test "$(grep -c backlog temp/c2.out)" -eq 5
+          test "$(grep -c first temp/c2.out)" -eq 0
+
+      - name: "Phase 3: pause past the registration TTL, nothing is deleted"
+        run: |
+          sleep 12
+          $DANUBE produce /default/events -m paused -c 3 -i 10
+          kill -STOP $(cat temp/broker.pid)
+          sleep 45
+          kill -CONT $(cat temp/broker.pid)
+          sleep 15
+          if grep -q "Topic deleted from broker" temp/run2.log; then
+            echo "ERROR: a paused broker deleted topic data"; exit 1
+          fi
+          temp/usable.sh /default/events /default/live
+          timeout 30 $DANUBE consume /default/events -s sub1 -l 3 > temp/c3.out 2>&1 || true
+          cat temp/c3.out
+          test "$(grep -c paused temp/c3.out)" -eq 3
+
+      - name: "Phase 4: SIGTERM then SIGKILL 50ms later (docker restart -t 0)"
+        run: |
+          temp/stop.sh TERM 50
+          temp/start.sh temp/run3.log
+          temp/usable.sh /default/events /default/live
+
+      - name: Stop broker
+        if: always()
+        run: kill $(cat temp/broker.pid) 2>/dev/null || true
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cluster-single-node-restart-logs
           path: temp/

@@ -12,7 +12,7 @@ on:
 jobs:
   broker_restart:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
 
     steps:
       - name: Checkout
@@ -524,6 +524,105 @@ jobs:
           echo "Phase 3 PASSED: SIGTERM transitioned follower to '$DRAIN_STATUS' while preserving 3 Raft voters"
 
       # =====================================================================
+      # Phase 4: Whole-cluster SIGTERM, then restart (danube-messaging/danube#256)
+      # Every broker stops at once. The drains can not all hand topics over, so
+      # after the restart the leader must finish the interrupted handovers and
+      # every topic (reliable ones included) must accept messages again.
+      # =====================================================================
+      - name: "Phase 4: Restart the drained broker"
+        env:
+          RUST_LOG: info,openraft::replication=off,openraft=error
+        run: |
+          SEED_NODES="0.0.0.0:7650,0.0.0.0:7651,0.0.0.0:7652"
+          for i in 0 1 2; do
+            if kill -0 "$(cat temp/broker_$i.pid)" 2>/dev/null; then continue; fi
+            broker_port=$((6650 + i))
+            ./target/release/danube up cluster \
+              --listen 0.0.0.0:$broker_port \
+              --admin-listen 0.0.0.0:$((50051 + i)) \
+              --raft-port $((7650 + i)) \
+              --data-dir ./danube-data/broker-$i \
+              --seed-nodes "$SEED_NODES" \
+              --metrics-listen 0.0.0.0:$((9040 + i)) \
+              >> temp/broker_$broker_port.log 2>&1 &
+            echo $! > temp/broker_$i.pid
+            for attempt in $(seq 1 20); do
+              nc -z 127.0.0.1 $broker_port 2>/dev/null && break
+              sleep 3
+            done
+          done
+          sleep 10
+
+      - name: "Phase 4: Reliable topics, then SIGTERM to every broker"
+        env:
+          DANUBE_ENDPOINT: http://127.0.0.1:50051
+        run: |
+          for i in 1 2 3 4 5 6; do
+            ./target/release/danube topic create /default/full-stop-$i --intent event_stream
+          done
+          sleep 5
+          for i in 1 2 3 4 5 6; do
+            ./target/release/danube produce /default/full-stop-$i -m before -c 2 -i 10 \
+              --endpoint http://127.0.0.1:6650
+          done
+
+          kill -TERM $(cat temp/broker_0.pid) $(cat temp/broker_1.pid) $(cat temp/broker_2.pid)
+          START=$(date +%s)
+          for i in 0 1 2; do
+            while kill -0 "$(cat temp/broker_$i.pid)" 2>/dev/null; do
+              if [ $(( $(date +%s) - START )) -gt 40 ]; then
+                echo "FAIL: broker $i still running 40s after SIGTERM"
+                exit 1
+              fi
+              sleep 1
+            done
+          done
+          echo "All brokers exited after $(( $(date +%s) - START ))s"
+
+      - name: "Phase 4: Restart all brokers, every topic usable"
+        env:
+          RUST_LOG: info,openraft::replication=off,openraft=error
+        run: |
+          SEED_NODES="0.0.0.0:7650,0.0.0.0:7651,0.0.0.0:7652"
+          for i in 0 1 2; do
+            broker_port=$((6650 + i))
+            ./target/release/danube up cluster \
+              --listen 0.0.0.0:$broker_port \
+              --admin-listen 0.0.0.0:$((50051 + i)) \
+              --raft-port $((7650 + i)) \
+              --data-dir ./danube-data/broker-$i \
+              --seed-nodes "$SEED_NODES" \
+              --metrics-listen 0.0.0.0:$((9040 + i)) \
+              >> temp/broker_$broker_port.log 2>&1 &
+            echo $! > temp/broker_$i.pid
+          done
+          for port in 6650 6651 6652; do
+            for attempt in $(seq 1 20); do
+              nc -z 127.0.0.1 $port 2>/dev/null && break
+              sleep 3
+            done
+          done
+          # Leader election, then the reconciler finishes interrupted handovers
+          # (scan on gaining leadership, then every 10s).
+          sleep 30
+
+          FAILED=""
+          for t in full-stop-1 full-stop-2 full-stop-3 full-stop-4 full-stop-5 full-stop-6 \
+                   restart-test-1 restart-test-2 restart-test-3; do
+            if ! timeout 30 ./target/release/danube produce /default/$t -m after \
+                --endpoint http://127.0.0.1:6650 > temp/probe.out 2>&1; then
+              echo "--- /default/$t"; cat temp/probe.out
+              FAILED="$FAILED $t"
+            fi
+          done
+          if [ -n "$FAILED" ]; then
+            echo "FAIL: topics not usable after a whole-cluster SIGTERM:$FAILED"
+            exit 1
+          fi
+          echo "50051" > temp/survivor_admin_port.txt
+          echo "Phase 4 PASSED: every topic usable after a whole-cluster SIGTERM and restart"
+
+      # =====================================================================
       # Final summary
       # =====================================================================
       - name: "Final: All phases passed"
@@ -543,6 +642,11 @@ jobs:
           echo "  - Cluster: 3 voters intact after rejoin"
           echo "  - Broker status: active (fast restart within TTL)"
           echo "  - Topic reconciliation: topics restored on restarted leader"
+          echo ""
+          echo "Phase 3: Graceful SIGTERM drain   — PASSED"
+          echo "Phase 4: Whole-cluster SIGTERM    — PASSED"
+          echo "  - Every broker exited within 40s"
+          echo "  - Every topic usable after restart"
           echo ""
           echo "=== Final cluster state ==="
           DANUBE_ENDPOINT=http://127.0.0.1:$SURVIVOR_ADMIN ./target/release/danube cluster status || true
