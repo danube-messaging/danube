@@ -348,17 +348,7 @@ impl ClusterResources {
             .await
             .unwrap_or_default();
 
-        let mut namespaces = Vec::new();
-
-        for path in paths {
-            let parts: Vec<&str> = path.split('/').collect();
-
-            if let Some(namespace) = parts.get(2) {
-                namespaces.push(namespace.to_string());
-            }
-        }
-
-        namespaces
+        namespaces_from_paths(&paths)
     }
 
     /// Returns a map of broker_id -> broker_status (mode), read from
@@ -389,6 +379,23 @@ fn chrono_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// Namespace names from the child keys of `/namespaces`. Every key under
+/// `/namespaces/{ns}/...` is a child, so each namespace appears once per topic and policy
+/// key: keep the first occurrence only.
+fn namespaces_from_paths(paths: &[String]) -> Vec<String> {
+    let mut namespaces: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for path in paths {
+        let parts: Vec<&str> = path.split('/').collect();
+        if let Some(namespace) = parts.get(2) {
+            if seen.insert(namespace.to_string()) {
+                namespaces.push(namespace.to_string());
+            }
+        }
+    }
+    namespaces
 }
 
 pub(crate) fn match_broker_for_topic_path<'a>(path: &'a str, normalized_topic: &str) -> Option<&'a str> {
@@ -498,5 +505,25 @@ mod marker_tests {
         assert_eq!(m["owner"], 7);
         c.clear_deleting_marker("/default/d").await.unwrap();
         assert!(c.get_deleting_marker("/default/d").await.is_none());
+    }
+}
+
+#[cfg(test)]
+mod namespace_tests {
+    use super::namespaces_from_paths;
+
+    /// Each namespace is listed once, however many topic and policy keys it has.
+    #[test]
+    fn namespaces_are_listed_once() {
+        let paths: Vec<String> = [
+            "/namespaces/default/policy",
+            "/namespaces/default/topics/default/a",
+            "/namespaces/default/topics/default/b",
+            "/namespaces/other/policy",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(namespaces_from_paths(&paths), vec!["default", "other"]);
     }
 }

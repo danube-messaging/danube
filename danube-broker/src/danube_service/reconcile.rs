@@ -347,6 +347,18 @@ impl Reconciler {
     /// Rule 7: a topic in its namespace with neither owner nor marker, seen on two scans
     /// in a row and not being deleted, gets a marker so the rules above apply.
     async fn orphans(&mut self) {
+        // Owned topics, read once per scan instead of one full scan per topic.
+        let owned: HashSet<String> = self
+            .meta_store
+            .get_childrens(BASE_BROKER_PATH)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                (parts.len() >= 6).then(|| format!("/{}/{}", parts[4], parts[5..].join("/")))
+            })
+            .collect();
         let mut orphans_now = HashSet::new();
         for ns in self.resources.cluster.get_namespaces().await {
             for topic in self.resources.namespace.get_topics_for_namespace(&ns).await {
@@ -355,7 +367,7 @@ impl Reconciler {
                 } else {
                     format!("/{}", topic)
                 };
-                if self.load_manager.topic_owner(&topic).await.is_some() {
+                if owned.contains(&topic) {
                     continue;
                 }
                 if self
