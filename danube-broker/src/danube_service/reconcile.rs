@@ -85,17 +85,25 @@ pub(crate) async fn reclaim_interrupted_moves(
         .await
         .unwrap_or_default();
     for key in keys {
-        let owner = match meta_store.get(&key, MetaOptions::None).await {
-            Ok(Some(m)) => m.get("owner").and_then(|o| o.as_u64()),
+        let marker = match meta_store.get(&key, MetaOptions::None).await {
+            Ok(Some(m)) => m,
             _ => continue,
         };
-        if owner != Some(broker_id) {
+        if marker.get("owner").and_then(|o| o.as_u64()) != Some(broker_id) {
             continue;
         }
         let topic = match key.strip_prefix(BASE_DELETING_PATH) {
             Some(t) => t.to_string(),
             None => continue,
         };
+        // This broker reads its own replica, which can be behind after a long stop. The
+        // leader may have finished this deletion already, and the topic may have been
+        // recreated since: deleting its shared segments now would destroy the new topic.
+        // Confirm through Raft that the marker is still current before deleting anything.
+        if !marker_still_current(meta_store, &key, &marker).await {
+            info!(topic = %topic, "deletion already finished elsewhere, nothing to delete");
+            continue;
+        }
         match topic_manager.delete_storage_only(&topic).await {
             Ok(()) => {
                 let _ = resources.cluster.clear_deleting_marker(&topic).await;
@@ -104,6 +112,21 @@ pub(crate) async fn reclaim_interrupted_moves(
             Err(e) => warn!(topic = %topic, error = %e, "finishing topic deletion failed"),
         }
     }
+}
+
+/// True if `key` still holds exactly `marker`, decided on the leader's current state.
+///
+/// A compare-and-swap with the same value as expected and new value changes nothing, but
+/// it goes through Raft, so it cannot be fooled by a local replica that is behind.
+pub(crate) async fn marker_still_current(
+    meta_store: &MetadataStorage,
+    key: &str,
+    marker: &Value,
+) -> bool {
+    meta_store
+        .compare_and_swap(key, Some(marker.clone()), marker.clone())
+        .await
+        .unwrap_or(false)
 }
 
 /// Leader-side reconciliation of unassigned markers, failovers and deletions (fix 3b).
@@ -405,4 +428,35 @@ impl Reconciler {
 
 fn namespace_of(topic: &str) -> &str {
     topic.trim_start_matches('/').split('/').next().unwrap_or("")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use danube_core::metadata::MemoryStore;
+
+    /// A broker that stopped for a long time still sees an old delete marker in its own
+    /// replica. If the deletion has finished and the topic name was reused since, the
+    /// marker is gone or different: nothing may be deleted.
+    #[tokio::test]
+    async fn stale_delete_marker_is_not_current() {
+        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
+        let key = format!("{}/default/t", BASE_DELETING_PATH);
+        let old = serde_json::json!({"owner": 7, "id": "old"});
+
+        // Marker removed by the leader after the cleanup timeout.
+        assert!(!marker_still_current(&store, &key, &old).await);
+
+        // Topic deleted again later: a different marker with the same key.
+        store
+            .put(&key, serde_json::json!({"owner": 9, "id": "new"}), MetaOptions::None)
+            .await
+            .unwrap();
+        assert!(!marker_still_current(&store, &key, &old).await);
+
+        // The marker read is still the current one: go ahead, and it is unchanged.
+        store.put(&key, old.clone(), MetaOptions::None).await.unwrap();
+        assert!(marker_still_current(&store, &key, &old).await);
+        assert_eq!(store.get(&key, MetaOptions::None).await.unwrap(), Some(old));
+    }
 }
