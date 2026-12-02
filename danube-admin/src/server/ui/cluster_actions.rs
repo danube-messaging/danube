@@ -66,6 +66,7 @@ pub async fn cluster_actions(
                 namespaces_exclude,
                 dry_run,
                 timeout_seconds,
+                ..Default::default()
             };
             state
                 .client

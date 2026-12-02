@@ -65,6 +65,7 @@ pub async fn trigger_rebalance(client: &Arc<AdminGrpcClient>, params: RebalanceP
     let req = danube_core::admin_proto::RebalanceRequest {
         dry_run: params.dry_run,
         max_moves: params.max_moves,
+        ..Default::default()
     };
 
     match client.trigger_rebalance(req).await {
@@ -74,6 +75,9 @@ pub async fn trigger_rebalance(client: &Arc<AdminGrpcClient>, params: RebalanceP
             }
 
             let mut output = String::new();
+            for w in &response.warnings {
+                output.push_str(&format!("Warning: {}\n", w));
+            }
 
             if params.dry_run {
                 output.push_str("DRY RUN - No changes were made\n\n");
@@ -224,11 +228,15 @@ pub async fn unload_broker(client: &Arc<AdminGrpcClient>, params: UnloadBrokerPa
         namespaces_exclude: vec![],
         dry_run: params.dry_run,
         timeout_seconds: 60,
+        ..Default::default()
     };
 
     match client.unload_broker(req).await {
         Ok(response) => {
             let mut output = String::new();
+            for w in &response.warnings {
+                output.push_str(&format!("Warning: {}\n", w));
+            }
 
             if params.dry_run {
                 output.push_str("DRY RUN - No topics were actually unloaded\n\n");

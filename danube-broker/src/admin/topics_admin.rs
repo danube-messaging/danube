@@ -182,7 +182,10 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({ "intent": req.intent }),
                 )
                 .await;
-                Ok(tonic::Response::new(TopicResponse { success: true }))
+                Ok(tonic::Response::new(TopicResponse {
+                    success: true,
+                    warnings: node_bound_warning(service, dispatch_strategy),
+                }))
             }
             Err(err) => {
                 let status = Status::not_found(format!(
@@ -258,7 +261,10 @@ impl TopicAdmin for DanubeAdminImpl {
         )
         .await;
 
-        Ok(tonic::Response::new(TopicResponse { success: true }))
+        Ok(tonic::Response::new(TopicResponse {
+            success: true,
+            warnings: node_bound_warning(service, dispatch_strategy),
+        }))
     }
 
     #[tracing::instrument(level = Level::INFO, skip_all)]
@@ -310,7 +316,7 @@ impl TopicAdmin for DanubeAdminImpl {
             }
         };
 
-        let response = TopicResponse { success };
+        let response = TopicResponse { success, ..Default::default() };
         Ok(tonic::Response::new(response))
     }
 
@@ -629,6 +635,33 @@ impl TopicAdmin for DanubeAdminImpl {
             ));
         }
 
+        // 2) A reliable topic on local cluster storage leaves its stored messages behind
+        //    when it moves: the user must confirm with --force.
+        let mut warnings = Vec::new();
+        if !service.node_bound_topics(&[req.name.clone()]).await.is_empty() {
+            if req.dry_run {
+                warnings.push(format!(
+                    "{}: {}",
+                    req.name,
+                    crate::broker_service::NODE_BOUND_WARNING
+                ));
+                return Ok(Response::new(TopicResponse { success: true, warnings }));
+            }
+            if !req.force {
+                return Err(Status::failed_precondition(format!(
+                    "Unloading {} would leave its stored messages behind. {} Run again with --force to unload anyway.",
+                    req.name,
+                    crate::broker_service::NODE_BOUND_WARNING
+                )));
+            }
+            warnings.push(format!(
+                "{}: moved without its stored messages (--force)",
+                req.name
+            ));
+        } else if req.dry_run {
+            return Ok(Response::new(TopicResponse { success: true, warnings }));
+        }
+
         let _ = crate::audit::snapshot_topic_cursors(
             &self.resources.topic,
             &self.resources.store,
@@ -651,7 +684,7 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({}),
                 )
                 .await;
-                Ok(Response::new(TopicResponse { success: true }))
+                Ok(Response::new(TopicResponse { success: true, warnings }))
             }
             Err(e) => Err(Status::not_found(format!(
                 "Unable to unload the topic {} due to {}",
@@ -805,7 +838,7 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({ "storage_mode": "cloud_tiered" }),
                 )
                 .await;
-                Ok(Response::new(TopicResponse { success: true }))
+                Ok(Response::new(TopicResponse { success: true, ..Default::default() }))
             }
             "local" => {
                 if !req.force {
@@ -829,7 +862,7 @@ impl TopicAdmin for DanubeAdminImpl {
                     serde_json::json!({ "storage_mode": "local", "force": req.force }),
                 )
                 .await;
-                Ok(Response::new(TopicResponse { success: true }))
+                Ok(Response::new(TopicResponse { success: true, ..Default::default() }))
             }
             other => Err(Status::invalid_argument(format!(
                 "Invalid storage_mode '{}'. Expected 'local' or 'cloud_tiered'",
@@ -1878,5 +1911,19 @@ mod tests {
         // score and meta only appeared in 1 of 2 samples -> must not be required
         assert!(!req_keys.contains(&"score"));
         assert!(!req_keys.contains(&"meta"));
+    }
+}
+
+/// Warning for a newly created reliable topic whose data stays on its broker (cluster
+/// mode, local storage). Empty otherwise.
+fn node_bound_warning(
+    service: &crate::broker_service::BrokerService,
+    dispatch_strategy: CoreDispatchStrategy,
+) -> Vec<String> {
+    if service.storage_is_node_bound() && matches!(dispatch_strategy, CoreDispatchStrategy::Reliable)
+    {
+        vec![crate::broker_service::NODE_BOUND_WARNING.to_string()]
+    } else {
+        Vec::new()
     }
 }

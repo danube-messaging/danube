@@ -11,6 +11,7 @@ use std::sync::Arc;
 use tonic::Status;
 use tracing::info;
 
+use danube_core::dispatch_strategy::ConfigDispatchStrategy;
 use danube_core::proto::{DispatchStrategy as ProtoDispatchStrategy, SchemaReference};
 
 use crate::{
@@ -31,6 +32,9 @@ pub(crate) enum TopicCreated {
     /// Topic metadata was created; client must redo lookup to find the assigned broker (cluster).
     Pending,
 }
+
+/// Shown when a reliable topic is created, or moved, while cluster storage is local.
+pub(crate) const NODE_BOUND_WARNING: &str = "Data of this reliable topic is stored only on its broker. If the topic moves to another broker (unload, rebalance, broker stop or failure), its stored messages are lost. Configure shared storage to keep them: `danube cluster storage shared-fs` or `danube cluster storage object-store`.";
 
 /// BrokerService is the broker API surface.
 ///
@@ -382,6 +386,11 @@ impl BrokerService {
                 self.topic_cluster
                     .create_on_cluster(topic_name, dispatch_strategy, schema_ref, None)
                     .await?;
+                if self.storage_is_node_bound()
+                    && matches!(dispatch_strategy, Some(ProtoDispatchStrategy::Reliable))
+                {
+                    tracing::warn!(topic = %topic_name, "{}", NODE_BOUND_WARNING);
+                }
                 Ok(TopicCreated::Pending)
             }
             BrokerMode::Edge => {
@@ -446,6 +455,30 @@ impl BrokerService {
     // =====================================================================
     // Lookups and partitions
     // =====================================================================
+    /// Cluster mode with local storage: a reliable topic's stored messages stay on its
+    /// broker when the topic moves to another broker.
+    pub(crate) fn storage_is_node_bound(&self) -> bool {
+        matches!(self.mode, BrokerMode::Cluster) && !self.storage_factory().has_shared_storage()
+    }
+
+    /// The reliable topics among `topics` whose stored messages would stay behind on a
+    /// move (cluster storage is local). Empty when storage is shared.
+    pub(crate) async fn node_bound_topics(&self, topics: &[String]) -> Vec<String> {
+        if !self.storage_is_node_bound() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for t in topics {
+            if matches!(
+                self.resources.topic.get_dispatch_strategy(t).await,
+                Some(ConfigDispatchStrategy::Reliable)
+            ) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
     /// Looks up the broker serving `topic_name`. Returns (is_local, broker_url, connect_url).
     pub(crate) async fn lookup_topic(&self, topic_name: &str) -> Option<(bool, String, String)> {
         // Served locally

@@ -182,7 +182,7 @@ enum TopicsCommands {
     },
     #[command(
         about = "Unload a topic from its current broker to be reassigned to a different broker",
-        after_help = "Examples:\n  danube topic unload /default/mytopic\n  danube topic unload mytopic --namespace default",
+        after_help = "Examples:\n  danube topic unload /default/mytopic\n  danube topic unload mytopic --namespace default\n  danube topic unload /default/mytopic --dry-run\n\nWith local cluster storage a reliable topic's stored messages stay on its broker when it moves: the command refuses unless you pass --force.",
         arg_required_else_help = true
     )]
     Unload {
@@ -190,6 +190,10 @@ enum TopicsCommands {
         topic: String,
         #[arg(long, help = "Namespace (if topic provided without namespace)")]
         namespace: Option<String>,
+        #[arg(long, help = "Unload even if a reliable topic's stored messages stay behind (local storage)")]
+        force: bool,
+        #[arg(long, help = "Only report what would happen")]
+        dry_run: bool,
     },
     #[command(
         about = "Update topic storage tiering (local -> cloud_tiered live)",
@@ -535,6 +539,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     intent: intent.clone(),
                 };
                 let response = client.create_partitioned_topic(req).await?;
+                print_warnings(&response.warnings);
                 if response.success {
                     println!("✅ Partitioned topic created: {}", topic_path);
                     if let Some(subject) = schema_subject {
@@ -555,6 +560,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     intent: intent.clone(),
                 };
                 let response = client.create_topic(request).await?;
+                print_warnings(&response.warnings);
                 if response.success {
                     println!("✅ Topic created: {}", topic_path);
                     if let Some(subject) = schema_subject {
@@ -572,7 +578,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         // Delete the topic
         TopicsCommands::Delete { topic, namespace } => {
             let name = normalize_topic(&topic, namespace.as_deref())?;
-            let request = TopicRequest { name };
+            let request = TopicRequest { name, ..Default::default() };
             let response = client.delete_topic(request).await?;
             println!("Topic Deleted: {:?}", response.success);
         }
@@ -584,7 +590,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             output,
         } } => {
             let name = normalize_topic(&topic, namespace.as_deref())?;
-            let request = TopicRequest { name };
+            let request = TopicRequest { name, ..Default::default() };
             let response = client.list_subscriptions(request).await?;
             let subs = response.subscriptions;
             
@@ -766,11 +772,27 @@ pub async fn handle(cmd: Topics) -> Result<()> {
         }
         
         // Unload a topic
-        TopicsCommands::Unload { topic, namespace } => {
+        TopicsCommands::Unload {
+            topic,
+            namespace,
+            force,
+            dry_run,
+        } => {
             let name = normalize_topic(&topic, namespace.as_deref())?;
-            let request = TopicRequest { name };
+            let request = TopicRequest {
+                name: name.clone(),
+                force,
+                dry_run,
+            };
             let response = client.unload_topic(request).await?;
-            println!("Topic Unloaded: {:?}", response.success);
+            print_warnings(&response.warnings);
+            if dry_run {
+                if response.warnings.is_empty() {
+                    println!("Dry run: {} can be unloaded, its data moves with it", name);
+                }
+            } else {
+                println!("Topic Unloaded: {:?}", response.success);
+            }
         }
 
         // Configure schema for a topic
@@ -1140,5 +1162,12 @@ mod tests {
         ] {
             TestCli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }
+    }
+}
+
+/// Print server warnings (for example a reliable topic on local cluster storage).
+fn print_warnings(warnings: &[String]) {
+    for w in warnings {
+        eprintln!("warning: {}", w);
     }
 }

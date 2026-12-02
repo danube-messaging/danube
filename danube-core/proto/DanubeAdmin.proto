@@ -247,10 +247,18 @@ message NewTopicRequest {
 
 message TopicRequest {
   string name = 1;
+  // Only read by UnloadTopic: proceed even if a reliable topic's stored messages
+  // stay behind (cluster storage is local).
+  bool force = 2;
+  // Only read by UnloadTopic: report what would happen, change nothing.
+  bool dry_run = 3;
 }
 
 message TopicResponse {
   bool success = 1;
+  // Things the user should know, for example that a reliable topic's data is stored
+  // only on its broker (local cluster storage).
+  repeated string warnings = 2;
 }
 
 message PartitionedTopicRequest {
@@ -398,6 +406,8 @@ message UnloadBrokerRequest {
   bool dry_run = 5;
   // Per-topic timeout (seconds)
   uint32 timeout_seconds = 6;
+  // Proceed even if reliable topics move without their stored messages (local storage).
+  bool force = 7;
 }
 
 message UnloadBrokerResponse {
@@ -407,6 +417,8 @@ message UnloadBrokerResponse {
   uint32 failed = 4;
   uint32 pending = 5;
   repeated string failed_topics = 6;
+  // Reliable topics whose stored messages stay behind when they move (local storage).
+  repeated string warnings = 7;
 }
 
 // Activate Broker
@@ -461,6 +473,8 @@ message RebalanceRequest {
   bool dry_run = 1;
   // Maximum number of topic moves to execute (default: from config)
   optional uint32 max_moves = 2;
+  // Proceed even if reliable topics move without their stored messages (local storage).
+  bool force = 3;
 }
 
 // Response from rebalancing operation
@@ -473,6 +487,8 @@ message RebalanceResponse {
   repeated ProposedMove proposed_moves = 3;
   // Error message if success = false
   string error_message = 4;
+  // Reliable topics whose stored messages stay behind when they move (local storage).
+  repeated string warnings = 5;
 }
 
 // A proposed or executed topic move

@@ -201,6 +201,22 @@ impl BrokerAdmin for DanubeAdminImpl {
             topics.retain(|t| !exclude.iter().any(|ns| t.starts_with(&format!("/{}/", ns))));
         }
 
+        // Reliable topics on local cluster storage leave their stored messages behind
+        // when they move: list them, and require --force.
+        let node_bound = self.broker_service.node_bound_topics(&topics).await;
+        let warnings: Vec<String> = node_bound
+            .iter()
+            .map(|t| format!("{}: stored messages stay on broker {} (local storage)", t, target_broker))
+            .collect();
+        if !node_bound.is_empty() && !req.dry_run && !req.force {
+            return Err(tonic::Status::failed_precondition(format!(
+                "{} reliable topic(s) would move without their stored messages: {}. {} Run again with --force to unload anyway.",
+                node_bound.len(),
+                node_bound.join(", "),
+                crate::broker_service::NODE_BOUND_WARNING
+            )));
+        }
+
         if req.dry_run {
             let response = UnloadBrokerResponse {
                 started: false,
@@ -209,6 +225,7 @@ impl BrokerAdmin for DanubeAdminImpl {
                 failed: 0,
                 pending: topics.len() as u32,
                 failed_topics: vec![],
+                warnings: warnings.clone(),
             };
             return Ok(Response::new(response));
         }
@@ -234,6 +251,7 @@ impl BrokerAdmin for DanubeAdminImpl {
                 failed: 0,
                 pending: 0,
                 failed_topics: vec![],
+                warnings: warnings.clone(),
             };
             return Ok(Response::new(response));
         }
@@ -289,6 +307,7 @@ impl BrokerAdmin for DanubeAdminImpl {
             failed,
             pending,
             failed_topics,
+            warnings: warnings.clone(),
         };
         Ok(Response::new(response))
     }
@@ -375,6 +394,27 @@ impl BrokerAdmin for DanubeAdminImpl {
             "trigger rebalance command received"
         );
 
+        // Reliable topics on local cluster storage leave their stored messages behind
+        // when they move. Rebalancing may pick any topic, so list them all and require
+        // --force (a dry run reports them).
+        let mut cluster_topics = Vec::new();
+        for b in self.resources.cluster.get_brokers().await {
+            cluster_topics.extend(self.resources.cluster.get_topics_for_broker(&b).await);
+        }
+        let node_bound = self.broker_service.node_bound_topics(&cluster_topics).await;
+        let warnings: Vec<String> = node_bound
+            .iter()
+            .map(|t| format!("{}: stored messages stay on its broker if it moves (local storage)", t))
+            .collect();
+        if !node_bound.is_empty() && !req.dry_run && !req.force {
+            return Err(tonic::Status::failed_precondition(format!(
+                "{} reliable topic(s) could move without their stored messages: {}. {} Run again with --force to rebalance anyway.",
+                node_bound.len(),
+                node_bound.join(", "),
+                crate::broker_service::NODE_BOUND_WARNING
+            )));
+        }
+
         // Get load manager config
         let config = cluster
             .load_manager
@@ -402,6 +442,7 @@ impl BrokerAdmin for DanubeAdminImpl {
                     "Cluster is balanced (CV: {:.3}, threshold: {:.3})",
                     metrics.coefficient_of_variation, threshold
                 ),
+                warnings: warnings.clone(),
             }));
         }
 
@@ -418,6 +459,7 @@ impl BrokerAdmin for DanubeAdminImpl {
                 moves_executed: 0,
                 proposed_moves: vec![],
                 error_message: "No suitable topics found for rebalancing".to_string(),
+                warnings: warnings.clone(),
             }));
         }
 
@@ -438,6 +480,7 @@ impl BrokerAdmin for DanubeAdminImpl {
                 moves_executed: 0,
                 proposed_moves,
                 error_message: "Dry run: rebalancing will continue until balanced".to_string(),
+                warnings: warnings.clone(),
             }));
         }
 
@@ -541,6 +584,7 @@ impl BrokerAdmin for DanubeAdminImpl {
             proposed_moves,
             error_message: "Rebalancing started in background, will continue until balanced"
                 .to_string(),
+            warnings: warnings.clone(),
         }))
     }
 
