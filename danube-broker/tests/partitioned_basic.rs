@@ -10,7 +10,11 @@ use tokio::time::{sleep, timeout, Duration};
 #[path = "test_utils.rs"]
 mod test_utils;
 
-async fn run_partitioned_basic(topic_prefix: &str, sub_type: SubType, partitions: usize) -> Result<()> {
+async fn run_partitioned_basic(
+    topic_prefix: &str,
+    sub_type: SubType,
+    partitions: usize,
+) -> Result<()> {
     let client = test_utils::setup_client().await?;
     let topic = test_utils::unique_topic(topic_prefix);
 
@@ -55,19 +59,27 @@ async fn run_partitioned_basic(topic_prefix: &str, sub_type: SubType, partitions
             received.push(payload);
             parts.insert(m.msg_id.topic_name.clone());
             let _ = consumer.ack(&m).await;
-            if received.len() == messages.len() { break; }
+            if received.len() == messages.len() {
+                break;
+            }
         }
         (received, parts)
     };
 
-    let (received_messages, parts) = timeout(Duration::from_secs(10), receive_future)
-        .await?
-        ;
+    let (received_messages, parts) = timeout(Duration::from_secs(10), receive_future).await?;
 
     // Validate counts
-    assert_eq!(received_messages.len(), messages.len(), "Not all messages were received");
+    assert_eq!(
+        received_messages.len(),
+        messages.len(),
+        "Not all messages were received"
+    );
     for expected in &messages {
-        assert!(received_messages.contains(&expected.to_string()), "Missing message {}", expected);
+        assert!(
+            received_messages.contains(&expected.to_string()),
+            "Missing message {}",
+            expected
+        );
     }
 
     // Partition coverage across received set

@@ -321,14 +321,23 @@ async fn valkey_client_stream_operations() {
         .await
         .expect("xadd");
 
-    let entries = client.xrange("test-stream", "-", "+").await.expect("xrange");
+    let entries = client
+        .xrange("test-stream", "-", "+")
+        .await
+        .expect("xrange");
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].0, "0-1");
     assert_eq!(entries[1].0, "1-1");
 
     // XTRIM MINID
-    client.xtrim_minid("test-stream", "1-1").await.expect("xtrim");
-    let entries_after = client.xrange("test-stream", "-", "+").await.expect("xrange");
+    client
+        .xtrim_minid("test-stream", "1-1")
+        .await
+        .expect("xtrim");
+    let entries_after = client
+        .xrange("test-stream", "-", "+")
+        .await
+        .expect("xrange");
     assert_eq!(entries_after.len(), 1);
     assert_eq!(entries_after[0].0, "1-1");
 }

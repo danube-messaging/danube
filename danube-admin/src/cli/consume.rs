@@ -26,19 +26,39 @@ pub struct Consume {
     pub topic: String,
 
     /// Subscription name
-    #[arg(short = 's', long, default_value = "danube-sub", help_heading = "Subscription")]
+    #[arg(
+        short = 's',
+        long,
+        default_value = "danube-sub",
+        help_heading = "Subscription"
+    )]
     pub subscription: String,
 
     /// Subscription type
-    #[arg(short = 't', long = "type", value_enum, default_value = "shared", help_heading = "Subscription")]
+    #[arg(
+        short = 't',
+        long = "type",
+        value_enum,
+        default_value = "shared",
+        help_heading = "Subscription"
+    )]
     pub subscription_type: SubTypeArg,
 
     /// Key filter glob (repeatable; key-shared only)
-    #[arg(long = "key-filter", value_name = "GLOB", help_heading = "Subscription")]
+    #[arg(
+        long = "key-filter",
+        value_name = "GLOB",
+        help_heading = "Subscription"
+    )]
     pub key_filters: Vec<String>,
 
     /// Consumer name
-    #[arg(short = 'n', long, default_value = "danube-consumer", help_heading = "Subscription")]
+    #[arg(
+        short = 'n',
+        long,
+        default_value = "danube-consumer",
+        help_heading = "Subscription"
+    )]
     pub consumer_name: String,
 
     /// Stop after this many messages (0 = stream until interrupted)
@@ -46,7 +66,13 @@ pub struct Consume {
     pub limit: u64,
 
     /// Output format
-    #[arg(short = 'o', long, value_enum, default_value = "text", help_heading = "Output")]
+    #[arg(
+        short = 'o',
+        long,
+        value_enum,
+        default_value = "text",
+        help_heading = "Output"
+    )]
     pub output: ConsumeOutput,
 
     #[command(flatten)]
@@ -94,17 +120,15 @@ pub async fn handle(consume: Consume) -> Result<()> {
     }
 
     let mut consumer = builder.build()?;
-    consumer
-        .subscribe()
-        .await
-        .context("Failed to subscribe")?;
+    consumer.subscribe().await.context("Failed to subscribe")?;
 
     let mut message_stream = consumer
         .receive()
         .await
         .context("Failed to start receiving messages")?;
 
-    let mut schema_cache: HashMap<u64, (SchemaInfo, Option<jsonschema::Validator>)> = HashMap::new();
+    let mut schema_cache: HashMap<u64, (SchemaInfo, Option<jsonschema::Validator>)> =
+        HashMap::new();
     let mut received_count: u64 = 0;
 
     while let Some(stream_message) = message_stream.recv().await {
@@ -211,4 +235,3 @@ fn render_message(
 
     Ok(())
 }
-

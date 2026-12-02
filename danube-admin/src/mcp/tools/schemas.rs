@@ -298,10 +298,9 @@ pub async fn delete_schema_version(
     client: &Arc<AdminGrpcClient>,
     params: DeleteSchemaVersionParams,
 ) -> String {
-    if let Some(refused) = super::require_destructive_confirmation(
-        params.confirm_destructive,
-        "delete_schema_version",
-    ) {
+    if let Some(refused) =
+        super::require_destructive_confirmation(params.confirm_destructive, "delete_schema_version")
+    {
         return refused;
     }
     let req = danube_core::proto::danube_schema::DeleteSchemaVersionRequest {
@@ -336,10 +335,7 @@ pub async fn list_subjects(client: &Arc<AdminGrpcClient>) -> String {
                 return "No schema subjects found.".to_string();
             }
 
-            let mut output = format!(
-                "Found {} schema subject(s):\n\n",
-                response.subjects.len()
-            );
+            let mut output = format!("Found {} schema subject(s):\n\n", response.subjects.len());
 
             for subject in &response.subjects {
                 output.push_str(&format!(

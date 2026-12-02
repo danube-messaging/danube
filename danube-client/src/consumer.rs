@@ -246,10 +246,7 @@ impl Consumer {
     ) -> Result<ExtendVisibilityResponse> {
         let topic_name = message.msg_id.topic_name.clone();
         let topic_consumer = self.consumers.get_mut(&topic_name).ok_or_else(|| {
-            DanubeError::Unrecoverable(format!(
-                "TopicConsumer not found for topic {}",
-                topic_name
-            ))
+            DanubeError::Unrecoverable(format!("TopicConsumer not found for topic {}", topic_name))
         })?;
         let mut topic_consumer = topic_consumer.lock().await;
         topic_consumer
@@ -271,10 +268,7 @@ impl Consumer {
     ) -> Result<ReportProgressResponse> {
         let topic_name = message.msg_id.topic_name.clone();
         let topic_consumer = self.consumers.get_mut(&topic_name).ok_or_else(|| {
-            DanubeError::Unrecoverable(format!(
-                "TopicConsumer not found for topic {}",
-                topic_name
-            ))
+            DanubeError::Unrecoverable(format!("TopicConsumer not found for topic {}", topic_name))
         })?;
         let mut topic_consumer = topic_consumer.lock().await;
         topic_consumer
@@ -296,10 +290,7 @@ impl Consumer {
         reason: Option<String>,
     ) -> Result<CancelTaskTreeResponse> {
         let topic_consumer = self.consumers.get_mut(topic_name).ok_or_else(|| {
-            DanubeError::Unrecoverable(format!(
-                "TopicConsumer not found for topic {}",
-                topic_name
-            ))
+            DanubeError::Unrecoverable(format!("TopicConsumer not found for topic {}", topic_name))
         })?;
         let mut topic_consumer = topic_consumer.lock().await;
         topic_consumer

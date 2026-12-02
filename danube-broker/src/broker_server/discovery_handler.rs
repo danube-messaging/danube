@@ -6,8 +6,8 @@ use danube_core::proto::{
     TopicLookupResponse, TopicPartitionsResponse,
 };
 
-use crate::security::authz::{enforce_authorization, Permission, Resource};
 use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use tonic::{Request, Response, Status};
 use tracing::{debug, trace, Level};
 
@@ -27,7 +27,8 @@ impl Discovery for DanubeServerImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::Lookup,
             &self.service.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(topic = %req.topic, "topic lookup request");
 
@@ -95,7 +96,8 @@ impl Discovery for DanubeServerImpl {
             &Resource::Topic(req.topic.clone()),
             Permission::Lookup,
             &self.service.resources.security,
-        ).await?;
+        )
+        .await?;
 
         trace!(topic = %req.topic, "topic partitions request");
 

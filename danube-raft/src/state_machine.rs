@@ -16,12 +16,12 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
-use redb::{Database, TableDefinition};
 use openraft::storage::{RaftSnapshotBuilder, RaftStateMachine, Snapshot};
 use openraft::{
     BasicNode, Entry, EntryPayload, ErrorSubject, ErrorVerb, LogId, OptionalSend, SnapshotMeta,
     StorageError, StoredMembership,
 };
+use redb::{Database, TableDefinition};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{debug, info};
@@ -433,10 +433,12 @@ impl RaftStateMachine<TypeConfig> for DanubeStateMachine {
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<Snapshot<TypeConfig>>, StorageError<NodeId>> {
-        Ok(read_persisted_snapshot(&self.db)?.map(|(meta, raw)| Snapshot {
-            meta,
-            snapshot: Box::new(Cursor::new(raw)),
-        }))
+        Ok(
+            read_persisted_snapshot(&self.db)?.map(|(meta, raw)| Snapshot {
+                meta,
+                snapshot: Box::new(Cursor::new(raw)),
+            }),
+        )
     }
 }
 

@@ -27,7 +27,7 @@ fn make_message(topic_name: &str, topic_offset: u64) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -58,7 +58,10 @@ async fn cloud_native_seal_takeover_replay_and_live_continuity() {
         metadata_store.clone(),
     );
 
-    let storage_1 = factory_1.for_topic(topic).await.expect("create owner1 storage");
+    let storage_1 = factory_1
+        .for_topic(topic)
+        .await
+        .expect("create owner1 storage");
     for offset in 0..3u64 {
         let assigned = storage_1
             .append_message(topic, make_message(topic, offset))
@@ -84,7 +87,10 @@ async fn cloud_native_seal_takeover_replay_and_live_continuity() {
         "cloud_native seal should leave durable segment descriptors for takeover"
     );
 
-    let owner1_topic_dir = wal_owner_1.path().join("default").join("cloud-native-smoke");
+    let owner1_topic_dir = wal_owner_1
+        .path()
+        .join("default")
+        .join("cloud-native-smoke");
     assert!(
         !tokio::fs::try_exists(&owner1_topic_dir)
             .await
@@ -107,7 +113,10 @@ async fn cloud_native_seal_takeover_replay_and_live_continuity() {
         metadata_store,
     );
 
-    let storage_2 = factory_2.for_topic(topic).await.expect("create owner2 storage");
+    let storage_2 = factory_2
+        .for_topic(topic)
+        .await
+        .expect("create owner2 storage");
     let mut reader = storage_2
         .create_reader(topic, StartPosition::Offset(0))
         .await
@@ -150,7 +159,10 @@ async fn cloud_native_recovers_from_catalog_when_checkpoint_points_to_missing_lo
     let object_store =
         ObjectStoreConfig::filesystem_for_tests(durable_root.path().to_string_lossy().to_string());
 
-    let topic_dir = wal_root.path().join("default").join("cloud-native-recovery");
+    let topic_dir = wal_root
+        .path()
+        .join("default")
+        .join("cloud-native-recovery");
     tokio::fs::create_dir_all(&topic_dir)
         .await
         .expect("create topic wal dir");

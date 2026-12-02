@@ -734,7 +734,9 @@ async fn resume_local_wal(
             .write(true)
             .open(&path)
             .await
-            .map_err(|e| PersistentStorageError::Io(format!("open wal for truncate failed: {}", e)))?;
+            .map_err(|e| {
+                PersistentStorageError::Io(format!("open wal for truncate failed: {}", e))
+            })?;
         f.set_len(safe_len as u64)
             .await
             .map_err(|e| PersistentStorageError::Io(format!("truncate wal failed: {}", e)))?;

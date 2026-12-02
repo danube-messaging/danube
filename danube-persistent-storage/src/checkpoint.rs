@@ -121,7 +121,6 @@ impl CheckPoint {
             }
         }
     }
-
 }
 
 /// Per-topic checkpoint manager with cache-first reads and atomic persistence.

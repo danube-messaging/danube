@@ -287,7 +287,8 @@ impl ContextStore {
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let raw = toml::to_string_pretty(self)?;
-        std::fs::write(&path, raw).with_context(|| format!("failed to write {}", path.display()))?;
+        std::fs::write(&path, raw)
+            .with_context(|| format!("failed to write {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -376,4 +377,3 @@ mod tests {
         assert_eq!(store, back);
     }
 }
-

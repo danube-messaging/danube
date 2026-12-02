@@ -142,7 +142,11 @@ async fn sealed_by_this_broker_resumes_rotated_wal() {
     );
     let got = read_all(&f2, topic, 80).await;
     let offsets: Vec<u64> = got.iter().map(|(o, _)| *o).collect();
-    assert_eq!(offsets, (0..80).collect::<Vec<_>>(), "every message once, in order");
+    assert_eq!(
+        offsets,
+        (0..80).collect::<Vec<_>>(),
+        "every message once, in order"
+    );
     assert_eq!(got[79].1, "msg-79");
     assert_eq!(stale_dirs(tmp.path(), "rotated"), 0);
 }
@@ -162,7 +166,11 @@ async fn sealed_by_this_broker_with_newer_local_writes_resumes() {
     let f2 = factory(tmp.path(), store.clone(), 7);
     assert_eq!(append(&f2, topic, 10..11).await, vec![10]);
     assert_eq!(read_all(&f2, topic, 11).await.len(), 11);
-    assert_eq!(stale_dirs(tmp.path(), "ahead"), 0, "own WAL must not be moved aside");
+    assert_eq!(
+        stale_dirs(tmp.path(), "ahead"),
+        0,
+        "own WAL must not be moved aside"
+    );
 }
 
 /// Sealed by another broker at the same offset this broker's WAL ends at: nobody wrote

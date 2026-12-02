@@ -108,7 +108,8 @@ pub(crate) const SUBSCRIPTION_NACK_TOTAL: Metric = Metric {
 
 pub(crate) const SUBSCRIPTION_REDELIVERY_TOTAL: Metric = Metric {
     name: "danube_subscription_redelivery_total",
-    description: "Total number of retry deliveries successfully re-sent for a reliable subscription",
+    description:
+        "Total number of retry deliveries successfully re-sent for a reliable subscription",
 };
 
 pub(crate) const SUBSCRIPTION_ACK_TIMEOUT_TOTAL: Metric = Metric {
@@ -128,7 +129,8 @@ pub(crate) const SUBSCRIPTION_DLQ_TOTAL: Metric = Metric {
 
 pub(crate) const SUBSCRIPTION_PENDING_REDELIVERY: Metric = Metric {
     name: "danube_subscription_pending_redelivery",
-    description: "Whether a reliable subscription currently has a message waiting for redelivery (0 or 1)",
+    description:
+        "Whether a reliable subscription currently has a message waiting for redelivery (0 or 1)",
 };
 
 pub(crate) const SUBSCRIPTION_TERMINAL_BLOCKED: Metric = Metric {
@@ -238,34 +240,35 @@ pub(crate) fn init_metrics(prom_addr: Option<std::net::SocketAddr>, broker_id: u
     info!("initializing metrics exporter");
 
     let store = crate::telemetry_ring::BrokerTelemetryStore::global();
-    let prom_recorder: Option<Box<dyn metrics::Recorder + Send + Sync>> = if let Some(addr) = prom_addr {
-        match PrometheusBuilder::new()
-            .with_http_listener(addr)
-            .add_global_label("broker", broker_id.to_string())
-            .build()
-        {
-            Ok((recorder, exporter)) => {
-                tokio::spawn(async move {
-                    if let Err(e) = exporter.await {
-                        tracing::warn!(error = ?e, "Prometheus HTTP exporter terminated");
-                    }
-                });
-                info!("Prometheus exporter listening on {}", addr);
-                Some(Box::new(recorder))
+    let prom_recorder: Option<Box<dyn metrics::Recorder + Send + Sync>> =
+        if let Some(addr) = prom_addr {
+            match PrometheusBuilder::new()
+                .with_http_listener(addr)
+                .add_global_label("broker", broker_id.to_string())
+                .build()
+            {
+                Ok((recorder, exporter)) => {
+                    tokio::spawn(async move {
+                        if let Err(e) = exporter.await {
+                            tracing::warn!(error = ?e, "Prometheus HTTP exporter terminated");
+                        }
+                    });
+                    info!("Prometheus exporter listening on {}", addr);
+                    Some(Box::new(recorder))
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        %addr,
+                        error = %e,
+                        "failed to start Prometheus exporter (port in use?), \
+                         broker continues without metrics scraping"
+                    );
+                    None
+                }
             }
-            Err(e) => {
-                tracing::warn!(
-                    %addr,
-                    error = %e,
-                    "failed to start Prometheus exporter (port in use?), \
-                     broker continues without metrics scraping"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let recorder = crate::telemetry_ring::TelemetryRecorder::new(store, prom_recorder);
     if let Err(e) = metrics::set_global_recorder(recorder) {

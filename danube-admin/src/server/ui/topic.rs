@@ -161,39 +161,40 @@ pub async fn topic_page(
             topic: topic.clone(),
             subscription: sub_name.clone(),
         };
-        let (failure_policy, sub_type) = match state.client.get_subscription_failure_policy(req).await {
-            Ok(res) => {
-                let fp = res.failure_policy.map(|fp| {
-                    let backoff_strategy = match fp.backoff_strategy {
-                        1 => "exponential".to_string(),
-                        _ => "fixed".to_string(),
+        let (failure_policy, sub_type) =
+            match state.client.get_subscription_failure_policy(req).await {
+                Ok(res) => {
+                    let fp = res.failure_policy.map(|fp| {
+                        let backoff_strategy = match fp.backoff_strategy {
+                            1 => "exponential".to_string(),
+                            _ => "fixed".to_string(),
+                        };
+                        let poison_policy = match fp.poison_policy {
+                            0 => "dead_letter".to_string(),
+                            1 => "block".to_string(),
+                            2 => "drop".to_string(),
+                            _ => "unknown".to_string(),
+                        };
+                        SubscriptionFailurePolicy {
+                            max_redelivery_count: fp.max_redelivery_count,
+                            ack_timeout_ms: fp.ack_timeout_ms,
+                            base_redelivery_delay_ms: fp.base_redelivery_delay_ms,
+                            max_redelivery_delay_ms: fp.max_redelivery_delay_ms,
+                            backoff_strategy,
+                            dead_letter_topic: fp.dead_letter_topic,
+                            poison_policy,
+                        }
+                    });
+                    let st = match res.subscription_type {
+                        1 => "Shared".to_string(),
+                        2 => "Failover".to_string(),
+                        3 => "KeyShared".to_string(),
+                        _ => "Exclusive".to_string(),
                     };
-                    let poison_policy = match fp.poison_policy {
-                        0 => "dead_letter".to_string(),
-                        1 => "block".to_string(),
-                        2 => "drop".to_string(),
-                        _ => "unknown".to_string(),
-                    };
-                    SubscriptionFailurePolicy {
-                        max_redelivery_count: fp.max_redelivery_count,
-                        ack_timeout_ms: fp.ack_timeout_ms,
-                        base_redelivery_delay_ms: fp.base_redelivery_delay_ms,
-                        max_redelivery_delay_ms: fp.max_redelivery_delay_ms,
-                        backoff_strategy,
-                        dead_letter_topic: fp.dead_letter_topic,
-                        poison_policy,
-                    }
-                });
-                let st = match res.subscription_type {
-                    1 => "Shared".to_string(),
-                    2 => "Failover".to_string(),
-                    3 => "KeyShared".to_string(),
-                    _ => "Exclusive".to_string(),
-                };
-                (fp, st)
-            }
-            Err(_) => (None, "Exclusive".to_string()),
-        };
+                    (fp, st)
+                }
+                Err(_) => (None, "Exclusive".to_string()),
+            };
         subscriptions.push(SubscriptionDetail {
             name: sub_name,
             subscription_type: sub_type,

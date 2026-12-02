@@ -1,6 +1,6 @@
 use crate::admin::DanubeAdminImpl;
-use crate::security::authz::{enforce_authorization, Binding, Permission, Resource, Role};
 use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Binding, Permission, Resource, Role};
 use danube_core::admin_proto::{
     security_admin_server::SecurityAdmin, BindingDefinition, CreateBindingRequest,
     CreateBindingResponse, CreateRoleRequest, CreateRoleResponse, DeleteBindingRequest,
@@ -346,9 +346,7 @@ impl SecurityAdmin for DanubeAdminImpl {
             .get_binding(&req.scope, &req.resource_name, &req.binding_id)
             .await
             .map_err(|e| Status::internal(format!("failed to read binding: {e}")))?
-            .ok_or_else(|| {
-                Status::not_found(format!("binding '{}' not found", req.binding_id))
-            })?;
+            .ok_or_else(|| Status::not_found(format!("binding '{}' not found", req.binding_id)))?;
 
         Ok(Response::new(GetBindingResponse {
             binding: Some(binding_to_proto(&binding)),
@@ -433,14 +431,16 @@ impl SecurityAdmin for DanubeAdminImpl {
             .get_binding(&req.scope, &req.resource_name, &req.binding_id)
             .await
             .map_err(|e| Status::internal(format!("failed to read binding: {e}")))?
-            .ok_or_else(|| {
-                Status::not_found(format!("binding '{}' not found", req.binding_id))
-            })?;
+            .ok_or_else(|| Status::not_found(format!("binding '{}' not found", req.binding_id)))?;
 
         if self
             .resources
             .security
-            .would_remove_last_admin(None, Some((&req.scope, &req.resource_name, &req.binding_id)), None)
+            .would_remove_last_admin(
+                None,
+                Some((&req.scope, &req.resource_name, &req.binding_id)),
+                None,
+            )
             .await
         {
             return Err(Status::failed_precondition(format!(
@@ -623,7 +623,10 @@ mod tests {
         sec.put_binding(&binding1).await.unwrap();
 
         // Deleting the sole admin role, sole admin binding, or revoking alice must be blocked.
-        assert!(sec.would_remove_last_admin(Some("cluster-admin"), None, None).await);
+        assert!(
+            sec.would_remove_last_admin(Some("cluster-admin"), None, None)
+                .await
+        );
         assert!(
             sec.would_remove_last_admin(None, Some(("cluster", "", "b1")), None)
                 .await
@@ -647,7 +650,10 @@ mod tests {
         );
         assert!(!sec.would_remove_last_admin(None, None, Some("alice")).await);
         // Deleting the shared role itself would still remove both admins!
-        assert!(sec.would_remove_last_admin(Some("cluster-admin"), None, None).await);
+        assert!(
+            sec.would_remove_last_admin(Some("cluster-admin"), None, None)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -687,20 +693,16 @@ mod tests {
         .unwrap();
 
         let mut req1 = Request::new(());
-        req1.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {token}").parse().unwrap(),
-        );
+        req1.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
         assert!(authenticate_request(req1, &auth, &cache).is_ok());
 
         // Revoke agent-1; cached token must fail immediately on the next request.
         sec.revoke_subject("agent-1").await.unwrap();
 
         let mut req2 = Request::new(());
-        req2.metadata_mut().insert(
-            "authorization",
-            format!("Bearer {token}").parse().unwrap(),
-        );
+        req2.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
         let err = authenticate_request(req2, &auth, &cache).unwrap_err();
         assert_eq!(err.code(), tonic::Code::Unauthenticated);
     }

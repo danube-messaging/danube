@@ -4,7 +4,7 @@ use std::time::Duration;
 use danube_core::message::{MessageID, StreamMessage};
 use danube_core::storage::{PersistentStorage, StartPosition};
 use danube_persistent_storage::wal::{Wal, WalConfig};
-use danube_persistent_storage::{WalStorage, TieredStorage};
+use danube_persistent_storage::{TieredStorage, WalStorage};
 use futures::StreamExt;
 use tokio::time::timeout;
 
@@ -12,7 +12,6 @@ use crate::metadata_storage::MetadataStorage;
 use crate::policies::Policies;
 use crate::replicator::Replicator;
 use crate::resources::TopicResources;
-use danube_schema::SchemaResources;
 use crate::subscription::{
     SubscriptionFailurePolicy, SubscriptionOptions, SubscriptionPoisonPolicy,
 };
@@ -21,6 +20,7 @@ use crate::topic::TopicStore;
 use anyhow::Result as AnyResult;
 use danube_core::dispatch_strategy::ConfigDispatchStrategy;
 use danube_core::metadata::MemoryStore;
+use danube_schema::SchemaResources;
 use serde_json::{Number, Value};
 use std::sync::Arc;
 
@@ -71,7 +71,8 @@ async fn mk_topic(name: &str) -> Topic {
     let mem = MemoryStore::new().await.expect("init memory store");
     let store = MetadataStorage::InMemory(mem);
     let topic_resources = TopicResources::new(store.clone());
-    let schema_resources = SchemaResources::new(std::sync::Arc::new(store.clone()) as std::sync::Arc<dyn danube_core::metadata::MetadataStore>);
+    let schema_resources = SchemaResources::new(std::sync::Arc::new(store.clone())
+        as std::sync::Arc<dyn danube_core::metadata::MetadataStore>);
     use crate::danube_service::metrics_collector::MetricsCollector;
 
     Topic::new(
@@ -90,7 +91,8 @@ async fn mk_reliable_topic(name: &str) -> Topic {
     let mem = MemoryStore::new().await.expect("init memory store");
     let store = MetadataStorage::InMemory(mem);
     let topic_resources = TopicResources::new(store.clone());
-    let schema_resources = SchemaResources::new(std::sync::Arc::new(store.clone()) as std::sync::Arc<dyn danube_core::metadata::MetadataStore>);
+    let schema_resources = SchemaResources::new(std::sync::Arc::new(store.clone())
+        as std::sync::Arc<dyn danube_core::metadata::MetadataStore>);
     use crate::danube_service::metrics_collector::MetricsCollector;
 
     let wal = Wal::with_config(WalConfig::default())
@@ -169,7 +171,11 @@ async fn set_subscription_failure_policy_rejects_dead_letter_without_topic() {
     };
 
     let err = topic_resources
-        .set_subscription_failure_policy("sub-a", "/default/invalid-dead-letter-policy", &invalid_policy)
+        .set_subscription_failure_policy(
+            "sub-a",
+            "/default/invalid-dead-letter-policy",
+            &invalid_policy,
+        )
         .await
         .expect_err("dead letter policy without topic should be rejected");
 
@@ -333,7 +339,7 @@ async fn policy_limit_max_message_size() -> AnyResult<()> {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     };
 
     let err = topic.publish_message_async(msg).await.unwrap_err();
@@ -357,7 +363,7 @@ fn make_msg(i: u64, topic: &str) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -509,7 +515,10 @@ async fn non_reliable_topic_publish_does_not_stall_on_full_subscription() -> Any
         }
 
         let second = timeout(Duration::from_millis(50), slow_rx.recv()).await;
-        assert!(second.is_err(), "slow consumer should not receive published message");
+        assert!(
+            second.is_err(),
+            "slow consumer should not receive published message"
+        );
     }
 
     Ok(())

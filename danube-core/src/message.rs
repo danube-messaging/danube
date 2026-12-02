@@ -84,7 +84,8 @@ impl StreamMessage {
     }
 
     pub fn with_correlation_id(mut self, id: impl Into<String>) -> Self {
-        self.attributes.insert(ATTR_CORRELATION_ID.to_string(), id.into());
+        self.attributes
+            .insert(ATTR_CORRELATION_ID.to_string(), id.into());
         self
     }
 
@@ -93,7 +94,8 @@ impl StreamMessage {
     }
 
     pub fn with_reply_to(mut self, topic: impl Into<String>) -> Self {
-        self.attributes.insert(ATTR_REPLY_TO.to_string(), topic.into());
+        self.attributes
+            .insert(ATTR_REPLY_TO.to_string(), topic.into());
         self
     }
 
@@ -102,7 +104,8 @@ impl StreamMessage {
     }
 
     pub fn with_parent_msg_id(mut self, id: impl Into<String>) -> Self {
-        self.attributes.insert(ATTR_PARENT_MSG_ID.to_string(), id.into());
+        self.attributes
+            .insert(ATTR_PARENT_MSG_ID.to_string(), id.into());
         self
     }
 
@@ -111,16 +114,20 @@ impl StreamMessage {
     }
 
     pub fn with_root_msg_id(mut self, id: impl Into<String>) -> Self {
-        self.attributes.insert(ATTR_ROOT_MSG_ID.to_string(), id.into());
+        self.attributes
+            .insert(ATTR_ROOT_MSG_ID.to_string(), id.into());
         self
     }
 
     pub fn deadline_ms(&self) -> Option<u64> {
-        self.attributes.get(ATTR_DEADLINE_MS).and_then(|s| s.parse::<u64>().ok())
+        self.attributes
+            .get(ATTR_DEADLINE_MS)
+            .and_then(|s| s.parse::<u64>().ok())
     }
 
     pub fn with_deadline_ms(mut self, deadline_ms: u64) -> Self {
-        self.attributes.insert(ATTR_DEADLINE_MS.to_string(), deadline_ms.to_string());
+        self.attributes
+            .insert(ATTR_DEADLINE_MS.to_string(), deadline_ms.to_string());
         self
     }
 

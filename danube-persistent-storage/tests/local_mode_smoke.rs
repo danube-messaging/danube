@@ -23,7 +23,7 @@ fn make_message(topic_name: &str, topic_offset: u64) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -85,7 +85,10 @@ async fn local_mode_append_read_seal_reload_continuity() {
         .into_iter()
         .filter(|child| child != "cur" && !child.ends_with('/'))
         .collect();
-    assert!(segments.is_empty(), "local mode should not export durable segment descriptors");
+    assert!(
+        segments.is_empty(),
+        "local mode should not export durable segment descriptors"
+    );
     let topic_dir = tmp.path().join("default").join("local-smoke");
     assert!(
         tokio::fs::try_exists(&topic_dir)

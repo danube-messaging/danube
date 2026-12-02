@@ -786,17 +786,22 @@ async fn skip_node_bound_topics(
             .collect()
     };
     for topic in topics {
-        let path = crate::utils::join_path(&[crate::resources::BASE_TOPICS_PATH, &topic, "delivery"]);
+        let path =
+            crate::utils::join_path(&[crate::resources::BASE_TOPICS_PATH, &topic, "delivery"]);
         let reliable = meta_store
             .get(&path, MetaOptions::None)
             .await
             .ok()
             .flatten()
             .and_then(|v| {
-                serde_json::from_value::<danube_core::dispatch_strategy::ConfigDispatchStrategy>(v).ok()
+                serde_json::from_value::<danube_core::dispatch_strategy::ConfigDispatchStrategy>(v)
+                    .ok()
             })
             .map_or(false, |d| {
-                matches!(d, danube_core::dispatch_strategy::ConfigDispatchStrategy::Reliable)
+                matches!(
+                    d,
+                    danube_core::dispatch_strategy::ConfigDispatchStrategy::Reliable
+                )
             });
         if reliable && !config.blacklist_topics.contains(&topic) {
             config.blacklist_topics.push(topic);

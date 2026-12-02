@@ -20,7 +20,6 @@
 /// 2. WAL + Valkey (HA without cloud archival)
 /// 3. WAL + S3 (archival without HA buffer)
 /// 4. WAL + Valkey + S3 (full production deployment)
-
 use crate::durable_history_reader::DurableHistoryReader;
 use crate::persistent_metrics::DURABLE_HISTORY_TO_HOT_TOTAL;
 use crate::valkey::config::{WaitTimeoutPolicy, WriteBufferConfig};
@@ -107,11 +106,12 @@ impl TieredStorage {
     }
 
     /// Serialize a `StreamMessage` to bytes using bincode.
-    pub(crate) fn serialize_message(msg: &StreamMessage) -> Result<Vec<u8>, PersistentStorageError> {
+    pub(crate) fn serialize_message(
+        msg: &StreamMessage,
+    ) -> Result<Vec<u8>, PersistentStorageError> {
         let config = bincode::config::standard();
-        bincode::serde::encode_to_vec(msg, config).map_err(|e| {
-            PersistentStorageError::Other(format!("bincode serialize failed: {}", e))
-        })
+        bincode::serde::encode_to_vec(msg, config)
+            .map_err(|e| PersistentStorageError::Other(format!("bincode serialize failed: {}", e)))
     }
 
     /// Deserialize a `StreamMessage` from bincode bytes.
@@ -120,8 +120,8 @@ impl TieredStorage {
     /// from Valkey stream entries.
     pub fn deserialize_message(bytes: &[u8]) -> Result<StreamMessage, PersistentStorageError> {
         let config = bincode::config::standard();
-        let (msg, _): (StreamMessage, _) =
-            bincode::serde::decode_from_slice(bytes, config).map_err(|e| {
+        let (msg, _): (StreamMessage, _) = bincode::serde::decode_from_slice(bytes, config)
+            .map_err(|e| {
                 PersistentStorageError::Other(format!("bincode deserialize failed: {}", e))
             })?;
         Ok(msg)
@@ -387,18 +387,10 @@ impl PersistentStorage for TieredStorage {
 
         // --- Stitch streams: Cold → Warm → Hot ---
         let combined: TopicStream = match (cold_stream, warm_stream) {
-            (Some(cold), Some(warm)) => {
-                Box::pin(cold.chain(warm).chain(hot_stream))
-            }
-            (Some(cold), None) => {
-                Box::pin(cold.chain(hot_stream))
-            }
-            (None, Some(warm)) => {
-                Box::pin(warm.chain(hot_stream))
-            }
-            (None, None) => {
-                hot_stream
-            }
+            (Some(cold), Some(warm)) => Box::pin(cold.chain(warm).chain(hot_stream)),
+            (Some(cold), None) => Box::pin(cold.chain(hot_stream)),
+            (None, Some(warm)) => Box::pin(warm.chain(hot_stream)),
+            (None, None) => hot_stream,
         };
 
         Ok(combined)
@@ -474,7 +466,11 @@ mod tests {
     fn tier_ranges_never_overlap_when_warm_is_trimmed_past_hot() {
         assert_eq!(
             tier_ranges(0, 115, 1, true, true),
-            TierRanges { cold: Some((0, 0)), warm: None, hot_from: 1 }
+            TierRanges {
+                cold: Some((0, 0)),
+                warm: None,
+                hot_from: 1
+            }
         );
     }
 
@@ -482,17 +478,29 @@ mod tests {
     fn tier_ranges_cold_warm_hot_are_contiguous() {
         assert_eq!(
             tier_ranges(0, 40, 80, true, true),
-            TierRanges { cold: Some((0, 39)), warm: Some((40, 79)), hot_from: 80 }
+            TierRanges {
+                cold: Some((0, 39)),
+                warm: Some((40, 79)),
+                hot_from: 80
+            }
         );
         // Start inside the warm range: no cold.
         assert_eq!(
             tier_ranges(50, 40, 80, true, true),
-            TierRanges { cold: None, warm: Some((50, 79)), hot_from: 80 }
+            TierRanges {
+                cold: None,
+                warm: Some((50, 79)),
+                hot_from: 80
+            }
         );
         // Start inside the hot range: hot only.
         assert_eq!(
             tier_ranges(90, 40, 80, true, true),
-            TierRanges { cold: None, warm: None, hot_from: 90 }
+            TierRanges {
+                cold: None,
+                warm: None,
+                hot_from: 90
+            }
         );
     }
 
@@ -501,12 +509,20 @@ mod tests {
         // No Valkey: warm_start is hot_start, cold covers up to it.
         assert_eq!(
             tier_ranges(0, 80, 80, true, false),
-            TierRanges { cold: Some((0, 79)), warm: None, hot_from: 80 }
+            TierRanges {
+                cold: Some((0, 79)),
+                warm: None,
+                hot_from: 80
+            }
         );
         // No cold tier: the WAL tries from the requested offset.
         assert_eq!(
             tier_ranges(0, 80, 80, false, false),
-            TierRanges { cold: None, warm: None, hot_from: 0 }
+            TierRanges {
+                cold: None,
+                warm: None,
+                hot_from: 0
+            }
         );
     }
 
@@ -584,7 +600,10 @@ mod tests {
         let msg2 = make_test_message(2);
         let bytes1 = TieredStorage::serialize_message(&msg1).expect("serialize 1");
         let bytes2 = TieredStorage::serialize_message(&msg2).expect("serialize 2");
-        assert_ne!(bytes1, bytes2, "different offsets should produce different bytes");
+        assert_ne!(
+            bytes1, bytes2,
+            "different offsets should produce different bytes"
+        );
     }
 
     #[test]

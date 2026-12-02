@@ -68,11 +68,7 @@ impl ValkeyClient {
     }
 
     /// WAIT: block until the specified number of replicas confirm the last write.
-    async fn wait(
-        &self,
-        replicas: u32,
-        timeout_ms: u64,
-    ) -> Result<WaitResult, RedisError> {
+    async fn wait(&self, replicas: u32, timeout_ms: u64) -> Result<WaitResult, RedisError> {
         let confirmed: u32 = match &self.inner {
             ConnectionKind::Standalone(conn) => {
                 let mut conn = conn.clone();
@@ -267,11 +263,7 @@ impl ValkeyClient {
 
     /// XTRIM MINID: drop all entries from a stream with IDs lower than the specified MINID.
     /// Used to purge safely exported segments while preserving the warm cache.
-    pub async fn xtrim_minid(
-        &self,
-        key: &str,
-        min_id: &str,
-    ) -> Result<u64, RedisError> {
+    pub async fn xtrim_minid(&self, key: &str, min_id: &str) -> Result<u64, RedisError> {
         match &self.inner {
             ConnectionKind::Standalone(conn) => {
                 let mut conn = conn.clone();

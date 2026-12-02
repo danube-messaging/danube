@@ -216,10 +216,8 @@ impl TableManager {
         let mut update_schema_action = tx.update_schema();
 
         for field in new_fields {
-            update_schema_action = update_schema_action.add_column(AddColumn::optional(
-                field.name,
-                (*field.field_type).clone(),
-            ));
+            update_schema_action = update_schema_action
+                .add_column(AddColumn::optional(field.name, (*field.field_type).clone()));
         }
 
         let tx = update_schema_action

@@ -113,11 +113,8 @@ mod tests {
         seed_segment(durable_store.clone(), &meta, topic_path, messages).await;
 
         // Reader should only return requested window
-        let reader = DurableHistoryReader::new(
-            durable_store.clone(),
-            meta.clone(),
-            topic_path.to_string(),
-        );
+        let reader =
+            DurableHistoryReader::new(durable_store.clone(), meta.clone(), topic_path.to_string());
         let stream = reader
             .read_range(2500, Some(2520))
             .await
@@ -163,22 +160,25 @@ mod tests {
         let mem = MemoryStore::new().await.expect("memory meta store");
         let mem_arc: Arc<dyn MetadataStore> = Arc::new(mem.clone());
         let meta = StorageMetadata::new(mem_arc, "/danube".to_string());
-        let messages = (0..3u64).map(|i| make_msg(i, topic_path)).collect::<Vec<_>>();
+        let messages = (0..3u64)
+            .map(|i| make_msg(i, topic_path))
+            .collect::<Vec<_>>();
         seed_segment(durable_store.clone(), &meta, topic_path, messages).await;
 
         // DurableHistoryReader
-        let reader = DurableHistoryReader::new(
-            durable_store.clone(),
-            meta.clone(),
-            topic_path.to_string(),
-        );
+        let reader =
+            DurableHistoryReader::new(durable_store.clone(), meta.clone(), topic_path.to_string());
         let stream = reader.read_range(0, Some(2)).await.expect("cloud read");
         let msgs: Vec<StreamMessage> = stream
             .try_collect::<Vec<StreamMessage>>()
             .await
             .expect("try_collect");
 
-        assert_eq!(msgs.len(), 3, "should read 3 messages from durable segments");
+        assert_eq!(
+            msgs.len(),
+            3,
+            "should read 3 messages from durable segments"
+        );
         for (i, m) in msgs.into_iter().enumerate() {
             assert_eq!(m.payload, format!("cloud-{}", i).into_bytes());
         }
@@ -199,7 +199,9 @@ mod tests {
         let mem = MemoryStore::new().await.expect("memory meta store");
         let mem_arc: Arc<dyn MetadataStore> = Arc::new(mem);
         let meta = StorageMetadata::new(mem_arc, "/danube".to_string());
-        let messages = (0..6u64).map(|i| make_msg(i, topic_parent)).collect::<Vec<_>>();
+        let messages = (0..6u64)
+            .map(|i| make_msg(i, topic_parent))
+            .collect::<Vec<_>>();
         seed_segment(durable_store.clone(), &meta, topic_parent, messages).await;
 
         let copied = meta
@@ -208,11 +210,8 @@ mod tests {
             .expect("branch segments");
         assert_eq!(copied, 1);
 
-        let child_reader = DurableHistoryReader::new(
-            durable_store.clone(),
-            meta.clone(),
-            topic_child.to_string(),
-        );
+        let child_reader =
+            DurableHistoryReader::new(durable_store.clone(), meta.clone(), topic_child.to_string());
         // Unbounded read on branched topic must still clamp at max_valid_offset (2).
         let stream = child_reader.read_range(0, None).await.expect("child read");
         let msgs: Vec<StreamMessage> = stream

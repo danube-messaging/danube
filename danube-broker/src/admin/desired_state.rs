@@ -254,7 +254,8 @@ topics:
             Some("agent_event_mesh")
         );
 
-        let json = r#"{"namespaces":["agents"],"topics":[{"name":"/agents/tasks","partitions":2}]}"#;
+        let json =
+            r#"{"namespaces":["agents"],"topics":[{"name":"/agents/tasks","partitions":2}]}"#;
         let parsed_json = DesiredStateManifest::parse(json).expect("json manifest");
         assert_eq!(parsed_json.topics[0].partitions, Some(2));
     }
@@ -329,4 +330,3 @@ topics: []
             .any(|a| a.kind == "update_config" && a.resource == "cluster/load_manager"));
     }
 }
-

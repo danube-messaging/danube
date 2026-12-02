@@ -248,7 +248,9 @@ impl EdgeService {
                             });
 
                             // Look up validation_policy from config for this topic
-                            let enforce = mqtt_config.topic_mappings.iter()
+                            let enforce = mqtt_config
+                                .topic_mappings
+                                .iter()
                                 .find(|m| m.danube_topic == result.topic_name)
                                 .and_then(|m| m.validation_policy.as_deref())
                                 .map(|p| p.eq_ignore_ascii_case("enforce"))

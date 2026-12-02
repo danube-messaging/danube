@@ -21,7 +21,7 @@
 
 mod common;
 
-use arrow_array::builder::{BinaryBuilder, StringBuilder, Int64Builder};
+use arrow_array::builder::{BinaryBuilder, Int64Builder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::RecordBatch;
 use arrow_schema::{DataType, Field, Schema};
@@ -123,13 +123,12 @@ async fn write_parquet_read_back() {
 
     let object_writer =
         parquet::arrow::async_writer::ParquetObjectWriter::new(storage.store.clone(), path.clone());
-    let mut writer =
-        parquet::arrow::async_writer::AsyncArrowWriter::try_new(
-            object_writer,
-            schema.clone(),
-            Some(props),
-        )
-        .expect("create writer");
+    let mut writer = parquet::arrow::async_writer::AsyncArrowWriter::try_new(
+        object_writer,
+        schema.clone(),
+        Some(props),
+    )
+    .expect("create writer");
 
     writer.write(&batch).await.expect("write batch");
     writer.close().await.expect("close writer");
@@ -197,12 +196,8 @@ async fn write_parquet_zstd_compression() {
     let object_writer =
         parquet::arrow::async_writer::ParquetObjectWriter::new(storage.store.clone(), path.clone());
     let mut writer =
-        parquet::arrow::async_writer::AsyncArrowWriter::try_new(
-            object_writer,
-            schema,
-            Some(props),
-        )
-        .expect("create writer");
+        parquet::arrow::async_writer::AsyncArrowWriter::try_new(object_writer, schema, Some(props))
+            .expect("create writer");
 
     writer.write(&batch).await.expect("write");
     writer.close().await.expect("close");

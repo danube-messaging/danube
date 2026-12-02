@@ -38,10 +38,7 @@ impl DurableObjectMetadata {
 pub(crate) trait DurableChunkReader: Send {
     fn remaining_bytes(&self) -> u64;
 
-    async fn read_chunk(
-        &mut self,
-        chunk_size: usize,
-    ) -> Result<Vec<u8>, PersistentStorageError>;
+    async fn read_chunk(&mut self, chunk_size: usize) -> Result<Vec<u8>, PersistentStorageError>;
 }
 
 pub struct DurableRangeReader {
@@ -50,7 +47,9 @@ pub struct DurableRangeReader {
 
 impl DurableRangeReader {
     pub(crate) fn new(inner: impl DurableChunkReader + 'static) -> Self {
-        Self { inner: Box::new(inner) }
+        Self {
+            inner: Box::new(inner),
+        }
     }
 
     /// Return the number of unread bytes remaining in this range reader.

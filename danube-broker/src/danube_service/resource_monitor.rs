@@ -22,13 +22,13 @@ use async_trait::async_trait;
 pub(crate) trait ResourceMonitor: Send + Sync {
     /// Get CPU usage as percentage (0.0-100.0)
     async fn get_cpu_usage(&self) -> Result<f64>;
-    
+
     /// Get memory usage as percentage (0.0-100.0)
     async fn get_memory_usage(&self) -> Result<f64>;
-    
+
     /// Get disk I/O statistics
     async fn get_disk_io(&self) -> Result<DiskIOStats>;
-    
+
     /// Get network I/O statistics
     async fn get_network_io(&self) -> Result<NetworkIOStats>;
 }
@@ -58,7 +58,7 @@ impl NetworkIOStats {
 }
 
 /// Factory function to create the appropriate resource monitor
-/// 
+///
 /// Automatically detects if running in a container and uses cgroup-aware
 /// monitoring when available. Falls back to native system monitoring.
 #[cfg(target_os = "linux")]
@@ -69,10 +69,12 @@ pub(crate) fn create_resource_monitor() -> Box<dyn ResourceMonitor> {
             tracing::info!("Using container-aware resource monitoring (cgroups)");
             return Box::new(monitor);
         } else {
-            tracing::warn!("Container detected but cgroup monitoring failed, falling back to native");
+            tracing::warn!(
+                "Container detected but cgroup monitoring failed, falling back to native"
+            );
         }
     }
-    
+
     tracing::info!("Using native resource monitoring (sysinfo)");
     Box::new(NativeResourceMonitor::new())
 }

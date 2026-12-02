@@ -309,9 +309,16 @@ mod tests {
 
         // Rotated file remains referenced since deletion failed; start_offset unchanged
         let after = store.get_wal().await.expect("after");
-        assert_eq!(after.rotated_files.len(), 1, "missing file should not be removed from checkpoint");
+        assert_eq!(
+            after.rotated_files.len(),
+            1,
+            "missing file should not be removed from checkpoint"
+        );
         assert_eq!(after.rotated_files[0].0, 1);
-        assert_eq!(after.start_offset, 0, "start_offset should not advance on failed deletion");
+        assert_eq!(
+            after.start_offset, 0,
+            "start_offset should not advance on failed deletion"
+        );
     }
 
     #[tokio::test]
@@ -361,7 +368,10 @@ mod tests {
         wal.rotate().await.expect("rotate");
 
         let before = store.get_wal().await.expect("ckpt before");
-        assert!(before.rotated_files.len() >= 2, "expected multiple rotated files");
+        assert!(
+            before.rotated_files.len() >= 2,
+            "expected multiple rotated files"
+        );
         let first_seq = before.rotated_files[0].0;
         let expected_durable_end = before.rotated_files[1].2;
 
@@ -407,7 +417,10 @@ mod tests {
 
         let after = store.get_wal().await.expect("ckpt after");
         assert!(
-            after.rotated_files.iter().all(|(seq, _, _)| *seq != first_seq),
+            after
+                .rotated_files
+                .iter()
+                .all(|(seq, _, _)| *seq != first_seq),
             "pruned file seq {} must not be resurrected by writer flush",
             first_seq
         );

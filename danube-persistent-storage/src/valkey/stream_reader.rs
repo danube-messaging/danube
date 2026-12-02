@@ -5,7 +5,6 @@
 /// (`XADD` in `TieredStorage::append_message`): it calls `XRANGE` to fetch
 /// entries and deserializes each entry's `payload` field from bincode back
 /// into a `StreamMessage`.
-
 use super::client::ValkeyClient;
 use crate::tiered_storage::TieredStorage;
 use danube_core::message::StreamMessage;

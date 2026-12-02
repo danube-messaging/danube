@@ -60,15 +60,13 @@ enum SecurityCommands {
 #[derive(Debug, Subcommand)]
 enum RolesCommands {
     /// Create a new role with the given permissions
-    #[command(
-        after_help = "Examples:
+    #[command(after_help = "Examples:
   danube auth role create producer-role --permissions Produce,Lookup
   danube auth role create admin-role --permissions ManageCluster,ManageBroker,ManageNamespace,ManageTopic
 
 Valid permissions:
   Lookup, Produce, Consume, Replicate, ReadPayload, ManageNamespace, ManageTopic,
-  ManageSchema, ManageBroker, ManageCluster"
-    )]
+  ManageSchema, ManageBroker, ManageCluster")]
     Create {
         /// Role name
         name: String,
@@ -103,8 +101,7 @@ Valid permissions:
 #[derive(Debug, Subcommand)]
 enum BindingsCommands {
     /// Create a new binding that grants roles to a principal
-    #[command(
-        after_help = "Examples:
+    #[command(after_help = "Examples:
   danube auth binding create b1 \\
     --principal-type service_account --principal-name my-app \\
     --roles producer-role --scope cluster
@@ -113,8 +110,7 @@ enum BindingsCommands {
     --principal-type service_account --principal-name my-app \\
     --roles consumer-role --scope topic --resource /default/my-topic
 
-Scopes: cluster, namespace, topic"
-    )]
+Scopes: cluster, namespace, topic")]
     Create {
         /// Binding ID (unique identifier)
         id: String,
@@ -179,21 +175,24 @@ Scopes: cluster, namespace, topic"
 #[derive(Debug, Subcommand)]
 enum TokensCommands {
     /// Create a signed JWT token (offline - no broker connection needed)
-    #[command(
-        after_help = "Examples:
+    #[command(after_help = "Examples:
   danube auth token create --subject my-app --jwt-secret your-secret-key
   danube auth token create --subject admin-user --type user --ttl 24h --jwt-secret '$JWT_SECRET'
   DANUBE_JWT_SECRET=your-secret-key danube auth token create --subject my-app --ttl 365d
 
-TTL format: number followed by h (hours) or d (days). Default: 8760h (1 year)"
-    )]
+TTL format: number followed by h (hours) or d (days). Default: 8760h (1 year)")]
     Create {
         /// Principal name (e.g. my-app, admin-user)
         #[arg(long)]
         subject: String,
 
         /// JWT signing secret (must match broker's jwt.secret_key)
-        #[arg(long, env = "DANUBE_JWT_SECRET", hide_env_values = true, value_name = "SECRET")]
+        #[arg(
+            long,
+            env = "DANUBE_JWT_SECRET",
+            hide_env_values = true,
+            value_name = "SECRET"
+        )]
         jwt_secret: String,
 
         /// Token time-to-live (e.g. 8760h, 365d). Default: 8760h (1 year)
@@ -220,12 +219,19 @@ TTL format: number followed by h (hours) or d (days). Default: 8760h (1 year)"
         jwt: String,
 
         /// JWT signing secret (must match broker's jwt.secret_key)
-        #[arg(long, env = "DANUBE_JWT_SECRET", hide_env_values = true, value_name = "SECRET")]
+        #[arg(
+            long,
+            env = "DANUBE_JWT_SECRET",
+            hide_env_values = true,
+            value_name = "SECRET"
+        )]
         jwt_secret: String,
     },
 
     /// Issue a signed JWT token via the cluster admin API (requires ManageCluster)
-    #[command(after_help = "Example:\n  danube auth token issue --subject my-app --type service_account --ttl 24h")]
+    #[command(
+        after_help = "Example:\n  danube auth token issue --subject my-app --type service_account --ttl 24h"
+    )]
     Issue {
         /// Principal subject name
         #[arg(long)]
@@ -274,7 +280,10 @@ pub async fn handle(cmd: Security) -> Result<()> {
 async fn handle_roles(cmd: RolesCommands, client: &AdminGrpcClient) -> Result<()> {
     match cmd {
         RolesCommands::Create { name, permissions } => {
-            let perms: Vec<String> = permissions.split(',').map(|s| s.trim().to_string()).collect();
+            let perms: Vec<String> = permissions
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .collect();
             let resp = client
                 .create_role(CreateRoleRequest {
                     role: Some(RoleDefinition {
@@ -499,44 +508,45 @@ fn handle_tokens_offline(cmd: TokensCommands) -> Result<()> {
             println!("{}", token);
         }
 
-        TokensCommands::Validate { jwt: token, jwt_secret } => {
-            match jwt::validate_token(&token, &jwt_secret) {
-                Ok(claims) => {
-                    let exp_time = chrono::DateTime::from_timestamp(claims.exp as i64, 0)
-                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
-                        .unwrap_or_else(|| "invalid".to_string());
+        TokensCommands::Validate {
+            jwt: token,
+            jwt_secret,
+        } => match jwt::validate_token(&token, &jwt_secret) {
+            Ok(claims) => {
+                let exp_time = chrono::DateTime::from_timestamp(claims.exp as i64, 0)
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                    .unwrap_or_else(|| "invalid".to_string());
 
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let remaining = if claims.exp > now {
-                        let secs = claims.exp - now;
-                        let hours = secs / 3600;
-                        let days = hours / 24;
-                        if days > 0 {
-                            format!("{}d {}h", days, hours % 24)
-                        } else {
-                            format!("{}h", hours)
-                        }
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let remaining = if claims.exp > now {
+                    let secs = claims.exp - now;
+                    let hours = secs / 3600;
+                    let days = hours / 24;
+                    if days > 0 {
+                        format!("{}d {}h", days, hours % 24)
                     } else {
-                        "EXPIRED".to_string()
-                    };
+                        format!("{}h", hours)
+                    }
+                } else {
+                    "EXPIRED".to_string()
+                };
 
-                    println!("Token is valid.");
-                    println!("  Subject:        {}", claims.sub);
-                    println!("  Principal type:  {}", claims.principal_type);
-                    println!("  Principal name:  {}", claims.principal_name);
-                    println!("  Issuer:          {}", claims.iss);
-                    println!("  Expires:         {}", exp_time);
-                    println!("  Remaining:       {}", remaining);
-                }
-                Err(e) => {
-                    eprintln!("Token validation failed: {}", e);
-                    std::process::exit(1);
-                }
+                println!("Token is valid.");
+                println!("  Subject:        {}", claims.sub);
+                println!("  Principal type:  {}", claims.principal_type);
+                println!("  Principal name:  {}", claims.principal_name);
+                println!("  Issuer:          {}", claims.iss);
+                println!("  Expires:         {}", exp_time);
+                println!("  Remaining:       {}", remaining);
             }
-        }
+            Err(e) => {
+                eprintln!("Token validation failed: {}", e);
+                std::process::exit(1);
+            }
+        },
         TokensCommands::Issue { .. } | TokensCommands::Revoke { .. } => unreachable!(),
     }
     Ok(())
@@ -583,8 +593,9 @@ fn parse_ttl(ttl: &str) -> Result<u64> {
         Ok(d * 86400)
     } else {
         // Assume seconds if no suffix
-        ttl.parse::<u64>()
-            .map_err(|_| anyhow::anyhow!("Invalid TTL: '{}'. Use h (hours) or d (days) suffix.", ttl))
+        ttl.parse::<u64>().map_err(|_| {
+            anyhow::anyhow!("Invalid TTL: '{}'. Use h (hours) or d (days) suffix.", ttl)
+        })
     }
 }
 
@@ -613,8 +624,15 @@ mod tests {
     #[test]
     fn validate_takes_positional_token_without_clashing_with_global_token() {
         let cli = TestCli::try_parse_from([
-            "danube", "auth", "token", "validate", "abc.def.ghi", "--jwt-secret", "s3cret",
-            "--token", "connection-token",
+            "danube",
+            "auth",
+            "token",
+            "validate",
+            "abc.def.ghi",
+            "--jwt-secret",
+            "s3cret",
+            "--token",
+            "connection-token",
         ])
         .expect("parse");
         let TestCmd::Auth(sec) = cli.cmd;

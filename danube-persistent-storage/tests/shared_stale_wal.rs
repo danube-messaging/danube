@@ -98,7 +98,12 @@ fn dirs() -> Dirs {
     for d in [&a, &b, &durable] {
         std::fs::create_dir_all(d).unwrap();
     }
-    Dirs { _tmp: tmp, a, b, durable }
+    Dirs {
+        _tmp: tmp,
+        a,
+        b,
+        durable,
+    }
 }
 
 /// Broker A wrote 0..10 and lost the topic without sealing (its files stay). Broker B
@@ -155,7 +160,10 @@ async fn return_after_seal_elsewhere_discards_older_local_wal() {
     assert_eq!(stale_dirs(&d.a, "sealed"), 1, "A's old WAL is kept aside");
     let active = d.a.join("default").join("sealed").join("wal.log");
     let len = std::fs::metadata(&active).map(|m| m.len()).unwrap_or(0);
-    assert!(len < 200, "the fresh WAL holds only the new message, not the old frames ({len} bytes)");
+    assert!(
+        len < 200,
+        "the fresh WAL holds only the new message, not the old frames ({len} bytes)"
+    );
 }
 
 /// The broker's own restart in shared mode still resumes its local WAL: it is at or
@@ -177,4 +185,3 @@ async fn own_restart_still_resumes_local_wal() {
     assert_eq!(append(&a, topic, 15..16).await, vec![15]);
     assert_eq!(stale_dirs(&d.a, "own"), 0);
 }
-

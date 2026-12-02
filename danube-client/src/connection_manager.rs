@@ -57,7 +57,10 @@ impl std::fmt::Debug for ConnectionOptions {
         f.debug_struct("ConnectionOptions")
             .field("tls_config", &self.tls_config)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .field("token_supplier", &self.token_supplier.as_ref().map(|_| "<supplier>"))
+            .field(
+                "token_supplier",
+                &self.token_supplier.as_ref().map(|_| "<supplier>"),
+            )
             .field("internal_broker", &self.internal_broker)
             .field("use_tls", &self.use_tls)
             .finish()

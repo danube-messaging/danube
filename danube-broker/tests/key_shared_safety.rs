@@ -107,12 +107,10 @@ fn admin_cli() -> (Command, String) {
 
 fn run_admin<S: AsRef<OsStr>>(args: &[S]) -> Result<String> {
     let (mut cmd, program_description) = admin_cli();
-    let output = cmd.args(args).output().with_context(|| {
-        format!(
-            "failed to execute danube using {}",
-            program_description
-        )
-    })?;
+    let output = cmd
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to execute danube using {}", program_description))?;
 
     if !output.status.success() {
         bail!(

@@ -41,10 +41,14 @@ impl AuthService {
             request.metadata_mut().insert("authorization", bearer);
         }
 
-        if let Some(internal_broker) = self.cnx_manager.connection_options.internal_broker.as_deref()
+        if let Some(internal_broker) = self
+            .cnx_manager
+            .connection_options
+            .internal_broker
+            .as_deref()
         {
-            let internal_broker_metadata = MetadataValue::try_from(internal_broker)
-                .map_err(|_| DanubeError::InvalidToken)?;
+            let internal_broker_metadata =
+                MetadataValue::try_from(internal_broker).map_err(|_| DanubeError::InvalidToken)?;
             request
                 .metadata_mut()
                 .insert(INTERNAL_BROKER_HEADER, internal_broker_metadata);

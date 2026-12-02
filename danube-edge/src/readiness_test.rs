@@ -444,9 +444,7 @@ async fn enforce_with_cluster_serialized_schema_envelope() {
     let readiness = TopicReadiness::new();
     readiness.track_topic("/edge1/telemetry").await;
     readiness.mark_local_provisioned("/edge1/telemetry").await;
-    readiness
-        .mark_cluster_registered("/edge1/telemetry")
-        .await;
+    readiness.mark_cluster_registered("/edge1/telemetry").await;
     readiness
         .mark_schema_resolved("/edge1/telemetry", Some(schema), true)
         .await;

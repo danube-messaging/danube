@@ -8,12 +8,12 @@ use danube_core::proto::{
     MessageResponse, ProducerRequest, ProducerResponse, StreamMessage as ProtoStreamMessage,
 };
 
+use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::dispatch_strategy::ConfigDispatchStrategy;
 use danube_core::message::StreamMessage;
 use metrics::{counter, histogram};
 use std::time::Instant;
-use crate::security::authz::{enforce_authorization, Permission, Resource};
-use crate::security::authn::get_security_context;
 use tonic::{Request, Response, Status};
 use tracing::{debug, info, trace, Level};
 
@@ -34,7 +34,8 @@ impl ProducerService for DanubeServerImpl {
             &Resource::Topic(req.topic_name.clone()),
             Permission::Produce,
             &self.service.resources.security,
-        ).await?;
+        )
+        .await?;
 
         let config_dispatch_strategy: ConfigDispatchStrategy =
             ProtoDispatchStrategy::try_from(req.dispatch_strategy)
@@ -55,7 +56,12 @@ impl ProducerService for DanubeServerImpl {
                 .ok();
 
         match service
-            .get_topic(&req.topic_name, requested_strategy, req.schema_ref.clone(), true)
+            .get_topic(
+                &req.topic_name,
+                requested_strategy,
+                req.schema_ref.clone(),
+                true,
+            )
             .await
         {
             Ok(_) => trace!(topic = %req.topic_name, "topic found for producer request"),
@@ -145,15 +151,18 @@ impl ProducerService for DanubeServerImpl {
 
         // Fast-path authorization: verify the producer session is active and registered to this topic.
         // Full multi-scope RBAC authorization was already enforced at connection/creation time in `create_producer`.
-        match service.topic_manager.producers.get_topic(stream_message.msg_id.producer_id) {
+        match service
+            .topic_manager
+            .producers
+            .get_topic(stream_message.msg_id.producer_id)
+        {
             Some(ref registered_topic) if registered_topic == &stream_message.msg_id.topic_name => {
                 // Producer is valid and authorized for this topic
             }
             Some(_) => {
                 let status = Status::permission_denied(format!(
                     "The producer with id {} is not authorized for topic {}",
-                    stream_message.msg_id.producer_id,
-                    stream_message.msg_id.topic_name
+                    stream_message.msg_id.producer_id, stream_message.msg_id.topic_name
                 ));
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"producer", "method"=>"send_message", "result"=>"error").increment(1);
                 return Err(status);

@@ -28,7 +28,9 @@ impl McpClient {
             .parent()
             .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
         let mut cmd = [
-            std::env::var("DANUBE_BIN").ok().map(std::path::PathBuf::from),
+            std::env::var("DANUBE_BIN")
+                .ok()
+                .map(std::path::PathBuf::from),
             Some(workspace_root.join("./target/release/danube")),
             Some(workspace_root.join("./target/debug/danube")),
         ]

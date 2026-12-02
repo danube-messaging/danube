@@ -5,19 +5,20 @@ pub use wal::{Wal, WalSyncMode};
 
 pub mod checkpoint;
 
-
 mod metadata;
 
 mod durable_history_reader;
 
 mod durable_store;
-pub use durable_store::{segment_object_path, DurableObjectMetadata, DurableRangeReader, DurableStore};
+pub use durable_store::{
+    segment_object_path, DurableObjectMetadata, DurableRangeReader, DurableStore,
+};
 
 mod wal_storage;
 pub use wal_storage::WalStorage;
 
 mod object_store_backend;
-pub use object_store_backend::{probe_object_store, ObjectStoreBackend, ObjStoreDurable};
+pub use object_store_backend::{probe_object_store, ObjStoreDurable, ObjectStoreBackend};
 
 pub mod valkey;
 

@@ -95,12 +95,10 @@ fn admin_cli() -> (Command, String) {
 
 fn run_admin<S: AsRef<OsStr>>(args: &[S]) -> Result<String> {
     let (mut cmd, program_description) = admin_cli();
-    let output = cmd.args(args).output().with_context(|| {
-        format!(
-            "failed to execute danube using {}",
-            program_description
-        )
-    })?;
+    let output = cmd
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to execute danube using {}", program_description))?;
 
     if !output.status.success() {
         bail!(
@@ -162,7 +160,10 @@ fn set_failure_policy(
 
     let stored = get_failure_policy(topic, subscription)?;
 
-    assert_eq!(stored.max_redelivery_count, failure_policy.max_redelivery_count);
+    assert_eq!(
+        stored.max_redelivery_count,
+        failure_policy.max_redelivery_count
+    );
     assert_eq!(stored.ack_timeout_ms, failure_policy.ack_timeout_ms);
     assert_eq!(
         stored.base_redelivery_delay_ms,
@@ -259,8 +260,7 @@ async fn reliable_exclusive_nack_redelivers_same_message() -> Result<()> {
         &topic,
         subscription,
         &fixed_failure_policy(2, 5_000, "block", None),
-    )
-    ?;
+    )?;
 
     let producer =
         create_reliable_producer(&client, &topic, "producer_failure_nack_exclusive").await?;
@@ -309,8 +309,7 @@ async fn reliable_shared_nack_redelivers_same_message() -> Result<()> {
         &topic,
         subscription,
         &fixed_failure_policy(2, 5_000, "block", None),
-    )
-    ?;
+    )?;
 
     let producer =
         create_reliable_producer(&client, &topic, "producer_failure_nack_shared").await?;
@@ -359,8 +358,7 @@ async fn reliable_exclusive_ack_timeout_redelivers_same_message() -> Result<()> 
         &topic,
         subscription,
         &fixed_failure_policy(2, 200, "block", None),
-    )
-    ?;
+    )?;
 
     let producer =
         create_reliable_producer(&client, &topic, "producer_failure_ack_timeout").await?;
@@ -406,8 +404,7 @@ async fn reliable_retry_exhausted_block_prevents_progress() -> Result<()> {
         &topic,
         subscription,
         &fixed_failure_policy(0, 5_000, "block", None),
-    )
-    ?;
+    )?;
 
     let producer = create_reliable_producer(&client, &topic, "producer_failure_block").await?;
     let mut consumer = create_consumer(
@@ -434,7 +431,10 @@ async fn reliable_retry_exhausted_block_prevents_progress() -> Result<()> {
     producer.send(b"after-block".to_vec(), None).await?;
 
     let blocked = timeout(Duration::from_secs(2), stream.recv()).await;
-    assert!(blocked.is_err(), "blocked poison policy should stall progress");
+    assert!(
+        blocked.is_err(),
+        "blocked poison policy should stall progress"
+    );
 
     Ok(())
 }
@@ -453,8 +453,7 @@ async fn reliable_retry_exhausted_drop_skips_poisoned_message() -> Result<()> {
         &topic,
         subscription,
         &fixed_failure_policy(0, 5_000, "drop", None),
-    )
-    ?;
+    )?;
 
     let producer = create_reliable_producer(&client, &topic, "producer_failure_drop").await?;
     let mut consumer = create_consumer(
@@ -505,17 +504,10 @@ async fn reliable_retry_exhausted_deadletter_routes_message_to_dlq() -> Result<(
     set_failure_policy(
         &topic,
         subscription,
-        &fixed_failure_policy(
-            0,
-            5_000,
-            "dead_letter",
-            Some(dlq_topic.clone()),
-        ),
-    )
-    ?;
+        &fixed_failure_policy(0, 5_000, "dead_letter", Some(dlq_topic.clone())),
+    )?;
 
-    let producer =
-        create_reliable_producer(&client, &topic, "producer_failure_deadletter").await?;
+    let producer = create_reliable_producer(&client, &topic, "producer_failure_deadletter").await?;
     let mut consumer = create_consumer(
         &client,
         &topic,
@@ -553,7 +545,10 @@ async fn reliable_retry_exhausted_deadletter_routes_message_to_dlq() -> Result<(
     assert_eq!(dlq_msg.payload.as_ref(), b"to-dlq");
     assert_eq!(dlq_msg.msg_id.topic_name, dlq_topic);
     assert_eq!(
-        dlq_msg.attributes.get("x-original-topic").map(String::as_str),
+        dlq_msg
+            .attributes
+            .get("x-original-topic")
+            .map(String::as_str),
         Some(topic.as_str())
     );
     assert_eq!(
@@ -564,11 +559,17 @@ async fn reliable_retry_exhausted_deadletter_routes_message_to_dlq() -> Result<(
         Some(subscription)
     );
     assert_eq!(
-        dlq_msg.attributes.get("x-poison-policy").map(String::as_str),
+        dlq_msg
+            .attributes
+            .get("x-poison-policy")
+            .map(String::as_str),
         Some("dead_letter")
     );
     assert_eq!(
-        dlq_msg.attributes.get("x-failure-reason").map(String::as_str),
+        dlq_msg
+            .attributes
+            .get("x-failure-reason")
+            .map(String::as_str),
         Some("dead-letter it")
     );
 

@@ -1,20 +1,16 @@
 use crate::checkpoint::{CheckpointStore, WalCheckpoint};
 use crate::frames::append_encoded_frame;
+use crate::persistent_metrics::{WAL_FILE_ROTATE_TOTAL, WAL_FLUSH_LATENCY_MS, WAL_FLUSH_TOTAL};
 use danube_core::storage::PersistentStorageError;
+use metrics::{counter, histogram};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::fs::OpenOptions;
 use tokio::io::{AsyncWriteExt, BufWriter};
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
-use metrics::{counter, histogram};
-use crate::persistent_metrics::{
-    WAL_FLUSH_LATENCY_MS,
-    WAL_FLUSH_TOTAL,
-    WAL_FILE_ROTATE_TOTAL,
-};
-use std::time::Instant;
 
 /// Controls fsync / flush guarantees on `Wal::append` and `Wal::append_batch`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -269,7 +265,8 @@ impl WriterState {
         if let Some(max_bytes) = self.rotate_max_bytes {
             if self.bytes_in_file >= max_bytes {
                 if let Some(t) = &self.topic_name {
-                    counter!(WAL_FILE_ROTATE_TOTAL.name, "topic"=> t.clone(), "reason"=> "size").increment(1);
+                    counter!(WAL_FILE_ROTATE_TOTAL.name, "topic"=> t.clone(), "reason"=> "size")
+                        .increment(1);
                 } else {
                     counter!(WAL_FILE_ROTATE_TOTAL.name, "reason"=> "size").increment(1);
                 }
@@ -280,7 +277,8 @@ impl WriterState {
         if let Some(max_secs) = self.rotate_max_seconds {
             if self.file_started.elapsed() >= std::time::Duration::from_secs(max_secs) {
                 if let Some(t) = &self.topic_name {
-                    counter!(WAL_FILE_ROTATE_TOTAL.name, "topic"=> t.clone(), "reason"=> "time").increment(1);
+                    counter!(WAL_FILE_ROTATE_TOTAL.name, "topic"=> t.clone(), "reason"=> "time")
+                        .increment(1);
                 } else {
                     counter!(WAL_FILE_ROTATE_TOTAL.name, "reason"=> "time").increment(1);
                 }
@@ -304,11 +302,13 @@ impl WriterState {
         // Record the previous file into rotation history before switching
         if let Some(prev_path) = self.wal_path.clone() {
             if let Some(first_off) = self.current_file_first_offset {
-                self.rotated_files.push((self.file_seq, prev_path, first_off));
+                self.rotated_files
+                    .push((self.file_seq, prev_path, first_off));
             } else {
                 // If no writes happened, treat first_offset as last_offset_written or 0
                 let first_off = self.last_offset_written.unwrap_or(0);
-                self.rotated_files.push((self.file_seq, prev_path, first_off));
+                self.rotated_files
+                    .push((self.file_seq, prev_path, first_off));
             }
         }
         self.file_seq += 1;
@@ -411,12 +411,7 @@ pub(crate) async fn run(mut init: WriterInit, mut rx: mpsc::Receiver<LogCommand>
         init.wal_path = Some(r.path.clone());
     }
     let writer = if let Some(p) = &init.wal_path {
-        match OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .await
-        {
+        match OpenOptions::new().create(true).append(true).open(p).await {
             Ok(f) => Some(BufWriter::new(f)),
             Err(e) => {
                 warn!(target = "wal", file = %p.display(), error = %e, "failed to open configured wal file; writer task exiting");

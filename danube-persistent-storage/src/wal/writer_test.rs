@@ -274,8 +274,9 @@ mod tests {
         let mut file = tokio::fs::File::open(&wal_path).await?;
         let mut frame_bytes = Vec::new();
         file.read_to_end(&mut frame_bytes).await?;
-        let frame = decode_next_frame(&frame_bytes)?
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "missing frame"))?;
+        let frame = decode_next_frame(&frame_bytes)?.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "missing frame")
+        })?;
 
         // Read offset
         assert_eq!(frame.offset, 123);

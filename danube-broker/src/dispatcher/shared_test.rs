@@ -31,7 +31,7 @@ use std::time::Duration;
 use danube_core::message::{MessageID, StreamMessage};
 use danube_core::storage::PersistentStorage;
 use danube_persistent_storage::wal::{Wal, WalConfig};
-use danube_persistent_storage::{WalStorage, TieredStorage};
+use danube_persistent_storage::{TieredStorage, WalStorage};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
@@ -57,7 +57,7 @@ fn make_msg(req_id: u64, topic_off: u64, topic: &str) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -97,10 +97,7 @@ async fn reliable_multiple_round_robin_ack_gating() {
     let ts = TopicStore::new(topic.to_string(), wal_storage);
 
     let engine = SubscriptionEngine::new("sub-shared".to_string(), Arc::new(ts.clone()));
-    let dispatcher = Dispatcher::reliable_shared(
-        engine,
-        None,
-    );
+    let dispatcher = Dispatcher::reliable_shared(engine, None);
 
     // Two consumers capture messages
     let (tx1, mut rx1) = mpsc::channel(8);
@@ -266,5 +263,8 @@ async fn non_reliable_shared_skips_full_consumer() {
     assert_eq!(first.request_id, 800);
 
     let second = timeout(Duration::from_millis(50), rx_c1.recv()).await;
-    assert!(second.is_err(), "full consumer should not receive extra message");
+    assert!(
+        second.is_err(),
+        "full consumer should not receive extra message"
+    );
 }

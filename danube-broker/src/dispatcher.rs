@@ -104,12 +104,7 @@ impl Dispatcher {
     ) -> Self {
         let (control_tx, control_rx) = mpsc::channel(32);
         let (ready_tx, ready_rx) = watch::channel(false);
-        ExclusiveDispatcher::start_reliable(
-            engine,
-            replicator,
-            control_rx,
-            ready_tx,
-        );
+        ExclusiveDispatcher::start_reliable(engine, replicator, control_rx, ready_tx);
         Self {
             handle: DispatcherHandle::Reliable {
                 control_tx,
@@ -125,12 +120,7 @@ impl Dispatcher {
     ) -> Self {
         let (control_tx, control_rx) = mpsc::channel(32);
         let (ready_tx, ready_rx) = watch::channel(false);
-        SharedDispatcher::start_reliable(
-            engine,
-            replicator,
-            control_rx,
-            ready_tx,
-        );
+        SharedDispatcher::start_reliable(engine, replicator, control_rx, ready_tx);
         Self {
             handle: DispatcherHandle::Reliable {
                 control_tx,
@@ -146,12 +136,7 @@ impl Dispatcher {
     ) -> Self {
         let (control_tx, control_rx) = mpsc::channel(128); // larger buffer for multi-key dispatch
         let (ready_tx, ready_rx) = watch::channel(false);
-        key_shared::reliable::start(
-            engine,
-            replicator,
-            control_rx,
-            ready_tx,
-        );
+        key_shared::reliable::start(engine, replicator, control_rx, ready_tx);
         Self {
             handle: DispatcherHandle::Reliable {
                 control_tx,
@@ -194,9 +179,9 @@ impl Dispatcher {
                 let mut state = state.lock().await;
                 key_shared::non_reliable::dispatch(&mut state, message).await
             }
-            DispatcherHandle::Reliable { .. } => {
-                Err(anyhow!("Reliable dispatcher is stream-driven, not push-per-message"))
-            }
+            DispatcherHandle::Reliable { .. } => Err(anyhow!(
+                "Reliable dispatcher is stream-driven, not push-per-message"
+            )),
         }
     }
 
@@ -277,7 +262,10 @@ impl Dispatcher {
                 Ok(())
             }
             DispatcherHandle::Reliable { control_tx, .. } => control_tx
-                .send(DispatcherCommand::AddConsumerKeyShared(consumer, key_filters))
+                .send(DispatcherCommand::AddConsumerKeyShared(
+                    consumer,
+                    key_filters,
+                ))
                 .await
                 .map_err(|_| anyhow!("Failed to send add Key-Shared consumer command")),
             _ => {

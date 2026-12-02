@@ -184,8 +184,9 @@ impl Config {
         let path = Path::new(path);
         let content = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("failed to read config file {}: {}", path.display(), e))?;
-        let config: Config = serde_yaml::from_str(&content)
-            .map_err(|e| anyhow::anyhow!("failed to parse config file {}: {}", path.display(), e))?;
+        let config: Config = serde_yaml::from_str(&content).map_err(|e| {
+            anyhow::anyhow!("failed to parse config file {}: {}", path.display(), e)
+        })?;
 
         if config.topics.is_empty() {
             anyhow::bail!("no topics configured — at least one topic must be specified");

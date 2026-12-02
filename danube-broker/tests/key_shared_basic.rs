@@ -160,10 +160,7 @@ async fn key_shared_per_key_affinity_non_reliable() -> Result<()> {
         let mut received = 0usize;
         while received < total {
             if let Some((cname, key, _payload)) = rx.recv().await {
-                key_to_consumer
-                    .entry(key)
-                    .or_default()
-                    .insert(cname);
+                key_to_consumer.entry(key).or_default().insert(cname);
                 received += 1;
             }
         }
@@ -186,10 +183,7 @@ async fn key_shared_per_key_affinity_non_reliable() -> Result<()> {
     }
 
     // Assert: messages were distributed across at least 2 consumers (parallel processing)
-    let all_consumers: HashSet<&String> = key_to_consumer
-        .values()
-        .flat_map(|s| s.iter())
-        .collect();
+    let all_consumers: HashSet<&String> = key_to_consumer.values().flat_map(|s| s.iter()).collect();
     assert!(
         all_consumers.len() >= 2,
         "messages should be distributed across multiple consumers, got {:?}",
@@ -262,8 +256,8 @@ async fn key_shared_reliable_per_key_affinity() -> Result<()> {
     }
 
     let keys = vec![
-        "order", "payment", "shipping", "refund", "invoice",
-        "receipt", "delivery", "tracking", "return", "exchange",
+        "order", "payment", "shipping", "refund", "invoice", "receipt", "delivery", "tracking",
+        "return", "exchange",
     ];
     let msgs_per_key = 3;
     let total = keys.len() * msgs_per_key;
@@ -324,17 +318,17 @@ async fn key_shared_reliable_per_key_affinity() -> Result<()> {
     }
 
     // Assert distribution
-    let all_consumers: HashSet<&String> = key_to_consumer
-        .values()
-        .flat_map(|s| s.iter())
-        .collect();
+    let all_consumers: HashSet<&String> = key_to_consumer.values().flat_map(|s| s.iter()).collect();
     let mut per_consumer_count: HashMap<String, usize> = HashMap::new();
     for consumers in key_to_consumer.values() {
         for c in consumers {
             *per_consumer_count.entry(c.clone()).or_insert(0) += 1;
         }
     }
-    eprintln!("Reliable distribution: consumers={:?} key_map={:?}", per_consumer_count, key_to_consumer);
+    eprintln!(
+        "Reliable distribution: consumers={:?} key_map={:?}",
+        per_consumer_count, key_to_consumer
+    );
     assert!(
         all_consumers.len() >= 2,
         "messages should be distributed across multiple consumers, got {:?}",

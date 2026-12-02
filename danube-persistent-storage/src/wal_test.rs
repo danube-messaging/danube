@@ -290,7 +290,10 @@ mod tests {
         };
 
         let err = Wal::with_config(cfg).await;
-        assert!(err.is_err(), "invalid file-backed wal path should fail during startup");
+        assert!(
+            err.is_err(),
+            "invalid file-backed wal path should fail during startup"
+        );
 
         Ok(())
     }
@@ -489,10 +492,17 @@ mod tests {
 
         let err = wal.append(&make_message(0)).await;
         assert!(err.is_err(), "append should fail after shutdown");
-        assert_eq!(wal.current_offset(), 0, "failed append must not consume an offset");
+        assert_eq!(
+            wal.current_offset(),
+            0,
+            "failed append must not consume an offset"
+        );
 
         let (items, watermark) = wal.read_cached_since(0).await?;
-        assert!(items.is_empty(), "failed append must not leak into cache visibility");
+        assert!(
+            items.is_empty(),
+            "failed append must not leak into cache visibility"
+        );
         assert_eq!(watermark, 0);
 
         Ok(())
@@ -537,7 +547,11 @@ mod tests {
         wal.shutdown().await?;
 
         let wal = make_wal_with_dir(&dir, None).await?;
-        assert_eq!(wal.current_offset(), 3, "next offset must follow the last one on disk");
+        assert_eq!(
+            wal.current_offset(),
+            3,
+            "next offset must follow the last one on disk"
+        );
         assert_eq!(wal.append(&make_message(3)).await?, 3);
 
         let got = read_n(&wal, 0, 4).await?;
@@ -563,7 +577,9 @@ mod tests {
 
         // Simulate a crash in the middle of writing the next frame.
         let full = crate::frames::encode_frame(3, b"never-acked");
-        let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("wal.log"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("wal.log"))?;
         std::io::Write::write_all(&mut f, &full[..full.len() / 2])?;
         drop(f);
 
@@ -601,12 +617,19 @@ mod tests {
             assert_eq!(wal.append(&make_message(i)).await?, i);
         }
         wal.shutdown().await?;
-        assert!(std::fs::read_dir(&dir)?.count() > files_before, "rotation continued");
+        assert!(
+            std::fs::read_dir(&dir)?.count() > files_before,
+            "rotation continued"
+        );
 
         let wal = make_wal_with_dir(&dir, Some(1024)).await?;
         let got = read_n(&wal, 0, (2 * n) as usize).await?;
         let offs: Vec<u64> = got.iter().map(|(o, _)| *o).collect();
-        assert_eq!(offs, (0..2 * n).collect::<Vec<_>>(), "all offsets once, in order");
+        assert_eq!(
+            offs,
+            (0..2 * n).collect::<Vec<_>>(),
+            "all offsets once, in order"
+        );
         Ok(())
     }
 }

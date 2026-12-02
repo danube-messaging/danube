@@ -31,4 +31,3 @@ pub mod raft_proto {
 
 /// Re-export for backward compatibility.
 pub use proto::edge as edge_proto;
-

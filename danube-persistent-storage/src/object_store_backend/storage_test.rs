@@ -15,10 +15,7 @@ mod tests {
         Ok(())
     }
 
-    async fn get_object(
-        store: &ObjStore,
-        path: &str,
-    ) -> Result<Vec<u8>, PersistentStorageError> {
+    async fn get_object(store: &ObjStore, path: &str) -> Result<Vec<u8>, PersistentStorageError> {
         store.get_object(path).await
     }
 
@@ -47,7 +44,9 @@ mod tests {
         let test_data = b"hello world".to_vec();
         let path = "test/object.bin";
 
-        put_object(&store, path, &test_data).await.expect("put object");
+        put_object(&store, path, &test_data)
+            .await
+            .expect("put object");
         let retrieved = get_object(&store, path).await.expect("get object");
         assert_eq!(retrieved, test_data);
     }
@@ -77,7 +76,9 @@ mod tests {
         let test_data = b"prefixed data".to_vec();
         let path = "nested/path/object.bin";
 
-        put_object(&store, path, &test_data).await.expect("put object");
+        put_object(&store, path, &test_data)
+            .await
+            .expect("put object");
         let retrieved = get_object(&store, path).await.expect("get object");
         assert_eq!(retrieved, test_data);
     }
@@ -102,15 +103,15 @@ mod tests {
         let tmp = tempfile::tempdir().expect("temp dir");
         let root_path = tmp.path().to_string_lossy().to_string();
 
-        let store = ObjStore::new(BackendConfig::Filesystem {
-            root: root_path,
-        })
-        .expect("create fs store");
+        let store =
+            ObjStore::new(BackendConfig::Filesystem { root: root_path }).expect("create fs store");
 
         let test_data = b"filesystem test data".to_vec();
         let path = "fs-test/object.bin";
 
-        put_object(&store, path, &test_data).await.expect("put object");
+        put_object(&store, path, &test_data)
+            .await
+            .expect("put object");
         let retrieved = get_object(&store, path).await.expect("get object");
         assert_eq!(retrieved, test_data);
     }
@@ -238,7 +239,8 @@ mod tests {
         ];
 
         for (input, expected_root, expected_prefix) in cases {
-            let res = crate::object_store_backend::config::split_fs_root(input).expect("expected Ok");
+            let res =
+                crate::object_store_backend::config::split_fs_root(input).expect("expected Ok");
             assert_eq!(res.0, expected_root);
             assert_eq!(res.1, expected_prefix);
         }
@@ -275,7 +277,9 @@ mod tests {
         ];
 
         for path in paths {
-            put_object(&store, path, &test_data).await.expect("put object");
+            put_object(&store, path, &test_data)
+                .await
+                .expect("put object");
             let retrieved = get_object(&store, path).await.expect("get object");
             assert_eq!(retrieved, test_data, "Failed for path: {}", path);
         }

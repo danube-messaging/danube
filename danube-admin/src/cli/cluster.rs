@@ -85,7 +85,9 @@ enum ClusterCommands {
         clear_retention: bool,
     },
 
-    #[command(about = "Configure or inspect LoadManager placement strategy and automated rebalancing")]
+    #[command(
+        about = "Configure or inspect LoadManager placement strategy and automated rebalancing"
+    )]
     LoadManager {
         #[arg(long, help = "Placement strategy: fair, balanced, or weighted_load")]
         assignment_strategy: Option<String>,
@@ -93,7 +95,10 @@ enum ClusterCommands {
         load_report_interval_seconds: Option<u64>,
         #[arg(long, help = "Enable or disable automated rebalancing (true/false)")]
         rebalance: Option<bool>,
-        #[arg(long, help = "Rebalancing profile preset: conservative, balanced, or aggressive")]
+        #[arg(
+            long,
+            help = "Rebalancing profile preset: conservative, balanced, or aggressive"
+        )]
         profile: Option<String>,
         #[arg(long, help = "Override rebalance check interval in seconds")]
         check_interval_seconds: Option<u64>,
@@ -105,14 +110,21 @@ enum ClusterCommands {
         min_brokers: Option<u32>,
         #[arg(long, help = "Minimum topic age in seconds before eligible for move")]
         min_topic_age_seconds: Option<u64>,
-        #[arg(long, value_delimiter = ',', help = "Comma-separated topic patterns to exclude from moves")]
+        #[arg(
+            long,
+            value_delimiter = ',',
+            help = "Comma-separated topic patterns to exclude from moves"
+        )]
         blacklist_topics: Vec<String>,
         #[arg(
             long,
             help = "Seconds a broker may stay unresponsive before its topics move to other brokers (default 32)"
         )]
         failover_delay_seconds: Option<u64>,
-        #[arg(long, help = "Replace blacklist with --blacklist-topics (use with empty list to clear)")]
+        #[arg(
+            long,
+            help = "Replace blacklist with --blacklist-topics (use with empty list to clear)"
+        )]
         replace_blacklist: bool,
     },
 
@@ -144,7 +156,12 @@ enum NodeCommands {
         after_help = "Example:\n  danube cluster node add --node-addr http://new-broker:50051\n\nThe CLI connects to the new node's admin port to discover its node_id and raft_addr,\nthen tells the current leader (--endpoint) to add it as a learner."
     )]
     Add {
-        #[arg(long, required = true, value_name = "URL", help = "Admin endpoint of the new broker")]
+        #[arg(
+            long,
+            required = true,
+            value_name = "URL",
+            help = "Admin endpoint of the new broker"
+        )]
         node_addr: String,
     },
 
@@ -178,20 +195,38 @@ enum StorageCommands {
     },
     #[command(about = "Configure cluster storage mode to shared filesystem (NFS/EFS)")]
     SharedFs {
-        #[arg(long, required = true, help = "Shared filesystem durable segments root path")]
+        #[arg(
+            long,
+            required = true,
+            help = "Shared filesystem durable segments root path"
+        )]
         root: String,
-        #[arg(long, help = "Allow replacing active durable store when cloud-tiered topics exist")]
+        #[arg(
+            long,
+            help = "Allow replacing active durable store when cloud-tiered topics exist"
+        )]
         force: bool,
     },
     #[command(about = "Configure cluster storage mode to cloud object store (S3/GCS/Azblob)")]
     ObjectStore {
-        #[arg(long, required = true, help = "Backend: s3, gcs, azblob, or filesystem")]
+        #[arg(
+            long,
+            required = true,
+            help = "Backend: s3, gcs, azblob, or filesystem"
+        )]
         backend: String,
         #[arg(long, required = true, help = "Bucket/container URI or root path")]
         root: String,
-        #[arg(long = "option", value_name = "KEY=VALUE", help = "Additional backend options")]
+        #[arg(
+            long = "option",
+            value_name = "KEY=VALUE",
+            help = "Additional backend options"
+        )]
         options: Vec<String>,
-        #[arg(long, help = "Allow replacing active object store when cloud-tiered topics exist")]
+        #[arg(
+            long,
+            help = "Allow replacing active object store when cloud-tiered topics exist"
+        )]
         force: bool,
     },
 }
@@ -200,7 +235,12 @@ enum StorageCommands {
 enum WriteBufferCommands {
     #[command(about = "Enable or update Valkey warm write buffer")]
     Enable {
-        #[arg(long, required = true, value_delimiter = ',', help = "Comma-separated Valkey/Redis URLs")]
+        #[arg(
+            long,
+            required = true,
+            value_delimiter = ',',
+            help = "Comma-separated Valkey/Redis URLs"
+        )]
         endpoints: Vec<String>,
         #[arg(long, help = "Preset profile: ha or dev")]
         profile: Option<String>,
@@ -356,7 +396,10 @@ async fn handle_add_node(node_addr: String, conn: &Connection) -> Result<()> {
     })
     .await?;
 
-    println!("Adding node {} as learner via {}...", node_id, conn.endpoint);
+    println!(
+        "Adding node {} as learner via {}...",
+        node_id, conn.endpoint
+    );
     let resp = leader_client
         .add_node(AddNodeRequest {
             addr: raft_addr,
@@ -683,7 +726,10 @@ async fn handle_export_config(
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
-        println!("Exported cluster configuration ({}) to {}", resp.format, path);
+        println!(
+            "Exported cluster configuration ({}) to {}",
+            resp.format, path
+        );
     } else {
         print!("{}", resp.content);
     }
@@ -720,7 +766,10 @@ mod tests {
             "load_manager": { "assignment_strategy": "balanced" }
         });
         let wal = select_section(&doc, "storage", &["wal", "local_retention"]);
-        assert_eq!(wal, serde_json::json!({ "storage": { "wal": { "cache_capacity": 10 } } }));
+        assert_eq!(
+            wal,
+            serde_json::json!({ "storage": { "wal": { "cache_capacity": 10 } } })
+        );
         let lm = select_section(&doc, "load_manager", &[]);
         assert!(lm.get("auth").is_none());
         assert_eq!(lm["load_manager"]["assignment_strategy"], "balanced");
@@ -730,32 +779,54 @@ mod tests {
     #[test]
     fn parses_export_config_include_secrets() {
         let cli = TestCli::try_parse_from([
-            "danube", "cluster", "export-config", "--include-secrets", "--output", "r.yaml",
+            "danube",
+            "cluster",
+            "export-config",
+            "--include-secrets",
+            "--output",
+            "r.yaml",
         ])
         .expect("parse");
         let TestCmd::Cluster(c) = cli.cmd;
         assert!(matches!(
             c.command,
-            ClusterCommands::ExportConfig { include_secrets: true, .. }
+            ClusterCommands::ExportConfig {
+                include_secrets: true,
+                ..
+            }
         ));
     }
 
     #[test]
     fn parses_node_and_storage_subcommands() {
         let cli = TestCli::try_parse_from([
-            "danube", "cluster", "node", "add", "--node-addr", "http://n2:50051",
+            "danube",
+            "cluster",
+            "node",
+            "add",
+            "--node-addr",
+            "http://n2:50051",
         ])
         .expect("parse");
         let TestCmd::Cluster(c) = cli.cmd;
         assert!(matches!(
             c.command,
-            ClusterCommands::Node { action: NodeCommands::Add { .. } }
+            ClusterCommands::Node {
+                action: NodeCommands::Add { .. }
+            }
         ));
         for args in [
             vec!["danube", "cluster", "node", "promote", "--node-id", "7"],
             vec!["danube", "cluster", "node", "remove", "--node-id", "7"],
             vec!["danube", "cluster", "storage", "show"],
-            vec!["danube", "cluster", "write-buffer", "enable", "--endpoints", "redis://a,redis://b"],
+            vec![
+                "danube",
+                "cluster",
+                "write-buffer",
+                "enable",
+                "--endpoints",
+                "redis://a,redis://b",
+            ],
         ] {
             TestCli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
         }

@@ -1,6 +1,6 @@
 use crate::admin::DanubeAdminImpl;
-use crate::security::authz::{enforce_authorization, Permission, Resource};
 use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::admin_proto::{
     broker_admin_server::BrokerAdmin, ActivateBrokerRequest, ActivateBrokerResponse,
     BrokerListResponse, BrokerLoadInfo, BrokerLogEntry, BrokerResponse, ClusterBalanceRequest,
@@ -23,7 +23,13 @@ impl BrokerAdmin for DanubeAdminImpl {
         trace!("list brokers command");
 
         let security_context = get_security_context(&request)?;
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageBroker, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageBroker,
+            &self.resources.security,
+        )
+        .await?;
 
         let mut brokers_info = Vec::new();
 
@@ -55,7 +61,13 @@ impl BrokerAdmin for DanubeAdminImpl {
         trace!("get leader broker command");
 
         let security_context = get_security_context(&request)?;
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageBroker, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageBroker,
+            &self.resources.security,
+        )
+        .await?;
 
         let leader = if let Some(lead) = self.resources.cluster.get_cluster_leader() {
             lead.to_string()
@@ -75,7 +87,13 @@ impl BrokerAdmin for DanubeAdminImpl {
         trace!("get cluster namespaces command");
 
         let security_context = get_security_context(&request)?;
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageNamespace, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageNamespace,
+            &self.resources.security,
+        )
+        .await?;
 
         let namespaces = self.resources.cluster.get_namespaces().await;
 
@@ -96,7 +114,8 @@ impl BrokerAdmin for DanubeAdminImpl {
             &Resource::Broker(req.broker_id.clone()),
             Permission::ManageBroker,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
         if req.broker_id.is_empty() {
             return Err(tonic::Status::invalid_argument(
                 "broker_id must be provided to activate a broker",
@@ -146,7 +165,8 @@ impl BrokerAdmin for DanubeAdminImpl {
             &Resource::Broker(req.broker_id.clone()),
             Permission::ManageBroker,
             &self.resources.security,
-        ).await?;
+        )
+        .await?;
 
         // Preconditions: at least 2 brokers in cluster
         let brokers = self.resources.cluster.get_brokers().await;
@@ -206,7 +226,12 @@ impl BrokerAdmin for DanubeAdminImpl {
         let node_bound = self.broker_service.node_bound_topics(&topics).await;
         let warnings: Vec<String> = node_bound
             .iter()
-            .map(|t| format!("{}: stored messages stay on broker {} (local storage)", t, target_broker))
+            .map(|t| {
+                format!(
+                    "{}: stored messages stay on broker {} (local storage)",
+                    t, target_broker
+                )
+            })
             .collect();
         if !node_bound.is_empty() && !req.dry_run && !req.force {
             return Err(tonic::Status::failed_precondition(format!(
@@ -320,17 +345,26 @@ impl BrokerAdmin for DanubeAdminImpl {
         trace!("get cluster balance command");
 
         let security_context = get_security_context(&request)?;
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageCluster, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
 
-        let cluster = self.cluster.as_ref()
-            .ok_or_else(|| tonic::Status::unimplemented(
-                "cluster balance not available in standalone/edge mode"
-            ))?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            tonic::Status::unimplemented("cluster balance not available in standalone/edge mode")
+        })?;
 
         // Calculate current imbalance metrics
-        let metrics = cluster.load_manager.calculate_imbalance().await.map_err(|e| {
-            tonic::Status::internal(format!("Failed to calculate imbalance: {}", e))
-        })?;
+        let metrics = cluster
+            .load_manager
+            .calculate_imbalance()
+            .await
+            .map_err(|e| {
+                tonic::Status::internal(format!("Failed to calculate imbalance: {}", e))
+            })?;
 
         // Get broker rankings for detailed information
         let rankings = cluster.load_manager.get_rankings().await;
@@ -381,12 +415,17 @@ impl BrokerAdmin for DanubeAdminImpl {
         let security_context = get_security_context(&request)?;
         let req = request.into_inner();
 
-        enforce_authorization(&security_context, &Resource::Cluster, Permission::ManageCluster, &self.resources.security).await?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
 
-        let cluster = self.cluster.as_ref()
-            .ok_or_else(|| tonic::Status::unimplemented(
-                "rebalancing not available in standalone/edge mode"
-            ))?;
+        let cluster = self.cluster.as_ref().ok_or_else(|| {
+            tonic::Status::unimplemented("rebalancing not available in standalone/edge mode")
+        })?;
 
         info!(
             dry_run = req.dry_run,
@@ -415,17 +454,30 @@ impl BrokerAdmin for DanubeAdminImpl {
             .node_bound_topics(&cluster_topics)
             .await
             .into_iter()
-            .filter(|t| !cluster.load_manager.is_topic_blacklisted(t, &config.blacklist_topics))
+            .filter(|t| {
+                !cluster
+                    .load_manager
+                    .is_topic_blacklisted(t, &config.blacklist_topics)
+            })
             .collect();
         let warnings: Vec<String> = node_bound
             .iter()
-            .map(|t| format!("{}: stored messages stay on its broker if it moves (local storage)", t))
+            .map(|t| {
+                format!(
+                    "{}: stored messages stay on its broker if it moves (local storage)",
+                    t
+                )
+            })
             .collect();
 
         // Calculate imbalance
-        let metrics = cluster.load_manager.calculate_imbalance().await.map_err(|e| {
-            tonic::Status::internal(format!("Failed to calculate imbalance: {}", e))
-        })?;
+        let metrics = cluster
+            .load_manager
+            .calculate_imbalance()
+            .await
+            .map_err(|e| {
+                tonic::Status::internal(format!("Failed to calculate imbalance: {}", e))
+            })?;
 
         // Check if rebalancing is needed based on CV threshold
         // Note: For manual triggers via CLI, we do NOT check config.enabled
@@ -621,10 +673,26 @@ impl BrokerAdmin for DanubeAdminImpl {
 
         let req = request.into_inner();
         let (entries, total_buffered) = crate::log_ring::LogRingHandle::global().query(
-            if req.level.is_empty() { None } else { Some(req.level.as_str()) },
-            if req.target.is_empty() { None } else { Some(req.target.as_str()) },
-            if req.contains.is_empty() { None } else { Some(req.contains.as_str()) },
-            if req.since_ms == 0 { None } else { Some(req.since_ms) },
+            if req.level.is_empty() {
+                None
+            } else {
+                Some(req.level.as_str())
+            },
+            if req.target.is_empty() {
+                None
+            } else {
+                Some(req.target.as_str())
+            },
+            if req.contains.is_empty() {
+                None
+            } else {
+                Some(req.contains.as_str())
+            },
+            if req.since_ms == 0 {
+                None
+            } else {
+                Some(req.since_ms)
+            },
             req.limit as usize,
         );
 

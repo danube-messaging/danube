@@ -134,7 +134,8 @@ mod tests {
             ]
         }"#;
 
-        let schema_compact = r#"{"type":"record","name":"User","fields":[{"name":"id","type":"int"}]}"#;
+        let schema_compact =
+            r#"{"type":"record","name":"User","fields":[{"name":"id","type":"int"}]}"#;
 
         let fp1 = AvroHandler::compute_fingerprint(schema_pretty);
         let fp2 = AvroHandler::compute_fingerprint(schema_compact);

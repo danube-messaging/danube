@@ -11,7 +11,7 @@ use crate::topic::TopicStore;
 use danube_core::message::{MessageID, StreamMessage};
 use danube_core::storage::PersistentStorage;
 use danube_persistent_storage::wal::{Wal, WalConfig};
-use danube_persistent_storage::{WalStorage, TieredStorage};
+use danube_persistent_storage::{TieredStorage, WalStorage};
 
 /// Helper to create a test TopicStore backed by an in-memory WAL
 async fn create_test_store(topic_name: &str) -> Arc<TopicStore> {
@@ -44,7 +44,7 @@ fn make_test_message(topic_name: &str, offset: u64) -> StreamMessage {
         attributes: Default::default(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 

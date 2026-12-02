@@ -7,12 +7,12 @@ pub enum AssignmentStrategy {
     /// Fair distribution - simple topic count only (simplest, most predictable)
     /// Best for: Development, testing, predictable placement
     Fair,
-    
+
     /// Balanced multi-factor scoring (RECOMMENDED, default)
     /// Formula: (weighted_topic_load × 0.3) + (CPU × 0.35) + (Memory × 0.35)
     /// Best for: General purpose, mixed workloads, production clusters
     Balanced,
-    
+
     /// Adaptive weighted load - smart bottleneck detection
     /// Automatically prioritizes the resource under most pressure
     /// Best for: Variable workloads, auto-optimization, advanced users

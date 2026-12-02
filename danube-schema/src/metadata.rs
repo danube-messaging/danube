@@ -286,12 +286,8 @@ mod tests {
             "First".to_string(),
         );
 
-        let mut metadata = SchemaMetadata::new(
-            100,
-            "numbers".to_string(),
-            version1,
-            "user1".to_string(),
-        );
+        let mut metadata =
+            SchemaMetadata::new(100, "numbers".to_string(), version1, "user1".to_string());
 
         let version2 = SchemaVersion::new(
             2,

@@ -85,12 +85,7 @@ impl SharedDispatcher {
         control_rx: mpsc::Receiver<DispatcherCommand>,
         ready_tx: watch::Sender<bool>,
     ) {
-        reliable::start(
-            engine,
-            replicator,
-            control_rx,
-            ready_tx,
-        );
+        reliable::start(engine, replicator, control_rx, ready_tx);
     }
 }
 

@@ -34,7 +34,10 @@ pub(crate) fn marker_from_broker(marker: &Value) -> Option<u64> {
 /// Markers written by 0.17.1 rebalances have no `ready` field: treated as not ready.
 pub(crate) fn marker_is_pending_move(marker: &Value) -> bool {
     matches!(marker_reason(marker), Some("unload") | Some("rebalance"))
-        && !marker.get("ready").and_then(|v| v.as_bool()).unwrap_or(false)
+        && !marker
+            .get("ready")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
 }
 
 #[derive(Debug, Clone)]
@@ -99,7 +102,11 @@ impl ClusterResources {
     /// The current `/cluster/unassigned` marker of a topic, if any.
     pub(crate) async fn get_unassigned_marker(&self, topic_name: &str) -> Option<Value> {
         let path = join_path(&[BASE_UNASSIGNED_PATH, topic_name]);
-        self.store.get(&path, MetaOptions::None).await.ok().flatten()
+        self.store
+            .get(&path, MetaOptions::None)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Flip this broker's pending unload or rebalance marker to `ready: true`, keeping its
@@ -126,7 +133,10 @@ impl ClusterResources {
         if let Some(obj) = ready.as_object_mut() {
             obj.insert("ready".to_string(), Value::Bool(true));
         }
-        Ok(self.store.compare_and_swap(&path, Some(current), ready).await?)
+        Ok(self
+            .store
+            .compare_and_swap(&path, Some(current), ready)
+            .await?)
     }
 
     /// Record an explicit deletion of a topic, addressed to its owning broker.
@@ -151,7 +161,11 @@ impl ClusterResources {
     /// The delete marker of a topic, if a deletion is in progress.
     pub(crate) async fn get_deleting_marker(&self, topic_name: &str) -> Option<Value> {
         let path = join_path(&[BASE_DELETING_PATH, topic_name]);
-        self.store.get(&path, MetaOptions::None).await.ok().flatten()
+        self.store
+            .get(&path, MetaOptions::None)
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Remove the delete marker once the deletion has finished.
@@ -398,7 +412,10 @@ fn namespaces_from_paths(paths: &[String]) -> Vec<String> {
     namespaces
 }
 
-pub(crate) fn match_broker_for_topic_path<'a>(path: &'a str, normalized_topic: &str) -> Option<&'a str> {
+pub(crate) fn match_broker_for_topic_path<'a>(
+    path: &'a str,
+    normalized_topic: &str,
+) -> Option<&'a str> {
     let prefix = path.strip_suffix(normalized_topic)?;
     let parts: Vec<&str> = prefix.split('/').collect();
     if parts.len() == 4 && parts[1] == "cluster" && parts[2] == "brokers" && !parts[3].is_empty() {
@@ -460,7 +477,10 @@ mod marker_tests {
         let m = c.get_unassigned_marker("/default/t").await.unwrap();
         assert_eq!(marker_from_broker(&m), Some(1));
         assert!(marker_is_pending_move(&m));
-        assert!(m.get("id").and_then(|v| v.as_str()).is_some(), "markers carry an id");
+        assert!(
+            m.get("id").and_then(|v| v.as_str()).is_some(),
+            "markers carry an id"
+        );
     }
 
     /// Marking ready keeps reason, target and id, and only works for the broker that
@@ -475,7 +495,10 @@ mod marker_tests {
         });
         c.create(&path, marker).await.unwrap();
 
-        assert!(!c.mark_topic_unload_ready("/default/r", 9).await.unwrap(), "not this broker's move");
+        assert!(
+            !c.mark_topic_unload_ready("/default/r", 9).await.unwrap(),
+            "not this broker's move"
+        );
         assert!(c.mark_topic_unload_ready("/default/r", 1).await.unwrap());
         let m = c.get_unassigned_marker("/default/r").await.unwrap();
         assert_eq!(m["reason"], "rebalance");

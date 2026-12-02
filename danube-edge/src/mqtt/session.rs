@@ -164,16 +164,13 @@ pub async fn run_session(
                         for prop in &publish.properties {
                             match prop {
                                 mqtt_frame::Property::ContentType(v) => {
-                                    attributes
-                                        .insert("mqtt.content_type".to_string(), v.clone());
+                                    attributes.insert("mqtt.content_type".to_string(), v.clone());
                                 }
                                 mqtt_frame::Property::ResponseTopic(v) => {
-                                    attributes
-                                        .insert("mqtt.response_topic".to_string(), v.clone());
+                                    attributes.insert("mqtt.response_topic".to_string(), v.clone());
                                 }
                                 mqtt_frame::Property::UserProperty(k, v) => {
-                                    attributes
-                                        .insert(format!("mqtt.user.{}", k), v.clone());
+                                    attributes.insert(format!("mqtt.user.{}", k), v.clone());
                                 }
                                 _ => {} // Other properties are metadata, not user attributes
                             }
@@ -187,7 +184,10 @@ pub async fn run_session(
                         );
 
                         // Ingest (batched)
-                        match ingester.ingest(&match_result.danube_topic, stream_msg).await {
+                        match ingester
+                            .ingest(&match_result.danube_topic, stream_msg)
+                            .await
+                        {
                             Ok(()) => {
                                 // Success — fall through to send PUBACK
                             }
@@ -241,13 +241,12 @@ pub async fn run_session(
                     if let Some(pid) = packet_id {
                         // For MQTT v5 validation failures, set reason_code 0x99
                         // (Payload format invalid). For v3.1.1 or success, None.
-                        let reason_code = if validation_failed
-                            && protocol_level == ProtocolLevel::V5
-                        {
-                            Some(0x99) // Payload format invalid
-                        } else {
-                            None // Success (or v3.1.1 accept-but-drop)
-                        };
+                        let reason_code =
+                            if validation_failed && protocol_level == ProtocolLevel::V5 {
+                                Some(0x99) // Payload format invalid
+                            } else {
+                                None // Success (or v3.1.1 accept-but-drop)
+                            };
 
                         if let Err(e) = framed
                             .send(MqttPacket::PubAck(PubAck {

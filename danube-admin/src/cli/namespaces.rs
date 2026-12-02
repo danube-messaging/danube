@@ -139,7 +139,7 @@ pub async fn handle(cmd: Namespaces) -> Result<()> {
             let response = client.list_namespace_topics(request).await?;
 
             let topics: Vec<String> = response.topics.into_iter().map(|t| t.name).collect();
-            
+
             if matches!(output.as_deref(), Some("json")) {
                 println!("{}", serde_json::to_string_pretty(&topics)?);
             } else {
@@ -155,7 +155,7 @@ pub async fn handle(cmd: Namespaces) -> Result<()> {
             let response = client.get_namespace_policies(request).await?;
 
             let policy = response.policies;
-            
+
             if matches!(output.as_deref(), Some("json")) {
                 // already a JSON string from server; pretty print if valid JSON
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&policy) {

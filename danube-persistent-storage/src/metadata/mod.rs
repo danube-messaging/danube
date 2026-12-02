@@ -1,6 +1,6 @@
-mod storage_metadata;
-mod segment_catalog;
 mod mobility_state;
+mod segment_catalog;
+mod storage_metadata;
 
 pub use mobility_state::MobilityState;
 pub use segment_catalog::SegmentCatalog;

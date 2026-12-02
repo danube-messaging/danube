@@ -110,7 +110,10 @@ async fn test_authorize_anonymous() {
     )
     .await;
 
-    assert!(result.is_ok(), "Anonymous (auth disabled) should be allowed");
+    assert!(
+        result.is_ok(),
+        "Anonymous (auth disabled) should be allowed"
+    );
 }
 
 /// Tests the "Default Deny" behavior of the authorization engine.

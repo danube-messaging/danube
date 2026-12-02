@@ -74,12 +74,16 @@ fn json_payload_roundtrip() {
     assert_eq!(batch.num_columns(), 6);
 
     // Verify metadata columns
-    let offsets = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
+    let offsets = batch
+        .column(0)
+        .as_primitive::<arrow_array::types::Int64Type>();
     assert_eq!(offsets.value(0), 0);
     assert_eq!(offsets.value(1), 1);
 
     // Verify payload columns
-    let temps = batch.column(4).as_primitive::<arrow_array::types::Float64Type>();
+    let temps = batch
+        .column(4)
+        .as_primitive::<arrow_array::types::Float64Type>();
     assert!((temps.value(0) - 23.5).abs() < 1e-10);
     assert!((temps.value(1) - 19.8).abs() < 1e-10);
 
@@ -120,14 +124,26 @@ fn avro_payload_roundtrip() {
 
     // Encode two messages as Avro binary
     let record1 = apache_avro::types::Value::Record(vec![
-        ("sensor_id".into(), apache_avro::types::Value::String("sensor-A".into())),
-        ("temperature".into(), apache_avro::types::Value::Double(22.5)),
+        (
+            "sensor_id".into(),
+            apache_avro::types::Value::String("sensor-A".into()),
+        ),
+        (
+            "temperature".into(),
+            apache_avro::types::Value::Double(22.5),
+        ),
         ("count".into(), apache_avro::types::Value::Long(42)),
         ("active".into(), apache_avro::types::Value::Boolean(true)),
     ]);
     let record2 = apache_avro::types::Value::Record(vec![
-        ("sensor_id".into(), apache_avro::types::Value::String("sensor-B".into())),
-        ("temperature".into(), apache_avro::types::Value::Double(-3.1)),
+        (
+            "sensor_id".into(),
+            apache_avro::types::Value::String("sensor-B".into()),
+        ),
+        (
+            "temperature".into(),
+            apache_avro::types::Value::Double(-3.1),
+        ),
         ("count".into(), apache_avro::types::Value::Long(0)),
         ("active".into(), apache_avro::types::Value::Boolean(false)),
     ]);
@@ -137,7 +153,10 @@ fn avro_payload_roundtrip() {
 
     // Decode payload columns to discover arrow-avro's inferred schema
     let payload_batch = decode_avro_payloads(
-        &[test_decoded_message(0, &payload1), test_decoded_message(1, &payload2)],
+        &[
+            test_decoded_message(0, &payload1),
+            test_decoded_message(1, &payload2),
+        ],
         avro_schema_str,
         1,
     )
@@ -161,7 +180,9 @@ fn avro_payload_roundtrip() {
     let batch = messages_to_registry_batch(
         &[msg1, msg2],
         &full_schema,
-        &PayloadFormat::Avro { schema_json: avro_schema_str.to_string() },
+        &PayloadFormat::Avro {
+            schema_json: avro_schema_str.to_string(),
+        },
         1,
     )
     .unwrap();
@@ -170,7 +191,9 @@ fn avro_payload_roundtrip() {
     assert_eq!(batch.num_columns(), 8);
 
     // Verify metadata columns
-    let offsets = batch.column(0).as_primitive::<arrow_array::types::Int64Type>();
+    let offsets = batch
+        .column(0)
+        .as_primitive::<arrow_array::types::Int64Type>();
     assert_eq!(offsets.value(0), 0);
     assert_eq!(offsets.value(1), 1);
 
@@ -183,12 +206,16 @@ fn avro_payload_roundtrip() {
     assert_eq!(sensor_ids.value(1), "sensor-B");
 
     let temp_col = schema_ref.index_of("temperature").unwrap();
-    let temps = batch.column(temp_col).as_primitive::<arrow_array::types::Float64Type>();
+    let temps = batch
+        .column(temp_col)
+        .as_primitive::<arrow_array::types::Float64Type>();
     assert!((temps.value(0) - 22.5).abs() < 1e-10);
     assert!((temps.value(1) - (-3.1)).abs() < 1e-10);
 
     let count_col = schema_ref.index_of("count").unwrap();
-    let counts = batch.column(count_col).as_primitive::<arrow_array::types::Int64Type>();
+    let counts = batch
+        .column(count_col)
+        .as_primitive::<arrow_array::types::Int64Type>();
     assert_eq!(counts.value(0), 42);
     assert_eq!(counts.value(1), 0);
 

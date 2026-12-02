@@ -306,7 +306,6 @@ async fn allocate_monotonic_id_increments_independently() {
     assert_eq!(other2, 2);
 }
 
-
 /// **What**: `compare_and_swap` only writes when the current value matches.
 ///
 /// **Why**: Topic move markers are claimed with compare-and-swap so two brokers, or a
@@ -321,9 +320,15 @@ async fn compare_and_swap_writes_only_on_match() {
     let store = &node.store;
     let key = "/cluster/unassigned/default/cas";
 
-    assert!(store.compare_and_swap(key, None, json!({"v": 1})).await.unwrap());
+    assert!(store
+        .compare_and_swap(key, None, json!({"v": 1}))
+        .await
+        .unwrap());
     assert!(
-        !store.compare_and_swap(key, None, json!({"v": 2})).await.unwrap(),
+        !store
+            .compare_and_swap(key, None, json!({"v": 2}))
+            .await
+            .unwrap(),
         "create-if-absent must fail when the key exists"
     );
     assert!(store

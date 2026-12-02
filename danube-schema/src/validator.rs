@@ -27,8 +27,12 @@ pub trait PayloadValidator: Send + Sync + fmt::Debug {
 pub struct BytesValidator;
 
 impl PayloadValidator for BytesValidator {
-    fn validate(&self, _payload: &[u8]) -> Result<()> { Ok(()) }
-    fn schema_type(&self) -> &str { "bytes" }
+    fn validate(&self, _payload: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    fn schema_type(&self) -> &str {
+        "bytes"
+    }
 }
 
 /// String validator (UTF-8 validation)
@@ -40,7 +44,9 @@ impl PayloadValidator for StringValidator {
         std::str::from_utf8(payload).map_err(|e| anyhow!("Invalid UTF-8 string: {}", e))?;
         Ok(())
     }
-    fn schema_type(&self) -> &str { "string" }
+    fn schema_type(&self) -> &str {
+        "string"
+    }
 }
 
 /// Number validator (validates numeric data - int, long, float, double)
@@ -51,10 +57,15 @@ impl PayloadValidator for NumberValidator {
     fn validate(&self, data: &[u8]) -> Result<()> {
         match data.len() {
             4 | 8 => Ok(()),
-            _ => Err(anyhow!("Invalid number: expected 4 or 8 bytes, got {}", data.len())),
+            _ => Err(anyhow!(
+                "Invalid number: expected 4 or 8 bytes, got {}",
+                data.len()
+            )),
         }
     }
-    fn schema_type(&self) -> &str { "number" }
+    fn schema_type(&self) -> &str {
+        "number"
+    }
 }
 
 /// Factory for creating validators from schema definitions
@@ -75,7 +86,8 @@ impl ValidatorFactory {
                 Ok(Box::new(validator))
             }
             SchemaDefinition::Protobuf(proto) => {
-                let validator = ProtobufValidator::new(proto.raw_proto.clone(), proto.message_name.clone())?;
+                let validator =
+                    ProtobufValidator::new(proto.raw_proto.clone(), proto.message_name.clone())?;
                 Ok(Box::new(validator))
             }
         }
@@ -111,13 +123,15 @@ mod tests {
         assert_eq!(validator.schema_type(), "string");
 
         let json_def = SchemaDefinition::JsonSchema(JsonSchemaDefinition::new(
-            r#"{"type": "string"}"#.to_string(), "fp".to_string(),
+            r#"{"type": "string"}"#.to_string(),
+            "fp".to_string(),
         ));
         let validator = ValidatorFactory::create(&json_def).unwrap();
         assert_eq!(validator.schema_type(), "json_schema");
 
         let avro_def = SchemaDefinition::Avro(AvroSchema::new(
-            r#"{"type": "string"}"#.to_string(), "fp".to_string(),
+            r#"{"type": "string"}"#.to_string(),
+            "fp".to_string(),
         ));
         let validator = ValidatorFactory::create(&avro_def).unwrap();
         assert_eq!(validator.schema_type(), "avro");

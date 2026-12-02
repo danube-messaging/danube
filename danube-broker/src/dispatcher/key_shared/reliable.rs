@@ -45,7 +45,6 @@ use super::super::subscription_engine::SubscriptionEngine;
 use super::consumer_state::KeySharedConsumerState;
 use super::in_flight_window::InFlightWindow;
 
-
 /// Number of consecutive inactive heartbeat ticks before auto-evicting a consumer.
 /// At 500ms heartbeat interval, 6 ticks = 3 seconds grace period.
 const INACTIVE_EVICTION_TICKS: u32 = 6;
@@ -130,7 +129,8 @@ async fn handle_command(
         DispatcherCommand::AddConsumerKeyShared(c, filters) => {
             trace!(consumer_id = %c.consumer_id, filters = ?filters, total = state.consumers.len() + 1, "key-shared consumer added");
             state.add_consumer(c, filters);
-            if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset()) {
+            if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset())
+            {
                 handle_poll_and_dispatch(state, engine, window).await;
             }
         }
@@ -138,7 +138,8 @@ async fn handle_command(
             // Fallback: add without filters (accepts all keys)
             trace!(consumer_id = %c.consumer_id, total = state.consumers.len() + 1, "key-shared consumer added (no filters)");
             state.add_consumer(c, Vec::new());
-            if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset()) {
+            if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset())
+            {
                 handle_poll_and_dispatch(state, engine, window).await;
             }
         }
@@ -168,7 +169,8 @@ async fn handle_command(
         }
         DispatcherCommand::MessageAcked(ack_msg) => {
             handle_ack(state, engine, ack_msg, window).await;
-            if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset()) {
+            if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset())
+            {
                 handle_poll_and_dispatch(state, engine, window).await;
             }
         }

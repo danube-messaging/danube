@@ -20,9 +20,8 @@ use tracing::{debug, error, info, warn};
 
 use danube_core::edge_proto::edge_replicator_service_server::EdgeReplicatorService;
 use danube_core::edge_proto::{
-    EdgeChange, EdgeChangeType, EdgeHeartbeatRequest, EdgeHeartbeatResponse,
-    RegisterEdgeRequest, RegisterEdgeResponse, ReplicateAck, ReplicateBatch,
-    ResolvedSchema, TopicRegistrationResult,
+    EdgeChange, EdgeChangeType, EdgeHeartbeatRequest, EdgeHeartbeatResponse, RegisterEdgeRequest,
+    RegisterEdgeResponse, ReplicateAck, ReplicateBatch, ResolvedSchema, TopicRegistrationResult,
 };
 use danube_core::message::StreamMessage;
 use danube_core::proto::DispatchStrategy as ProtoDispatchStrategy;
@@ -218,9 +217,7 @@ impl EdgeReplicatorService for EdgeReplicatorServiceImpl {
                     schema_subject: decl.schema_subject.clone(),
                     schema_id: resolved_schema.as_ref().map(|s| s.schema_id),
                     schema_version: resolved_schema.as_ref().map(|s| s.schema_version),
-                    schema_fingerprint: resolved_schema
-                        .as_ref()
-                        .map(|s| s.fingerprint.clone()),
+                    schema_fingerprint: resolved_schema.as_ref().map(|s| s.fingerprint.clone()),
                 },
             );
 

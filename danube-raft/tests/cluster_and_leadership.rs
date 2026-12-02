@@ -220,14 +220,10 @@ async fn node_restart_recovers_state_from_redb_log() {
         .get("/topics/shipments", MetaOptions::None)
         .await
         .unwrap();
-    assert_eq!(
-        val_shipments,
-        Some(serde_json::json!({"partitions": 1}))
-    );
+    assert_eq!(val_shipments, Some(serde_json::json!({"partitions": 1})));
 
     node2.shutdown().await.expect("shutdown node2");
 }
-
 
 /// **What**: Restart a node after enough writes that openraft built a snapshot and
 /// purged the log entries it covers (danube-messaging/danube#252).
@@ -275,7 +271,11 @@ async fn node_restart_after_log_compaction_recovers_state() {
     for i in 0..KEYS {
         node1
             .store
-            .put(&format!("/topics/t{i}"), serde_json::json!({ "i": i }), MetaOptions::None)
+            .put(
+                &format!("/topics/t{i}"),
+                serde_json::json!({ "i": i }),
+                MetaOptions::None,
+            )
             .await
             .unwrap();
     }
@@ -306,7 +306,11 @@ async fn node_restart_after_log_compaction_recovers_state() {
         .bootstrap_cluster(&addr2.to_string(), &[])
         .await
         .expect("bootstrap restarted node");
-    assert!(matches!(res, danube_raft::BootstrapResult::Restart), "got {:?}", res);
+    assert!(
+        matches!(res, danube_raft::BootstrapResult::Restart),
+        "got {:?}",
+        res
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     // 4. Every key is back: the first ones come from the snapshot, the rest from the log.
@@ -316,12 +320,19 @@ async fn node_restart_after_log_compaction_recovers_state() {
             .get(&format!("/topics/t{i}"), MetaOptions::None)
             .await
             .unwrap();
-        assert_eq!(v, Some(serde_json::json!({ "i": i })), "key t{i} should be restored");
+        assert_eq!(
+            v,
+            Some(serde_json::json!({ "i": i })),
+            "key t{i} should be restored"
+        );
     }
     let children = node2.store.get_childrens("/topics").await.unwrap();
     assert_eq!(children.len(), KEYS, "all keys restored");
 
-    assert_eq!(node2.store.allocate_monotonic_id("schemas").await.unwrap(), 2);
+    assert_eq!(
+        node2.store.allocate_monotonic_id("schemas").await.unwrap(),
+        2
+    );
     node2
         .store
         .put("/topics/after", serde_json::json!(1), MetaOptions::None)

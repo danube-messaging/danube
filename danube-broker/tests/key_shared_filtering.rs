@@ -295,7 +295,11 @@ async fn key_shared_filter_glob_reliable() -> Result<()> {
         .unwrap_or_default();
     assert_eq!(eu_msgs.len(), 2 * msgs_per_key); // eu-west + eu-east
     for msg in &eu_msgs {
-        assert!(msg.starts_with("eu-"), "EU consumer got non-EU message: {}", msg);
+        assert!(
+            msg.starts_with("eu-"),
+            "EU consumer got non-EU message: {}",
+            msg
+        );
     }
 
     // US consumer should only get us-* messages
@@ -305,7 +309,11 @@ async fn key_shared_filter_glob_reliable() -> Result<()> {
         .unwrap_or_default();
     assert_eq!(us_msgs.len(), 2 * msgs_per_key); // us-west + us-east
     for msg in &us_msgs {
-        assert!(msg.starts_with("us-"), "US consumer got non-US message: {}", msg);
+        assert!(
+            msg.starts_with("us-"),
+            "US consumer got non-US message: {}",
+            msg
+        );
     }
 
     Ok(())

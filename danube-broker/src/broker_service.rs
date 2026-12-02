@@ -1,5 +1,5 @@
-use crate::cli::up::BrokerMode;
 use crate::broker_metrics::CLIENT_REDIRECTS_TOTAL;
+use crate::cli::up::BrokerMode;
 use crate::danube_service::metrics_collector::MetricsCollector;
 use anyhow::{anyhow, Result};
 use danube_core::message::StreamMessage;
@@ -489,7 +489,10 @@ impl BrokerService {
         // Standalone / edge: every topic in metadata is ours, even if it is not
         // loaded yet (e.g. after a restart). It is loaded on producer/consumer create.
         if matches!(self.mode, BrokerMode::Standalone | BrokerMode::Edge)
-            && self.topic_cluster.exists_topic_in_namespace(topic_name).await
+            && self
+                .topic_cluster
+                .exists_topic_in_namespace(topic_name)
+                .await
         {
             return Some((true, String::new(), String::new()));
         }
@@ -696,7 +699,13 @@ impl BrokerService {
         extension_ms: u64,
     ) -> Result<bool> {
         self.topic_registry
-            .report_progress_async(topic_name, subscription_name, offset, checkpoint, extension_ms)
+            .report_progress_async(
+                topic_name,
+                subscription_name,
+                offset,
+                checkpoint,
+                extension_ms,
+            )
             .await
     }
 

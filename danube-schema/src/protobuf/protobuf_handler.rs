@@ -10,7 +10,11 @@ impl ProtobufHandler {
             .map_err(|e| anyhow!("Invalid UTF-8 in Protobuf schema: {}", e))?
             .to_string();
         let fingerprint = Self::compute_fingerprint(&raw_proto);
-        Ok(ProtobufDefinition::new(raw_proto, message_name, fingerprint))
+        Ok(ProtobufDefinition::new(
+            raw_proto,
+            message_name,
+            fingerprint,
+        ))
     }
 
     pub fn compute_fingerprint(raw_proto: &str) -> String {
@@ -21,10 +25,14 @@ impl ProtobufHandler {
     }
 
     #[allow(dead_code)]
-    pub fn validate(_raw_proto: &str) -> Result<()> { Ok(()) }
+    pub fn validate(_raw_proto: &str) -> Result<()> {
+        Ok(())
+    }
 
     #[allow(dead_code)]
-    pub fn extract_message_names(_raw_proto: &str) -> Result<Vec<String>> { Ok(Vec::new()) }
+    pub fn extract_message_names(_raw_proto: &str) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
 }
 
 #[cfg(test)]

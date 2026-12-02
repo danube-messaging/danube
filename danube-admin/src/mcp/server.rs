@@ -1066,8 +1066,7 @@ impl DanubeMcpServer {
         &self,
         Parameters(params): Parameters<tools::metrics::BrokerMetricsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let output =
-            tools::metrics::get_broker_metrics(&self.metrics, &self.client, params).await;
+        let output = tools::metrics::get_broker_metrics(&self.metrics, &self.client, params).await;
         Ok(Self::tool_result(output))
     }
 
@@ -1085,8 +1084,7 @@ impl DanubeMcpServer {
         &self,
         Parameters(params): Parameters<tools::metrics::TopicMetricsParams>,
     ) -> Result<CallToolResult, McpError> {
-        let output =
-            tools::metrics::get_topic_metrics(&self.metrics, &self.client, params).await;
+        let output = tools::metrics::get_topic_metrics(&self.metrics, &self.client, params).await;
         Ok(Self::tool_result(output))
     }
 

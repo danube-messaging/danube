@@ -177,13 +177,17 @@ pub async fn cluster_balance(State(state): State<Arc<AppState>>) -> impl IntoRes
     let req = danube_core::admin_proto::ClusterBalanceRequest {};
     match leader_client.get_cluster_balance(req).await {
         Ok(res) => {
-            let brokers = res.brokers.into_iter().map(|b| BrokerLoadInfo {
-                broker_id: b.broker_id.to_string(),
-                load: b.load,
-                topic_count: b.topic_count,
-                is_overloaded: b.is_overloaded,
-                is_underloaded: b.is_underloaded,
-            }).collect();
+            let brokers = res
+                .brokers
+                .into_iter()
+                .map(|b| BrokerLoadInfo {
+                    broker_id: b.broker_id.to_string(),
+                    load: b.load,
+                    topic_count: b.topic_count,
+                    is_overloaded: b.is_overloaded,
+                    is_underloaded: b.is_underloaded,
+                })
+                .collect();
             let info = ClusterBalanceInfo {
                 coefficient_of_variation: res.coefficient_of_variation,
                 mean_load: res.mean_load,
@@ -196,14 +200,13 @@ pub async fn cluster_balance(State(state): State<Arc<AppState>>) -> impl IntoRes
             };
             Json(info).into_response()
         }
-        Err(e) => {
-            (
-                axum::http::StatusCode::BAD_GATEWAY,
-                Json(serde_json::json!({
-                    "error": e.to_string()
-                }))
-            ).into_response()
-        }
+        Err(e) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({
+                "error": e.to_string()
+            })),
+        )
+            .into_response(),
     }
 }
 
@@ -242,31 +245,35 @@ pub async fn cluster_rebalance(
     };
     match leader_client.trigger_rebalance(request).await {
         Ok(res) => {
-            let proposed_moves = res.proposed_moves.into_iter().map(|m| ProposedMoveDto {
-                topic_name: m.topic_name,
-                from_broker: m.from_broker.to_string(),
-                to_broker: m.to_broker.to_string(),
-                estimated_load: m.estimated_load,
-                reason: m.reason,
-            }).collect();
+            let proposed_moves = res
+                .proposed_moves
+                .into_iter()
+                .map(|m| ProposedMoveDto {
+                    topic_name: m.topic_name,
+                    from_broker: m.from_broker.to_string(),
+                    to_broker: m.to_broker.to_string(),
+                    estimated_load: m.estimated_load,
+                    reason: m.reason,
+                })
+                .collect();
             Json(RebalanceResponseDto {
                 success: res.success,
                 moves_executed: res.moves_executed,
                 proposed_moves,
                 error_message: res.error_message,
-            }).into_response()
-          }
-          Err(e) => {
-              (
-                  axum::http::StatusCode::BAD_GATEWAY,
-                  Json(RebalanceResponseDto {
-                      success: false,
-                      moves_executed: 0,
-                      proposed_moves: Vec::new(),
-                      error_message: e.to_string(),
-                  })
-              ).into_response()
-          }
+            })
+            .into_response()
+        }
+        Err(e) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            Json(RebalanceResponseDto {
+                success: false,
+                moves_executed: 0,
+                proposed_moves: Vec::new(),
+                error_message: e.to_string(),
+            }),
+        )
+            .into_response(),
     }
 }
 
@@ -275,7 +282,10 @@ async fn get_leader_client(state: &AppState) -> crate::core::AdminGrpcClient {
     let cached_leader = {
         let cache = state.cluster_page_cache.lock().await;
         cache.as_ref().and_then(|entry| {
-            entry.value.brokers.iter()
+            entry
+                .value
+                .brokers
+                .iter()
                 .find(|b| b.broker_role == "Cluster_Leader")
                 .map(|b| b.admin_addr.clone())
         })
@@ -299,7 +309,11 @@ async fn get_leader_client(state: &AppState) -> crate::core::AdminGrpcClient {
 
     // 2. Fallback to querying dynamic broker list if cache is empty or connection fails
     if let Ok(list) = state.client.list_brokers().await {
-        if let Some(leader_broker) = list.brokers.iter().find(|b| b.broker_role == "Cluster_Leader") {
+        if let Some(leader_broker) = list
+            .brokers
+            .iter()
+            .find(|b| b.broker_role == "Cluster_Leader")
+        {
             let mut endpoint = leader_broker.admin_addr.clone();
             if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
                 endpoint = format!("http://{}", endpoint);

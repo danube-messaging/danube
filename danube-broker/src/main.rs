@@ -1,9 +1,9 @@
 mod admin;
-mod cli;
 mod audit;
 mod broker_metrics;
 mod broker_server;
 mod broker_service;
+mod cli;
 mod consumer;
 mod danube_service;
 mod dispatcher;
@@ -31,10 +31,10 @@ mod utils;
 use std::{path::Path, sync::Arc};
 
 use crate::{
-    cli::up::{BrokerMode, DataDirState, Membership, UpOptions},
-    cli::Command,
     broker_metrics::init_metrics,
     broker_service::BrokerService,
+    cli::up::{BrokerMode, DataDirState, Membership, UpOptions},
+    cli::Command,
     danube_service::{ClusterServices, DanubeService, LeaderElection, LoadManager},
     resources::{Resources, LEADER_ELECTION_PATH},
     service_configuration::ServiceConfiguration,
@@ -47,8 +47,8 @@ use crate::{
 use anyhow::{Context, Result};
 use danube_edge::edge_service::EdgeService;
 use danube_edge::replicator::replicator::EdgeReplicator;
+use danube_persistent_storage::valkey::config::{WaitTimeoutPolicy, WriteBufferConfig};
 use danube_persistent_storage::wal::WalConfig;
-use danube_persistent_storage::valkey::config::{WriteBufferConfig, WaitTimeoutPolicy};
 use danube_persistent_storage::{
     ObjectStoreBackend, ObjectStoreConfig, RetentionConfig, StorageFactory, StorageFactoryConfig,
 };
@@ -87,9 +87,11 @@ fn init_logging(profile: LogProfile) {
     macro_rules! fmt_layer {
         () => {
             tracing_subscriber::fmt::layer()
-            .with_writer(std::io::stderr)
-            .with_filter(tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)))
+                .with_writer(std::io::stderr)
+                .with_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
+                )
         };
     }
 
@@ -247,19 +249,25 @@ async fn run_node(args: UpOptions) -> Result<()> {
         match auth_mode {
             cli::up::AuthMode::None => {
                 service_config.auth.mode = crate::security::config::AuthMode::None;
-                service_config.broker_url = service_config.broker_url.replace("https://", "http://");
-                service_config.connect_url = service_config.connect_url.replace("https://", "http://");
+                service_config.broker_url =
+                    service_config.broker_url.replace("https://", "http://");
+                service_config.connect_url =
+                    service_config.connect_url.replace("https://", "http://");
             }
             cli::up::AuthMode::Tls => {
                 service_config.auth.mode = crate::security::config::AuthMode::Tls;
-                service_config.broker_url = service_config.broker_url.replace("http://", "https://");
-                service_config.connect_url = service_config.connect_url.replace("http://", "https://");
+                service_config.broker_url =
+                    service_config.broker_url.replace("http://", "https://");
+                service_config.connect_url =
+                    service_config.connect_url.replace("http://", "https://");
             }
             cli::up::AuthMode::AutoTls if args.dry_run => {
                 // Dry run: report TLS without generating certificates in the data dir.
                 service_config.auth.mode = crate::security::config::AuthMode::Tls;
-                service_config.broker_url = service_config.broker_url.replace("http://", "https://");
-                service_config.connect_url = service_config.connect_url.replace("http://", "https://");
+                service_config.broker_url =
+                    service_config.broker_url.replace("http://", "https://");
+                service_config.connect_url =
+                    service_config.connect_url.replace("http://", "https://");
             }
             cli::up::AuthMode::AutoTls => {
                 let mut san_hosts = Vec::new();
@@ -311,8 +319,10 @@ async fn run_node(args: UpOptions) -> Result<()> {
                         .super_admins
                         .push(crate::security::auto_tls::BOOTSTRAP_ADMIN_SUBJECT.to_string());
                 }
-                service_config.broker_url = service_config.broker_url.replace("http://", "https://");
-                service_config.connect_url = service_config.connect_url.replace("http://", "https://");
+                service_config.broker_url =
+                    service_config.broker_url.replace("http://", "https://");
+                service_config.connect_url =
+                    service_config.connect_url.replace("http://", "https://");
                 auto_tls_provisioned = Some((provisioned, san_hosts));
             }
         }
@@ -325,10 +335,9 @@ async fn run_node(args: UpOptions) -> Result<()> {
 
     // If `broker_addr` is provided via command-line args, override the value from the config file
     if let Some(broker_addr) = args.broker_addr.clone() {
-        let broker_address: SocketAddr = broker_addr.parse().context(format!(
-            "Failed to parse --listen address: {}",
-            broker_addr
-        ))?;
+        let broker_address: SocketAddr = broker_addr
+            .parse()
+            .context(format!("Failed to parse --listen address: {}", broker_addr))?;
         service_config.broker_addr = broker_address;
         // When no advertised_listeners configured, broker_url/connect_url must follow broker_addr
         if !service_config.proxy_enabled {
@@ -682,7 +691,8 @@ async fn run_node(args: UpOptions) -> Result<()> {
                 rebalancing_config,
             );
             if let Some(ref lm_config) = service_config.load_manager {
-                load_manager.set_load_report_interval_seconds(lm_config.load_report_interval_seconds);
+                load_manager
+                    .set_load_report_interval_seconds(lm_config.load_report_interval_seconds);
             }
 
             Some(ClusterServices {

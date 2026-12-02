@@ -134,8 +134,7 @@ impl SecurityResources {
                 if Some(b.principal_name.as_str()) == revoking_subject {
                     return false;
                 }
-                !self.revoked.contains(&b.principal_name)
-                    && grants_manage_cluster(b, removing_role)
+                !self.revoked.contains(&b.principal_name) && grants_manage_cluster(b, removing_role)
             })
             .count();
 

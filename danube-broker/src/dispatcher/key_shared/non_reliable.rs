@@ -33,7 +33,10 @@ use super::consumer_state::KeySharedConsumerState;
 ///
 /// Routes a message to the consumer selected by consistent hashing on the routing key.
 /// If the selected consumer is unhealthy or full, the message is dropped (best-effort).
-pub(in crate::dispatcher) async fn dispatch(state: &mut KeySharedConsumerState, msg: StreamMessage) -> Result<()> {
+pub(in crate::dispatcher) async fn dispatch(
+    state: &mut KeySharedConsumerState,
+    msg: StreamMessage,
+) -> Result<()> {
     if state.is_empty() {
         return Err(anyhow::anyhow!("No consumers available"));
     }

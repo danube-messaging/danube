@@ -233,10 +233,17 @@ async fn plain_put_overrides_previous_ttl() {
         .put_with_ttl(key, Value::from("v1"), Duration::from_millis(300))
         .await
         .unwrap();
-    store.put(key, Value::from("v2"), MetaOptions::None).await.unwrap();
+    store
+        .put(key, Value::from("v2"), MetaOptions::None)
+        .await
+        .unwrap();
 
     tokio::time::sleep(Duration::from_millis(1000)).await;
 
     let val = store.get(key, MetaOptions::None).await.unwrap();
-    assert_eq!(val, Some(Value::from("v2")), "plain put must clear the old TTL");
+    assert_eq!(
+        val,
+        Some(Value::from("v2")),
+        "plain put must clear the old TTL"
+    );
 }

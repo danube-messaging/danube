@@ -26,12 +26,18 @@ pub async fn list_topics(client: &Arc<AdminGrpcClient>, params: ListTopicsParams
         let req = danube_core::admin_proto::BrokerRequest {
             broker_id: broker_id.clone(),
         };
-        (client.list_broker_topics(req).await, format!("broker '{}'", broker_id))
+        (
+            client.list_broker_topics(req).await,
+            format!("broker '{}'", broker_id),
+        )
     } else if let Some(namespace) = &params.namespace {
         let req = danube_core::admin_proto::NamespaceRequest {
             name: namespace.clone(),
         };
-        (client.list_namespace_topics(req).await, format!("namespace '{}'", namespace))
+        (
+            client.list_namespace_topics(req).await,
+            format!("namespace '{}'", namespace),
+        )
     } else {
         return "Error: provide either 'namespace' or 'broker' parameter.".to_string();
     };
@@ -42,11 +48,7 @@ pub async fn list_topics(client: &Arc<AdminGrpcClient>, params: ListTopicsParams
                 return format!("No topics found in {}.", label);
             }
 
-            let mut output = format!(
-                "Found {} topic(s) in {}:\n\n",
-                response.topics.len(),
-                label
-            );
+            let mut output = format!("Found {} topic(s) in {}:\n\n", response.topics.len(), label);
 
             for topic_info in &response.topics {
                 output.push_str(&format!(
@@ -176,8 +178,8 @@ pub async fn create_topic(client: &Arc<AdminGrpcClient>, params: CreateTopicPara
         .intent
         .as_deref()
         .map(|raw| {
-            let summary = intent_summary_for_topic(raw, &params.name)
-                .unwrap_or_else(|| raw.to_string());
+            let summary =
+                intent_summary_for_topic(raw, &params.name).unwrap_or_else(|| raw.to_string());
             format!("\nIntent: {}", summary)
         })
         .unwrap_or_default();
@@ -698,12 +700,27 @@ pub async fn get_subscription_failure_policy(
                     "Failure Policy for topic '{}' subscription '{}':\n\n",
                     params.topic, params.subscription
                 );
-                output.push_str(&format!("  Max Redelivery Count: {}\n", policy.max_redelivery_count));
+                output.push_str(&format!(
+                    "  Max Redelivery Count: {}\n",
+                    policy.max_redelivery_count
+                ));
                 output.push_str(&format!("  Ack Timeout: {} ms\n", policy.ack_timeout_ms));
-                output.push_str(&format!("  Base Redelivery Delay: {} ms\n", policy.base_redelivery_delay_ms));
-                output.push_str(&format!("  Max Redelivery Delay: {} ms\n", policy.max_redelivery_delay_ms));
-                output.push_str(&format!("  Backoff Strategy: {}\n", backoff_strategy_label(policy.backoff_strategy)));
-                output.push_str(&format!("  Poison Policy: {}\n", poison_policy_label(policy.poison_policy)));
+                output.push_str(&format!(
+                    "  Base Redelivery Delay: {} ms\n",
+                    policy.base_redelivery_delay_ms
+                ));
+                output.push_str(&format!(
+                    "  Max Redelivery Delay: {} ms\n",
+                    policy.max_redelivery_delay_ms
+                ));
+                output.push_str(&format!(
+                    "  Backoff Strategy: {}\n",
+                    backoff_strategy_label(policy.backoff_strategy)
+                ));
+                output.push_str(&format!(
+                    "  Poison Policy: {}\n",
+                    poison_policy_label(policy.poison_policy)
+                ));
                 if let Some(dlt) = &policy.dead_letter_topic {
                     output.push_str(&format!("  Dead Letter Topic: {}\n", dlt));
                 }
@@ -744,9 +761,16 @@ pub async fn peek_messages(client: &Arc<AdminGrpcClient>, params: PeekMessagesPa
     match client.peek_messages(req).await {
         Ok(resp) => {
             if resp.messages.is_empty() {
-                return format!("No messages found at or after offset {} on '{}'", params.start_offset, params.topic);
+                return format!(
+                    "No messages found at or after offset {} on '{}'",
+                    params.start_offset, params.topic
+                );
             }
-            let mut out = format!("Peeked {} message(s) on '{}':\n", resp.messages.len(), resp.topic);
+            let mut out = format!(
+                "Peeked {} message(s) on '{}':\n",
+                resp.messages.len(),
+                resp.topic
+            );
             for msg in resp.messages {
                 let preview = match std::str::from_utf8(&msg.payload) {
                     Ok(s) => s.to_string(),
@@ -841,10 +865,7 @@ pub struct BranchTopicParams {
     pub at_timestamp_ns: Option<u64>,
 }
 
-pub async fn branch_topic(
-    client: &Arc<AdminGrpcClient>,
-    params: BranchTopicParams,
-) -> String {
+pub async fn branch_topic(client: &Arc<AdminGrpcClient>, params: BranchTopicParams) -> String {
     let req = danube_core::admin_proto::BranchTopicRequest {
         source_topic: params.source_topic,
         target_topic: params.target_topic,

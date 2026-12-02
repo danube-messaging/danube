@@ -93,8 +93,7 @@ impl BufferState {
 
     /// Whether the buffer has exceeded the flush threshold.
     fn should_flush(&self, target_size: usize, max_interval: Duration) -> bool {
-        !self.is_empty()
-            && (self.bytes >= target_size || self.last_flush.elapsed() >= max_interval)
+        !self.is_empty() && (self.bytes >= target_size || self.last_flush.elapsed() >= max_interval)
     }
 }
 
@@ -180,8 +179,7 @@ impl TopicWorker {
         let mut buf = BufferState::new();
 
         let target_size = self.compaction.target_parquet_size_mb * 1024 * 1024;
-        let max_flush_interval =
-            Duration::from_secs(self.compaction.max_flush_interval_seconds);
+        let max_flush_interval = Duration::from_secs(self.compaction.max_flush_interval_seconds);
 
         loop {
             // ── Shutdown check ──────────────────────────────────────────
@@ -282,26 +280,21 @@ impl TopicWorker {
         target_size: usize,
         max_flush_interval: Duration,
     ) -> anyhow::Result<()> {
-        let decode_result = match segment_reader::read_segment(
-            &self.storage,
-            topic_path,
-            &seg.segment_id,
-        )
-        .await
-        {
-            Ok(result) if result.messages.is_empty() && result.corrupt_at_offset.is_none() => {
-                return Ok(());
-            }
-            Ok(result) => result,
-            Err(e) => {
-                warn!(
-                    segment_id = %seg.segment_id,
-                    error = %e,
-                    "failed to read segment, skipping"
-                );
-                return Ok(());
-            }
-        };
+        let decode_result =
+            match segment_reader::read_segment(&self.storage, topic_path, &seg.segment_id).await {
+                Ok(result) if result.messages.is_empty() && result.corrupt_at_offset.is_none() => {
+                    return Ok(());
+                }
+                Ok(result) => result,
+                Err(e) => {
+                    warn!(
+                        segment_id = %seg.segment_id,
+                        error = %e,
+                        "failed to read segment, skipping"
+                    );
+                    return Ok(());
+                }
+            };
 
         let is_corrupt = decode_result.corrupt_at_offset.is_some();
         let messages = decode_result.messages;
@@ -334,10 +327,7 @@ impl TopicWorker {
             // Flush buffered data before switching schemas.
             if !buf.is_empty() {
                 if let Some(ref mode) = schema_mode {
-                    match self
-                        .flush_buffer(&mut buf.messages, mode, checkpoint)
-                        .await
-                    {
+                    match self.flush_buffer(&mut buf.messages, mode, checkpoint).await {
                         Ok(()) => {
                             buf.reset_counters();
                             info!(topic = %fq_topic, "flushed buffer at schema version boundary");
@@ -592,10 +582,7 @@ impl TopicWorker {
         if buf.is_empty() {
             return;
         }
-        match self
-            .flush_buffer(&mut buf.messages, mode, checkpoint)
-            .await
-        {
+        match self.flush_buffer(&mut buf.messages, mode, checkpoint).await {
             Ok(()) => buf.reset_counters(),
             Err(e) => {
                 error!(
@@ -636,12 +623,7 @@ impl TopicWorker {
                 schema,
                 payload_format,
                 ..
-            } => schema::messages_to_registry_batch(
-                buffer,
-                schema,
-                payload_format,
-                *schema_id,
-            )?,
+            } => schema::messages_to_registry_batch(buffer, schema, payload_format, *schema_id)?,
         };
 
         let num_rows = batch.num_rows();
@@ -725,8 +707,8 @@ impl TopicWorker {
         for (i, target_field) in target_schema.fields().iter().enumerate() {
             let source_col = batch.column(i);
             if source_col.data_type() != target_field.data_type() {
-                let casted = arrow_cast::cast::cast(source_col, target_field.data_type())
-                    .map_err(|e| {
+                let casted =
+                    arrow_cast::cast::cast(source_col, target_field.data_type()).map_err(|e| {
                         anyhow::anyhow!(
                             "failed to cast column '{}' from {:?} to {:?}: {}",
                             target_field.name(),
@@ -741,8 +723,10 @@ impl TopicWorker {
             }
         }
 
-        let batch = arrow_array::RecordBatch::try_new(target_schema, casted_columns)
-            .map_err(|e| anyhow::anyhow!("failed to re-project batch with Iceberg field IDs: {}", e))?;
+        let batch =
+            arrow_array::RecordBatch::try_new(target_schema, casted_columns).map_err(|e| {
+                anyhow::anyhow!("failed to re-project batch with Iceberg field IDs: {}", e)
+            })?;
 
         // Write data files through iceberg's writer pipeline.
         // This produces Parquet files with full column-level statistics.

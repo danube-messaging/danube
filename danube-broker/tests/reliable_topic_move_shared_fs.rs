@@ -107,15 +107,12 @@ fn admin_cli() -> (Command, String) {
 
 fn run_admin(args: &[&str]) -> Result<String> {
     let (mut cmd, program_description) = admin_cli();
-    let output = cmd
-        .args(args)
-        .output()
-        .with_context(|| {
-            format!(
-                "failed to execute danube {:?} using {}",
-                args, program_description
-            )
-        })?;
+    let output = cmd.args(args).output().with_context(|| {
+        format!(
+            "failed to execute danube {:?} using {}",
+            args, program_description
+        )
+    })?;
 
     if !output.status.success() {
         bail!(
@@ -132,7 +129,8 @@ fn run_admin(args: &[&str]) -> Result<String> {
 
 fn describe_topic(topic: &str) -> Result<TopicDescription> {
     let body = run_admin(&["topic", "describe", topic, "--output", "json"])?;
-    serde_json::from_str(&body).with_context(|| format!("failed to parse topic description for {topic}"))
+    serde_json::from_str(&body)
+        .with_context(|| format!("failed to parse topic description for {topic}"))
 }
 
 fn list_brokers() -> Result<Vec<BrokerSummary>> {
@@ -165,7 +163,10 @@ fn unload_topic(topic: &str) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_assignment(topic: &str, previous_broker_id: Option<&str>) -> Result<TopicDescription> {
+async fn wait_for_assignment(
+    topic: &str,
+    previous_broker_id: Option<&str>,
+) -> Result<TopicDescription> {
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut last_error = None;
 
@@ -268,7 +269,10 @@ async fn reliable_topic_move_shared_fs_continues_offsets() -> Result<()> {
     let receive_first_batch = async {
         let mut received = 0usize;
         while received < 5 {
-            let msg = stream.recv().await.context("expected message before unload")?;
+            let msg = stream
+                .recv()
+                .await
+                .context("expected message before unload")?;
             assert_eq!(msg.payload, blob_data, "payload mismatch before unload");
             consumer.ack(&msg).await?;
             received += 1;
@@ -283,7 +287,8 @@ async fn reliable_topic_move_shared_fs_continues_offsets() -> Result<()> {
     sleep(Duration::from_millis(500)).await;
 
     unload_topic(&topic)?;
-    let moved_description = wait_for_assignment(&topic, Some(&original_description.broker_id)).await?;
+    let moved_description =
+        wait_for_assignment(&topic, Some(&original_description.broker_id)).await?;
     assert_ne!(moved_description.broker_id, original_description.broker_id);
     assert_eq!(moved_description.delivery, original_description.delivery);
 
@@ -355,9 +360,7 @@ async fn reliable_topic_move_shared_fs_redelivers_unacked_message() -> Result<()
     let client = test_utils::setup_client().await?;
     let topic = test_utils::unique_topic("/default/reliable_move_pending_shared_fs");
     let subscription = format!("sub-{}", topic.replace('/', "-"));
-    let payloads: Vec<Vec<u8>> = (0..15)
-        .map(|i| format!("msg_{i}").into_bytes())
-        .collect();
+    let payloads: Vec<Vec<u8>> = (0..15).map(|i| format!("msg_{i}").into_bytes()).collect();
 
     let mut producer = client
         .new_producer()
@@ -411,7 +414,8 @@ async fn reliable_topic_move_shared_fs_redelivers_unacked_message() -> Result<()
     sleep(Duration::from_millis(500)).await;
 
     unload_topic(&topic)?;
-    let moved_description = wait_for_assignment(&topic, Some(&original_description.broker_id)).await?;
+    let moved_description =
+        wait_for_assignment(&topic, Some(&original_description.broker_id)).await?;
     assert_ne!(moved_description.broker_id, original_description.broker_id);
     assert_eq!(moved_description.delivery, original_description.delivery);
 
@@ -461,7 +465,8 @@ async fn reliable_topic_move_shared_fs_redelivers_unacked_message() -> Result<()
         Ok::<(Vec<u64>, Vec<Vec<u8>>), anyhow::Error>((offsets, received_payloads))
     };
 
-    let (offsets, received_payloads) = timeout(Duration::from_secs(20), receive_remaining).await??;
+    let (offsets, received_payloads) =
+        timeout(Duration::from_secs(20), receive_remaining).await??;
     assert_offsets(&offsets, 4..15);
     assert_eq!(received_payloads, payloads[4..15].to_vec());
 

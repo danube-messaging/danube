@@ -284,7 +284,9 @@ impl Consumer {
             Some(s) => s,
             None => {
                 self.set_status_inactive().await;
-                return Err(anyhow!("failed to send message to consumer: stream not attached"));
+                return Err(anyhow!(
+                    "failed to send message to consumer: stream not attached"
+                ));
             }
         };
 
@@ -478,14 +480,7 @@ mod tests {
     #[tokio::test]
     async fn test_direct_delivery_lifecycle() {
         let (tx, mut rx) = mpsc::channel(4);
-        let mut consumer = Consumer::new_with_stream(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            tx,
-        );
+        let mut consumer = Consumer::new_with_stream(1, "cons-1", 0, "/default/test", "sub", tx);
 
         assert!(consumer.get_status().await);
 
@@ -499,14 +494,7 @@ mod tests {
     #[tokio::test]
     async fn test_direct_delivery_when_unattached() {
         let session = Arc::new(Mutex::new(ConsumerSession::new()));
-        let mut consumer = Consumer::new(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            session,
-        );
+        let mut consumer = Consumer::new(1, "cons-1", 0, "/default/test", "sub", session);
 
         assert!(!consumer.get_status().await);
 
@@ -518,14 +506,7 @@ mod tests {
     #[tokio::test]
     async fn test_attach_and_detach_session() {
         let session = Arc::new(Mutex::new(ConsumerSession::new()));
-        let consumer = Consumer::new(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            session,
-        );
+        let consumer = Consumer::new(1, "cons-1", 0, "/default/test", "sub", session);
 
         let (tx, _rx) = mpsc::channel(4);
         let (_token, session_id) = consumer.attach_stream(tx).await;
@@ -543,14 +524,7 @@ mod tests {
     #[tokio::test]
     async fn test_try_send_message_status_transitions() {
         let (tx, mut rx) = mpsc::channel(2);
-        let mut consumer = Consumer::new_with_stream(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            tx,
-        );
+        let mut consumer = Consumer::new_with_stream(1, "cons-1", 0, "/default/test", "sub", tx);
 
         assert_eq!(
             consumer.try_send_message(make_test_msg(1)),
@@ -585,14 +559,7 @@ mod tests {
     #[tokio::test]
     async fn test_send_message_closed_marks_inactive() {
         let (tx, rx) = mpsc::channel(2);
-        let mut consumer = Consumer::new_with_stream(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            tx,
-        );
+        let mut consumer = Consumer::new_with_stream(1, "cons-1", 0, "/default/test", "sub", tx);
 
         drop(rx); // Closed immediately
 
@@ -604,14 +571,7 @@ mod tests {
     #[tokio::test]
     async fn test_takeover_supersedes_old_session() {
         let session = Arc::new(Mutex::new(ConsumerSession::new()));
-        let consumer = Consumer::new(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            session,
-        );
+        let consumer = Consumer::new(1, "cons-1", 0, "/default/test", "sub", session);
 
         let (tx1, _rx1) = mpsc::channel(4);
         let (token1, session_id1) = consumer.attach_stream(tx1).await;
@@ -627,7 +587,10 @@ mod tests {
 
         // Old session disconnect signal must be ignored
         consumer.detach_stream_if_session(session_id1).await;
-        assert!(consumer.get_status().await, "new session must remain active");
+        assert!(
+            consumer.get_status().await,
+            "new session must remain active"
+        );
 
         // Dispatched message must go to the new stream
         let mut cons_clone = consumer.clone();
@@ -643,14 +606,7 @@ mod tests {
     #[tokio::test]
     async fn test_idle_disconnect_watcher() {
         let session = Arc::new(Mutex::new(ConsumerSession::new()));
-        let consumer = Consumer::new(
-            1,
-            "cons-1",
-            0,
-            "/default/test",
-            "sub",
-            session,
-        );
+        let consumer = Consumer::new(1, "cons-1", 0, "/default/test", "sub", session);
 
         let (tx, rx) = mpsc::channel(4);
         let (token, session_id) = consumer.attach_stream(tx.clone()).await;
@@ -679,4 +635,3 @@ mod tests {
         assert!(!consumer.get_status().await);
     }
 }
-

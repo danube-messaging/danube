@@ -155,5 +155,6 @@ stddev(danube_broker_topics_owned) / avg(danube_broker_topics_owned)
 | subscription | Subscription name | "my-subscription" |
 | cluster | Cluster name | "danube-cluster" |
 | le | Histogram bucket bound | "0.005", "0.01", "0.025" |
-"#.to_string()
+"#
+    .to_string()
 }

@@ -63,7 +63,8 @@ impl LakehouseRuntime {
 
         runtime.block_on(async move {
             let storage = Arc::new(storage::build_storage(&config.storage)?);
-            let iceberg_catalog: Option<Arc<dyn iceberg::Catalog>> = if config.catalog.is_disabled() {
+            let iceberg_catalog: Option<Arc<dyn iceberg::Catalog>> = if config.catalog.is_disabled()
+            {
                 None
             } else {
                 Some(catalog::build_catalog(&config.catalog).await?)
@@ -96,8 +97,7 @@ impl LakehouseRuntime {
 
         info!(
             worker_threads = threads,
-            memory_cap_bytes,
-            "danube-lakehouse runtime started"
+            memory_cap_bytes, "danube-lakehouse runtime started"
         );
 
         Ok(Self {
@@ -136,7 +136,8 @@ impl LakehouseRuntime {
     /// Signals workers to flush & exit and tears down the isolated runtime.
     pub fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
-        self.runtime.shutdown_timeout(std::time::Duration::from_secs(10));
+        self.runtime
+            .shutdown_timeout(std::time::Duration::from_secs(10));
     }
 }
 

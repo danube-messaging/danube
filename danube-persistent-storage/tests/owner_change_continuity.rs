@@ -25,7 +25,7 @@ fn make_message(topic_name: &str, topic_offset: u64) -> StreamMessage {
         attributes: HashMap::new(),
         schema_id: None,
         schema_version: None,
-            routing_key: None,
+        routing_key: None,
     }
 }
 
@@ -49,7 +49,7 @@ fn build_factory(
                 ObjectStoreConfig::filesystem_for_tests(durable_root.to_string_lossy().to_string()),
                 None,
             )
-                .with_segment_export_interval_seconds(1),
+            .with_segment_export_interval_seconds(1),
             metadata_store,
         )
     } else {
@@ -79,7 +79,10 @@ async fn run_multi_owner_continuity(cloud_native: bool, topic: &str) {
         durable_root.path(),
         metadata_store.clone(),
     );
-    let storage_1 = factory_1.for_topic(topic).await.expect("create owner1 storage");
+    let storage_1 = factory_1
+        .for_topic(topic)
+        .await
+        .expect("create owner1 storage");
     for offset in 0..2u64 {
         let assigned = storage_1
             .append_message(topic, make_message(topic, offset))
@@ -96,7 +99,10 @@ async fn run_multi_owner_continuity(cloud_native: bool, topic: &str) {
         durable_root.path(),
         metadata_store.clone(),
     );
-    let storage_2 = factory_2.for_topic(topic).await.expect("create owner2 storage");
+    let storage_2 = factory_2
+        .for_topic(topic)
+        .await
+        .expect("create owner2 storage");
     for offset in 2..4u64 {
         let assigned = storage_2
             .append_message(topic, make_message(topic, offset))
@@ -113,7 +119,10 @@ async fn run_multi_owner_continuity(cloud_native: bool, topic: &str) {
         durable_root.path(),
         metadata_store,
     );
-    let storage_3 = factory_3.for_topic(topic).await.expect("create owner3 storage");
+    let storage_3 = factory_3
+        .for_topic(topic)
+        .await
+        .expect("create owner3 storage");
     let mut reader = storage_3
         .create_reader(topic, StartPosition::Offset(0))
         .await

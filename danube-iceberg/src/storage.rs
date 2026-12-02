@@ -130,10 +130,7 @@ fn build_azure(config: &StorageConfig) -> anyhow::Result<StorageHandle> {
 }
 
 fn build_fs(config: &StorageConfig) -> anyhow::Result<StorageHandle> {
-    let path = config
-        .root
-        .strip_prefix("file://")
-        .unwrap_or(&config.root);
+    let path = config.root.strip_prefix("file://").unwrap_or(&config.root);
     std::fs::create_dir_all(path)?;
     let store = LocalFileSystem::new_with_prefix(path)?;
     Ok(StorageHandle {
@@ -158,10 +155,17 @@ fn split_bucket_prefix(uri: &str) -> anyhow::Result<(String, String)> {
     }
 }
 
-fn _warn_unknown_options(service: &str, options: &std::collections::HashMap<String, String>, allowed: &[&str]) {
+fn _warn_unknown_options(
+    service: &str,
+    options: &std::collections::HashMap<String, String>,
+    allowed: &[&str],
+) {
     for k in options.keys() {
         if !allowed.contains(&k.as_str()) {
-            warn!("unknown {} option '{}'; accepted keys: {:?}", service, k, allowed);
+            warn!(
+                "unknown {} option '{}'; accepted keys: {:?}",
+                service, k, allowed
+            );
         }
     }
 }

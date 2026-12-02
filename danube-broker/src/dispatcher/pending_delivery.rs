@@ -414,15 +414,17 @@ mod tests {
         cache.insert("root-42");
 
         let mut child = make_msg(7, 17, "/default/topic");
-        child
-            .attributes
-            .insert(danube_core::message::ATTR_ROOT_MSG_ID.to_string(), "root-42".to_string());
+        child.attributes.insert(
+            danube_core::message::ATTR_ROOT_MSG_ID.to_string(),
+            "root-42".to_string(),
+        );
         assert!(cache.is_cancelled(&child));
 
         let mut expired = make_msg(8, 18, "/default/topic");
-        expired
-            .attributes
-            .insert(danube_core::message::ATTR_DEADLINE_MS.to_string(), "1".to_string());
+        expired.attributes.insert(
+            danube_core::message::ATTR_DEADLINE_MS.to_string(),
+            "1".to_string(),
+        );
         assert!(cache.is_cancelled(&expired));
 
         let healthy = make_msg(9, 19, "/default/topic");

@@ -21,16 +21,18 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use super::ui::{
     broker::{broker_page, BrokerPage},
-    cluster::{cluster_page, cluster_balance, cluster_rebalance, ClusterPage},
+    cluster::{cluster_balance, cluster_page, cluster_rebalance, ClusterPage},
     cluster_actions::cluster_actions,
     namespaces::{list_namespaces_with_policies, NamespacesResponse},
+    raft::{raft_actions, raft_status},
+    schemas::{
+        list_schemas, schema_actions, schema_detail, SchemaDetailPageResponse, SchemasListResponse,
+    },
+    security,
     topic::{topic_page, TopicPage},
     topic_actions::topic_actions,
     topic_series::topic_series,
     topics::{cluster_topics, TopicsResponse},
-    schemas::{list_schemas, schema_detail, schema_actions, SchemasListResponse, SchemaDetailPageResponse},
-    raft::{raft_status, raft_actions},
-    security,
 };
 use super::ServerArgs;
 use crate::core::AdminGrpcClient;
@@ -191,8 +193,14 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/ui/v1/schemas/actions", post(schema_actions))
         .route("/ui/v1/security/roles", get(security::list_roles))
         .route("/ui/v1/security/bindings", get(security::list_bindings))
-        .route("/ui/v1/security/roles/actions", post(security::role_actions))
-        .route("/ui/v1/security/bindings/actions", post(security::binding_actions))
+        .route(
+            "/ui/v1/security/roles/actions",
+            post(security::role_actions),
+        )
+        .route(
+            "/ui/v1/security/bindings/actions",
+            post(security::binding_actions),
+        )
         .nest_service("/mcp", mcp_service)
         .layer(middleware::from_fn_with_state(
             Arc::clone(&app_state),
@@ -220,7 +228,10 @@ fn is_http_request_authorized(
     let provided = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .and_then(|s| {
+            s.strip_prefix("Bearer ")
+                .or_else(|| s.strip_prefix("bearer "))
+        })
         .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()))
         .map(str::trim)
         .filter(|s| !s.is_empty());

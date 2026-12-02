@@ -761,7 +761,11 @@ async fn test_assign_topic_respects_rebalance_hint() {
     lm.assign_topic_to_broker(ev).await;
     let early = format!("{}/2/default/test-topic", BASE_BROKER_PATH);
     assert!(
-        lm.meta_store.get(&early, MetaOptions::None).await.unwrap().is_none(),
+        lm.meta_store
+            .get(&early, MetaOptions::None)
+            .await
+            .unwrap()
+            .is_none(),
         "rebalance must wait for ready: true"
     );
 
@@ -964,7 +968,6 @@ async fn test_start_rebalancing_loop_basic() {
     // If we got here without panicking, the loop started successfully
 }
 
-
 // ============================================================================
 // Claim-then-assign rules (danube-messaging/danube#256 fix 3)
 // ============================================================================
@@ -983,11 +986,17 @@ async fn assign_waits_for_pending_move_of_registered_broker() {
     let mut lm = create_test_load_manager().await;
     let m = serde_json::json!({"reason": "unload", "from_broker": 1, "ready": false, "id": "a"});
     store_marker(&lm, &[1, 2], "/default/w", m.clone()).await;
-    let out = lm.try_assign_marker(&marker_key("/default/w")).await.unwrap();
+    let out = lm
+        .try_assign_marker(&marker_key("/default/w"))
+        .await
+        .unwrap();
     assert_eq!(out, AssignOutcome::Waiting);
     assert_eq!(owner_of(&lm, "/default/w").await, None);
     assert_eq!(
-        lm.meta_store.get(&marker_key("/default/w"), MetaOptions::None).await.unwrap(),
+        lm.meta_store
+            .get(&marker_key("/default/w"), MetaOptions::None)
+            .await
+            .unwrap(),
         Some(m),
         "marker untouched"
     );
@@ -1000,11 +1009,22 @@ async fn assign_interrupted_move_of_unregistered_broker() {
     let mut lm = create_test_load_manager().await;
     let m = serde_json::json!({"reason": "unload", "from_broker": 9, "ready": false, "id": "b"});
     store_marker(&lm, &[1, 2], "/default/x", m).await;
-    let out = lm.try_assign_marker(&marker_key("/default/x")).await.unwrap();
-    assert!(matches!(out, AssignOutcome::Assigned(1) | AssignOutcome::Assigned(2)), "{:?}", out);
+    let out = lm
+        .try_assign_marker(&marker_key("/default/x"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, AssignOutcome::Assigned(1) | AssignOutcome::Assigned(2)),
+        "{:?}",
+        out
+    );
     assert!(owner_of(&lm, "/default/x").await.is_some());
     assert!(
-        lm.meta_store.get(&marker_key("/default/x"), MetaOptions::None).await.unwrap().is_none(),
+        lm.meta_store
+            .get(&marker_key("/default/x"), MetaOptions::None)
+            .await
+            .unwrap()
+            .is_none(),
         "marker removed after the assignment"
     );
 }
@@ -1016,7 +1036,9 @@ async fn assign_reclaim_goes_back_to_source() {
     let m = serde_json::json!({"reason": "reclaim", "from_broker": 2, "id": "c"});
     store_marker(&lm, &[1, 2], "/default/y", m).await;
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/y")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/y"))
+            .await
+            .unwrap(),
         AssignOutcome::Assigned(2)
     );
     assert_eq!(owner_of(&lm, "/default/y").await, Some(2));
@@ -1030,7 +1052,9 @@ async fn assign_ready_unload_falls_back_to_only_broker() {
     let m = serde_json::json!({"reason": "unload", "from_broker": 1, "ready": true});
     store_marker(&lm, &[1], "/default/only", m).await;
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/only")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/only"))
+            .await
+            .unwrap(),
         AssignOutcome::Assigned(1)
     );
 }
@@ -1039,13 +1063,24 @@ async fn assign_ready_unload_falls_back_to_only_broker() {
 #[tokio::test]
 async fn assign_reclaims_when_claim_target_is_gone() {
     let mut lm = create_test_load_manager().await;
-    let m = serde_json::json!({"reason": "assigning", "to_broker": 7, "from_broker": null, "id": "d"});
+    let m =
+        serde_json::json!({"reason": "assigning", "to_broker": 7, "from_broker": null, "id": "d"});
     store_marker(&lm, &[1, 2], "/default/z", m).await;
-    let out = lm.try_assign_marker(&marker_key("/default/z")).await.unwrap();
-    assert!(matches!(out, AssignOutcome::Assigned(1) | AssignOutcome::Assigned(2)), "{:?}", out);
+    let out = lm
+        .try_assign_marker(&marker_key("/default/z"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(out, AssignOutcome::Assigned(1) | AssignOutcome::Assigned(2)),
+        "{:?}",
+        out
+    );
     assert_eq!(
         lm.meta_store
-            .get(&format!("{}/7/default/z", BASE_BROKER_PATH), MetaOptions::None)
+            .get(
+                &format!("{}/7/default/z", BASE_BROKER_PATH),
+                MetaOptions::None
+            )
             .await
             .unwrap(),
         None,
@@ -1059,16 +1094,25 @@ async fn assign_never_gives_a_second_owner() {
     let mut lm = create_test_load_manager().await;
     store_marker(&lm, &[1, 2], "/default/o", Value::Null).await;
     lm.meta_store
-        .put(&format!("{}/2/default/o", BASE_BROKER_PATH), Value::Null, MetaOptions::None)
+        .put(
+            &format!("{}/2/default/o", BASE_BROKER_PATH),
+            Value::Null,
+            MetaOptions::None,
+        )
         .await
         .unwrap();
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/o")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/o"))
+            .await
+            .unwrap(),
         AssignOutcome::HasOwner
     );
     assert!(lm
         .meta_store
-        .get(&format!("{}/1/default/o", BASE_BROKER_PATH), MetaOptions::None)
+        .get(
+            &format!("{}/1/default/o", BASE_BROKER_PATH),
+            MetaOptions::None
+        )
         .await
         .unwrap()
         .is_none());
@@ -1081,16 +1125,22 @@ async fn assign_new_topic_and_no_broker() {
     let mut lm = create_test_load_manager().await;
     store_marker(&lm, &[], "/default/n", Value::Null).await;
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/n")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/n"))
+            .await
+            .unwrap(),
         AssignOutcome::NoBroker
     );
     store_marker(&lm, &[3], "/default/n", Value::Null).await;
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/n")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/n"))
+            .await
+            .unwrap(),
         AssignOutcome::Assigned(3)
     );
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/n")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/n"))
+            .await
+            .unwrap(),
         AssignOutcome::NoMarker
     );
 }
@@ -1103,12 +1153,17 @@ async fn assign_ignores_done_marker() {
     let m = serde_json::json!({"reason": "done", "id": "x"});
     store_marker(&lm, &[1, 2], "/default/gone", m.clone()).await;
     assert_eq!(
-        lm.try_assign_marker(&marker_key("/default/gone")).await.unwrap(),
+        lm.try_assign_marker(&marker_key("/default/gone"))
+            .await
+            .unwrap(),
         AssignOutcome::NoMarker
     );
     assert_eq!(owner_of(&lm, "/default/gone").await, None);
     assert_eq!(
-        lm.meta_store.get(&marker_key("/default/gone"), MetaOptions::None).await.unwrap(),
+        lm.meta_store
+            .get(&marker_key("/default/gone"), MetaOptions::None)
+            .await
+            .unwrap(),
         Some(m),
         "left for the reconciler to delete"
     );

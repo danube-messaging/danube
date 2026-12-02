@@ -1,9 +1,7 @@
 use crate::avro::AvroHandler;
 use crate::compatibility::CompatibilityChecker;
 use crate::json::JsonHandler;
-use crate::metadata::{
-    CompatibilityResult, SchemaDefinition, SchemaMetadata, SchemaVersion,
-};
+use crate::metadata::{CompatibilityResult, SchemaDefinition, SchemaMetadata, SchemaVersion};
 use crate::protobuf::ProtobufHandler;
 use crate::resources::SchemaResources;
 use crate::types::{CompatibilityMode, SchemaType};
@@ -210,7 +208,8 @@ impl SchemaRegistry {
         let new_schema_def = self.parse_schema(new_schema_type, new_schema_bytes)?;
         let metadata = self.storage.get_metadata(subject).await?;
         let mode = compatibility_mode.unwrap_or(metadata.compatibility_mode);
-        self.check_compatibility_internal(&metadata, &new_schema_def, mode).await
+        self.check_compatibility_internal(&metadata, &new_schema_def, mode)
+            .await
     }
 
     async fn check_compatibility_internal(
@@ -230,14 +229,19 @@ impl SchemaRegistry {
     }
 
     /// Set compatibility mode for a subject
-    pub async fn set_compatibility_mode(&self, subject: &str, mode: CompatibilityMode) -> Result<()> {
+    pub async fn set_compatibility_mode(
+        &self,
+        subject: &str,
+        mode: CompatibilityMode,
+    ) -> Result<()> {
         self.storage
             .store_compatibility_mode(subject, &mode.to_string())
             .await?;
         let mut metadata = self.storage.get_metadata(subject).await?;
         metadata.set_compatibility_mode(mode);
         self.storage.update_metadata(&metadata).await?;
-        self.wait_for_local_metadata_compatibility_mode(subject, mode).await?;
+        self.wait_for_local_metadata_compatibility_mode(subject, mode)
+            .await?;
         Ok(())
     }
 

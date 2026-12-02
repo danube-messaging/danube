@@ -163,10 +163,7 @@ pub struct CreateBindingParams {
     pub resource: Option<String>,
 }
 
-pub async fn create_binding(
-    client: &Arc<AdminGrpcClient>,
-    params: CreateBindingParams,
-) -> String {
+pub async fn create_binding(client: &Arc<AdminGrpcClient>, params: CreateBindingParams) -> String {
     let role_names: Vec<String> = params
         .roles
         .split(',')
@@ -250,10 +247,7 @@ pub struct ListBindingsParams {
     pub resource: Option<String>,
 }
 
-pub async fn list_bindings(
-    client: &Arc<AdminGrpcClient>,
-    params: ListBindingsParams,
-) -> String {
+pub async fn list_bindings(client: &Arc<AdminGrpcClient>, params: ListBindingsParams) -> String {
     let req = danube_core::admin_proto::ListBindingsRequest {
         scope: params.scope.clone(),
         resource_name: params.resource.clone().unwrap_or_default(),
@@ -312,10 +306,7 @@ pub struct DeleteBindingParams {
     pub confirm_destructive: bool,
 }
 
-pub async fn delete_binding(
-    client: &Arc<AdminGrpcClient>,
-    params: DeleteBindingParams,
-) -> String {
+pub async fn delete_binding(client: &Arc<AdminGrpcClient>, params: DeleteBindingParams) -> String {
     if let Some(refused) =
         super::require_destructive_confirmation(params.confirm_destructive, "delete_binding")
     {
@@ -392,9 +383,7 @@ pub fn create_token(params: CreateTokenParams) -> String {
     let principal_type = params
         .principal_type
         .unwrap_or_else(|| "service_account".to_string());
-    let issuer = params
-        .issuer
-        .unwrap_or_else(|| "danube-auth".to_string());
+    let issuer = params.issuer.unwrap_or_else(|| "danube-auth".to_string());
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

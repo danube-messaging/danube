@@ -534,10 +534,9 @@ pub async fn promote_cluster_node(
     client: &Arc<AdminGrpcClient>,
     params: PromoteClusterNodeParams,
 ) -> String {
-    if let Some(refused) = super::require_destructive_confirmation(
-        params.confirm_destructive,
-        "promote_cluster_node",
-    ) {
+    if let Some(refused) =
+        super::require_destructive_confirmation(params.confirm_destructive, "promote_cluster_node")
+    {
         return refused;
     }
     let req = danube_core::admin_proto::PromoteNodeRequest {

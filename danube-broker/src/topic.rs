@@ -20,9 +20,7 @@ use crate::{
         TOPIC_MESSAGE_SIZE_BYTES,
     },
     danube_service::metrics_collector::{MetricsCollector, TopicMetricsSnapshot},
-    dispatcher::{
-        pending_delivery::CancelledRootsCache, DispatchStrategy, Dispatcher,
-    },
+    dispatcher::{pending_delivery::CancelledRootsCache, DispatchStrategy, Dispatcher},
     message::{AckMessage, NackMessage},
     policies::Policies,
     producer::Producer,
@@ -311,11 +309,8 @@ impl Topic {
         Ok((disconnected_producers, disconnected_consumers))
     }
 
-//publish message async
-    pub(crate) async fn publish_message_async(
-        &self,
-        stream_message: StreamMessage,
-    ) -> Result<()> {
+    //publish message async
+    pub(crate) async fn publish_message_async(&self, stream_message: StreamMessage) -> Result<()> {
         // Block publishes when draining
         {
             let state = self.state.lock().await;
@@ -361,11 +356,13 @@ impl Topic {
 
         // Update ingress counters (topic only) - zero allocation fast path
         self.messages_in_counter.increment(1);
-        self.bytes_in_counter.increment(stream_message.payload.len() as u64);
+        self.bytes_in_counter
+            .increment(stream_message.payload.len() as u64);
 
         // Update internal atomic counters for LoadReport (lock-free)
         self.messages_in.fetch_add(1, Ordering::Relaxed);
-        self.bytes_in.fetch_add(stream_message.payload.len() as u64, Ordering::Relaxed);
+        self.bytes_in
+            .fetch_add(stream_message.payload.len() as u64, Ordering::Relaxed);
 
         // Process message based on dispatch strategy
         match &self.dispatch_strategy {
@@ -552,7 +549,10 @@ impl Topic {
 
             let failure_policy = if let DispatchStrategy::Reliable = &self.dispatch_strategy {
                 self.resources_topic
-                    .ensure_subscription_failure_policy(&options.subscription_name, &self.topic_name)
+                    .ensure_subscription_failure_policy(
+                        &options.subscription_name,
+                        &self.topic_name,
+                    )
                     .await?
             } else {
                 SubscriptionFailurePolicy::new(&self.topic_name)

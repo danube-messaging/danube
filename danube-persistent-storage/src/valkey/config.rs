@@ -63,22 +63,46 @@ mod tests {
 
     #[test]
     fn wait_timeout_policy_from_str_ack() {
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("ack"), WaitTimeoutPolicy::Ack);
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("ACK"), WaitTimeoutPolicy::Ack);
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("Ack"), WaitTimeoutPolicy::Ack);
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("ack"),
+            WaitTimeoutPolicy::Ack
+        );
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("ACK"),
+            WaitTimeoutPolicy::Ack
+        );
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("Ack"),
+            WaitTimeoutPolicy::Ack
+        );
     }
 
     #[test]
     fn wait_timeout_policy_from_str_fail() {
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("fail"), WaitTimeoutPolicy::Fail);
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("FAIL"), WaitTimeoutPolicy::Fail);
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("fail"),
+            WaitTimeoutPolicy::Fail
+        );
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("FAIL"),
+            WaitTimeoutPolicy::Fail
+        );
     }
 
     #[test]
     fn wait_timeout_policy_from_str_unknown_defaults_to_fail() {
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("unknown"), WaitTimeoutPolicy::Fail);
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy(""), WaitTimeoutPolicy::Fail);
-        assert_eq!(WaitTimeoutPolicy::from_str_lossy("retry"), WaitTimeoutPolicy::Fail);
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("unknown"),
+            WaitTimeoutPolicy::Fail
+        );
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy(""),
+            WaitTimeoutPolicy::Fail
+        );
+        assert_eq!(
+            WaitTimeoutPolicy::from_str_lossy("retry"),
+            WaitTimeoutPolicy::Fail
+        );
     }
 
     #[test]

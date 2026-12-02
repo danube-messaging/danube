@@ -119,8 +119,6 @@ mod opt_json_value_serde {
 pub enum RaftResponse {
     Ok,
     Value(Option<VersionedValue>),
-    CasFailed {
-        current: Option<VersionedValue>,
-    },
+    CasFailed { current: Option<VersionedValue> },
     AllocatedId(u64),
 }
