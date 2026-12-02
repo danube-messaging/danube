@@ -605,6 +605,16 @@ impl BrokerService {
     }
 
     /// Triggers the dispatcher to resume polling when a consumer reconnects (reliable mode).
+    pub(crate) async fn reattach_consumer(&self, consumer_id: u64) {
+        self.topic_manager.reattach_consumer(consumer_id).await
+    }
+
+    pub(crate) async fn update_consumer_key_filters(&self, consumer_id: u64, filters: Vec<String>) {
+        self.topic_manager
+            .update_consumer_key_filters(consumer_id, filters)
+            .await
+    }
+
     pub(crate) async fn trigger_dispatcher_on_reconnect(&self, consumer_id: u64) {
         self.topic_manager
             .trigger_dispatcher_on_reconnect(consumer_id)

@@ -43,11 +43,21 @@ impl KeySharedConsumerState {
         }
     }
 
+    /// Add a consumer to the ring. A consumer already present (same id) is replaced,
+    /// so re-adding a reconnected consumer never creates a duplicate.
     pub(crate) fn add_consumer(&mut self, consumer: Consumer, filters: Vec<String>) {
-        self.consumers.push(ConsumerWithFilters {
+        let entry = ConsumerWithFilters {
             consumer,
             key_filters: filters,
-        });
+        };
+        match self
+            .consumers
+            .iter_mut()
+            .find(|c| c.consumer.consumer_id == entry.consumer.consumer_id)
+        {
+            Some(existing) => *existing = entry,
+            None => self.consumers.push(entry),
+        }
         self.rebuild_ring();
     }
 
@@ -295,6 +305,39 @@ mod tests {
         let ca = state.select_consumer("key-alpha");
         let cb = state.select_consumer("key-alpha");
         assert_eq!(ca, cb);
+    }
+
+    /// danube-messaging/danube#255: re-adding a consumer (a reconnect after eviction, or
+    /// before it) replaces the entry and its filters instead of duplicating it, and an
+    /// evicted consumer that is re-added receives keys again.
+    #[test]
+    fn re_adding_a_consumer_replaces_it() {
+        use std::sync::Arc;
+        use tokio::sync::Mutex;
+
+        let make = |id: u64| {
+            let session = Arc::new(Mutex::new(crate::consumer::ConsumerSession::new()));
+            crate::consumer::Consumer::new(id, "c", 3, "test-topic", "test-sub", session)
+        };
+
+        let mut state = KeySharedConsumerState::new();
+        state.add_consumer(make(7), vec!["a-*".into()]);
+        state.add_consumer(make(7), vec!["b-*".into()]);
+        assert_eq!(state.consumers.len(), 1, "no duplicate");
+        assert_eq!(state.consumers[0].key_filters, vec!["b-*".to_string()]);
+        assert!(
+            state.select_consumer("a-1").is_none(),
+            "old filter replaced"
+        );
+        assert!(state.select_consumer("b-1").is_some());
+
+        state.remove_consumer(7);
+        assert!(state.select_consumer("b-1").is_none());
+        state.add_consumer(make(7), vec!["b-*".into()]);
+        assert!(
+            state.select_consumer("b-1").is_some(),
+            "routed again after re-add"
+        );
     }
 
     /// Verify that adding a consumer only remaps ~1/N of keys (consistent hashing property).

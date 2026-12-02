@@ -759,6 +759,38 @@ impl TopicManager {
     }
 
     /// Signals subscription dispatch to resume when a consumer reconnects (reliable mode).
+    /// A consumer's stream attached: put a Key-Shared consumer back in its dispatcher's
+    /// ring (it may have been evicted while disconnected). Call only on connect, never
+    /// on disconnect. No-op for other subscription types.
+    pub(crate) async fn reattach_consumer(&self, consumer_id: u64) {
+        let Some((topic_name, subscription_name)) = self.consumers.get(consumer_id) else {
+            return;
+        };
+        let Some(topic) = self.topic_registry.get_topic(&topic_name) else {
+            return;
+        };
+        let subscriptions = topic.subscriptions.read().await;
+        if let Some(subscription) = subscriptions.get(&subscription_name) {
+            if let Err(e) = subscription.reattach_key_shared(consumer_id).await {
+                tracing::warn!(consumer_id = %consumer_id, error = %e, "failed to re-add Key-Shared consumer");
+            }
+        }
+    }
+
+    /// Store the key filters sent by a consumer that reconnects under the same name.
+    pub(crate) async fn update_consumer_key_filters(&self, consumer_id: u64, filters: Vec<String>) {
+        let Some((topic_name, subscription_name)) = self.consumers.get(consumer_id) else {
+            return;
+        };
+        let Some(topic) = self.topic_registry.get_topic(&topic_name) else {
+            return;
+        };
+        let mut subscriptions = topic.subscriptions.write().await;
+        if let Some(subscription) = subscriptions.get_mut(&subscription_name) {
+            subscription.update_key_filters(consumer_id, filters);
+        }
+    }
+
     pub(crate) async fn trigger_dispatcher_on_reconnect(&self, consumer_id: u64) {
         if let Some((topic_name, subscription_name)) = self.consumers.get(consumer_id) {
             if let Some(topic) = self.topic_registry.get_topic(&topic_name) {
