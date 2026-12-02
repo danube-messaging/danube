@@ -136,6 +136,18 @@ impl StorageFactory {
             )
             .await;
 
+        // A WAL started at a chosen offset must not append to files left on disk by an
+        // earlier history (a topic that moved away and back, or failed over). In shared
+        // modes a broker that lost a topic keeps its files (it may hold the only copy of
+        // unexported messages); they must never be appended to or exported again.
+        let mut recovery = recovery;
+        if recovery.initial_offset.is_some()
+            && !recovery.discard_local_wal
+            && cfg.dir.as_deref().map_or(false, wal_files_present)
+        {
+            recovery.discard_local_wal = true;
+        }
+
         // The local WAL is not part of this topic's current history: keep the files for
         // manual recovery, but never append to them.
         if recovery.discard_local_wal {
@@ -365,6 +377,31 @@ impl StorageFactory {
         // ── Step 2: Local WAL continuity (normal broker restart) ────────────
         // If local WAL files are still on disk, let the WAL self-recover from
         // its own checkpoint. No offset override needed, no Valkey download.
+        //
+        // In shared modes the exported segments are the topic's history. A local WAL that
+        // ends before the last exported segment is older: the topic ran on another broker
+        // meanwhile (failover away and back). Do not resume it, continue after the catalog.
+        if local_wal_state_available && self.current_mode().requires_separate_durable_backend() {
+            if let (Some(segment), Some(path)) = (&catalog_current_segment, default_wal_path) {
+                let wal_last = crate::wal::local_wal_last_offset(path, wal_checkpoint).await;
+                if wal_last.map_or(true, |w| w < segment.end_offset) {
+                    warn!(
+                        target = "storage_factory",
+                        topic = %topic_path,
+                        wal_last = ?wal_last,
+                        catalog_end = segment.end_offset,
+                        "local WAL is older than the exported history, not resuming it"
+                    );
+                    return RecoveryStartDecision {
+                        initial_offset: Some(segment.end_offset.saturating_add(1)),
+                        resumed_from_sealed: true,
+                        source: RecoveryStartSource::DurableSegmentCatalog,
+                        valkey_replay_messages: Vec::new(),
+                        discard_local_wal: true,
+                    };
+                }
+            }
+        }
         if local_wal_state_available {
             return RecoveryStartDecision {
                 initial_offset: None,
@@ -488,4 +525,16 @@ mod tests {
         assert_ne!(nested_a, base);
         assert_ne!(nested_a, nested_b);
     }
+}
+
+/// True if `dir` holds WAL segment files (`wal*.log`).
+fn wal_files_present(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok()).any(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.starts_with("wal") && name.ends_with(".log")
+            })
+        })
+        .unwrap_or(false)
 }
