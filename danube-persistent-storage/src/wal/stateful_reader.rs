@@ -49,6 +49,11 @@ impl StatefulReader {
         };
 
         let live_rx = wal_inner.tx.subscribe();
+        // Head right after subscribing: every offset at or above it is assigned later, so
+        // it reaches this reader through the cache or the live channel.
+        let wal_head = wal_inner
+            .next_offset
+            .load(std::sync::atomic::Ordering::Acquire);
 
         if from_offset >= cache_start {
             info!(
@@ -85,6 +90,7 @@ impl StatefulReader {
                 checkpoint_opt,
                 from_offset,
                 cache_start,
+                wal_head,
                 live_rx,
                 tx.clone(),
             )
@@ -123,19 +129,17 @@ impl StatefulReader {
         checkpoint_opt: Option<WalCheckpoint>,
         from_offset: u64,
         cache_start: u64,
+        wal_head: u64,
         mut live_rx: broadcast::Receiver<(u64, StreamMessage)>,
         tx: mpsc::Sender<Result<StreamMessage, PersistentStorageError>>,
     ) -> Result<(), PersistentStorageError> {
         let mut next_offset = from_offset;
 
-        // Right after a restart the cache is empty and nothing was written since, so the
-        // checkpoint describes the files exactly. When it ends before `from_offset` (a new
-        // subscription at the head), the files hold nothing to read: skip the scan. Later
-        // writes arrive through the cache or the live channel, subscribed above.
-        let nothing_in_files = cache_start == u64::MAX
-            && checkpoint_opt
-                .as_ref()
-                .map_or(false, |c| c.last_offset < from_offset);
+        // A reader that starts at or past the head (a new subscription at the tail) has
+        // nothing to read from files: skip the scan. Compare with the WAL head, not the
+        // checkpoint: after a crash the checkpoint can trail the frames in the active file,
+        // while the head was set from a scan of that file.
+        let nothing_in_files = from_offset >= wal_head;
         if from_offset < cache_start && !nothing_in_files {
             if let Some(ckpt) = checkpoint_opt.as_ref() {
                 let mut file_stream =

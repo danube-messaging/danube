@@ -594,6 +594,43 @@ mod tests {
         Ok(())
     }
 
+    /// Test: a reader resumes inside frames the checkpoint has not recorded yet
+    ///
+    /// After a crash the checkpoint can trail the active file: frames 3..=5 are on disk
+    /// but `wal.ckpt` still ends at 2. The head is set from the file (6), and a reader
+    /// resuming at 4 must replay 4 and 5 from the file without waiting for a new write.
+    #[tokio::test]
+    async fn test_reader_resumes_in_frames_after_stale_checkpoint(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let dir = tmp.path().to_path_buf();
+        let wal = make_wal_with_dir(&dir, None).await?;
+        for i in 0..3u64 {
+            wal.append(&make_message(i)).await?;
+        }
+        wal.shutdown().await?;
+
+        // Frames written after the last checkpoint update, then a crash.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join("wal.log"))?;
+        for i in 3..6u64 {
+            let mut m = make_message(i);
+            m.msg_id.topic_offset = i;
+            let bytes = bincode::serde::encode_to_vec(&m, bincode::config::standard())?;
+            std::io::Write::write_all(&mut f, &crate::frames::encode_frame(i, &bytes))?;
+        }
+        drop(f);
+
+        let wal = make_wal_with_dir(&dir, None).await?;
+        assert_eq!(wal.current_offset(), 6);
+        let got = read_n(&wal, 4, 2).await?;
+        let offs: Vec<u64> = got.iter().map(|(o, _)| *o).collect();
+        assert_eq!(offs, vec![4, 5]);
+        assert_eq!(got[1].1, b"msg-5".to_vec());
+        Ok(())
+    }
+
     /// Test: restart after rotation keeps writing the active rotated file
     ///
     /// The writer must resume the active `wal.<seq>.log` and its sequence number, not
