@@ -216,11 +216,15 @@ pub async fn create_topic(client: &Arc<AdminGrpcClient>, params: CreateTopicPara
         };
 
         match client.create_topic(req).await {
-            Ok(_) => {
-                format!(
+            Ok(resp) => {
+                let mut out = format!(
                     "Successfully created topic '{}' ({}){}",
                     params.name, effective_dispatch, intent_note
-                )
+                );
+                for w in &resp.warnings {
+                    out.push_str(&format!("\nWarning: {}", w));
+                }
+                out
             }
             Err(e) => format!("Error creating topic: {}", e),
         }
@@ -247,6 +251,7 @@ pub async fn delete_topic(client: &Arc<AdminGrpcClient>, params: DeleteTopicPara
     }
     let req = danube_core::admin_proto::TopicRequest {
         name: params.topic.clone(),
+        ..Default::default()
     };
 
     match client.delete_topic(req).await {
@@ -271,6 +276,7 @@ pub async fn list_subscriptions(
 ) -> String {
     let req = danube_core::admin_proto::TopicRequest {
         name: params.topic.clone(),
+        ..Default::default()
     };
 
     match client.list_subscriptions(req).await {
@@ -362,6 +368,7 @@ pub async fn unload_topic(client: &Arc<AdminGrpcClient>, params: UnloadTopicPara
     }
     let req = danube_core::admin_proto::TopicRequest {
         name: params.topic.clone(),
+        ..Default::default()
     };
 
     match client.unload_topic(req).await {

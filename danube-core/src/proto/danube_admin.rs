@@ -144,11 +144,22 @@ pub struct NewTopicRequest {
 pub struct TopicRequest {
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
+    /// Only read by UnloadTopic: proceed even if a reliable topic's stored messages
+    /// stay behind (cluster storage is local).
+    #[prost(bool, tag = "2")]
+    pub force: bool,
+    /// Only read by UnloadTopic: report what would happen, change nothing.
+    #[prost(bool, tag = "3")]
+    pub dry_run: bool,
 }
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct TopicResponse {
     #[prost(bool, tag = "1")]
     pub success: bool,
+    /// Things the user should know, for example that a reliable topic's data is stored
+    /// only on its broker (local cluster storage).
+    #[prost(string, repeated, tag = "2")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PartitionedTopicRequest {
@@ -374,6 +385,9 @@ pub struct UnloadBrokerRequest {
     /// Per-topic timeout (seconds)
     #[prost(uint32, tag = "6")]
     pub timeout_seconds: u32,
+    /// Proceed even if reliable topics move without their stored messages (local storage).
+    #[prost(bool, tag = "7")]
+    pub force: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct UnloadBrokerResponse {
@@ -390,6 +404,9 @@ pub struct UnloadBrokerResponse {
     pub pending: u32,
     #[prost(string, repeated, tag = "6")]
     pub failed_topics: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Reliable topics whose stored messages stay behind when they move (local storage).
+    #[prost(string, repeated, tag = "7")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// Activate Broker
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -460,6 +477,9 @@ pub struct RebalanceRequest {
     /// Maximum number of topic moves to execute (default: from config)
     #[prost(uint32, optional, tag = "2")]
     pub max_moves: ::core::option::Option<u32>,
+    /// Proceed even if reliable topics move without their stored messages (local storage).
+    #[prost(bool, tag = "3")]
+    pub force: bool,
 }
 /// Response from rebalancing operation
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -476,6 +496,9 @@ pub struct RebalanceResponse {
     /// Error message if success = false
     #[prost(string, tag = "4")]
     pub error_message: ::prost::alloc::string::String,
+    /// Reliable topics whose stored messages stay behind when they move (local storage).
+    #[prost(string, repeated, tag = "5")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// A proposed or executed topic move
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1061,6 +1084,9 @@ pub struct ConfigureLoadManagerRequest {
     pub blacklist_topics: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(bool, tag = "11")]
     pub replace_blacklist: bool,
+    /// Total seconds a broker may stay unresponsive before its topics move (default 32).
+    #[prost(uint64, optional, tag = "12")]
+    pub failover_delay_seconds: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfigureLoadManagerResponse {

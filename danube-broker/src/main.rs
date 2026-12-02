@@ -570,6 +570,8 @@ async fn run_node(args: UpOptions) -> Result<()> {
     let storage_factory_config =
         build_storage_factory_config(&service_config.storage, &service_config.meta_store.data_dir);
     let storage_factory = StorageFactory::new(storage_factory_config, store_arc);
+    // Recovery needs to know which broker it runs on to tell its own sealed topics apart.
+    storage_factory.set_local_broker_id(node_id);
 
     // convenient functions to handle the metadata and configurations required
     // for managing the cluster, namespaces & topics

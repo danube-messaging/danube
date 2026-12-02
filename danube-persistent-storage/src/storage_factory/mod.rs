@@ -39,6 +39,9 @@ pub struct StorageFactory {
     write_buffer: Arc<RwLock<Option<WriteBufferConfig>>>,
     /// Shared Valkey client, lazily initialized on first topic with write_buffer.
     valkey_client: Arc<tokio::sync::RwLock<Option<Arc<ValkeyClient>>>>,
+    /// Id of the broker running this factory (0 until set). Recovery uses it to tell
+    /// whether a sealed topic was sealed by this broker.
+    local_broker_id: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone)]

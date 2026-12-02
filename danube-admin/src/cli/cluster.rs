@@ -107,6 +107,11 @@ enum ClusterCommands {
         min_topic_age_seconds: Option<u64>,
         #[arg(long, value_delimiter = ',', help = "Comma-separated topic patterns to exclude from moves")]
         blacklist_topics: Vec<String>,
+        #[arg(
+            long,
+            help = "Seconds a broker may stay unresponsive before its topics move to other brokers (default 32)"
+        )]
+        failover_delay_seconds: Option<u64>,
         #[arg(long, help = "Replace blacklist with --blacklist-topics (use with empty list to clear)")]
         replace_blacklist: bool,
     },
@@ -259,6 +264,7 @@ pub async fn handle(cmd: Cluster) -> Result<()> {
             min_brokers,
             min_topic_age_seconds,
             blacklist_topics,
+            failover_delay_seconds,
             replace_blacklist,
         } => {
             handle_load_manager(
@@ -274,6 +280,7 @@ pub async fn handle(cmd: Cluster) -> Result<()> {
                 min_topic_age_seconds,
                 blacklist_topics,
                 replace_blacklist,
+                failover_delay_seconds,
             )
             .await
         }
@@ -611,9 +618,11 @@ async fn handle_load_manager(
     min_topic_age_seconds: Option<u64>,
     blacklist_topics: Vec<String>,
     replace_blacklist: bool,
+    failover_delay_seconds: Option<u64>,
 ) -> Result<()> {
     let client = connect_client(conn).await?;
-    let has_updates = assignment_strategy.is_some()
+    let has_updates = failover_delay_seconds.is_some()
+        || assignment_strategy.is_some()
         || load_report_interval_seconds.is_some()
         || rebalancing_enabled.is_some()
         || rebalancing_profile.is_some()
@@ -642,6 +651,7 @@ async fn handle_load_manager(
             min_topic_age_seconds,
             blacklist_topics,
             replace_blacklist,
+            failover_delay_seconds,
         })
         .await?;
     println!("{}", resp.message);

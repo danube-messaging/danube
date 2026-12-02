@@ -1,0 +1,408 @@
+//! Recovery of topic moves and deletions that were interrupted (danube-messaging/danube#256).
+//!
+//! Two parts:
+//!
+//! - [`reclaim_interrupted_moves`] runs on every cluster broker at startup, before it
+//!   loads its topics. An unload cannot survive a restart of the process running it, so
+//!   this broker's own pending unload or rebalance markers were interrupted: they are
+//!   swapped to `reclaim` (compare-and-swap only, never deleted, because this broker reads
+//!   its own replica, which can be behind). Deletions addressed to this broker are
+//!   finished.
+//! - [`Reconciler`] runs on the leader. Once on gaining leadership (after a linearizable
+//!   read) and then every [`SCAN_INTERVAL`], it completes unassigned markers nobody acted
+//!   on, applies the failover delay, gives topics with neither owner nor marker a marker,
+//!   and cleans up deletions whose broker never came back. It never waits inside the
+//!   load manager event loop: a "second look" is the next scan.
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use danube_core::metadata::{MetaOptions, MetadataStore};
+use danube_persistent_storage::StorageFactory;
+use danube_raft::leadership::LeadershipHandle;
+use serde_json::Value;
+use tracing::{debug, info, warn};
+
+use crate::metadata_storage::MetadataStorage;
+use crate::resources::cluster::{marker_from_broker, marker_is_pending_move, new_marker_id};
+use crate::resources::{Resources, BASE_BROKER_PATH, BASE_DELETING_PATH, BASE_UNASSIGNED_PATH};
+use crate::topic_control::TopicManager;
+use crate::utils::join_path;
+
+use super::load_manager::{config::REGISTRATION_TTL_SECONDS, LoadManager};
+
+/// Leader scan interval. Matches the registration renewal and leader check rhythm.
+pub(crate) const SCAN_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the reconciler checks whether this broker is the leader.
+const LEADER_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// How long a deletion may wait for its broker before the leader cleans up shared storage.
+pub(crate) const DELETE_CLEANUP_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Startup step of every cluster broker (fix 3a). Call after the broker state is set and
+/// before `reconcile_topic_assignments` and the broker watcher.
+pub(crate) async fn reclaim_interrupted_moves(
+    broker_id: u64,
+    meta_store: &MetadataStorage,
+    resources: &Resources,
+    topic_manager: &TopicManager,
+) {
+    // 1. Own interrupted unloads and rebalances: hand them back to the leader as `reclaim`.
+    let keys = meta_store
+        .get_childrens(BASE_UNASSIGNED_PATH)
+        .await
+        .unwrap_or_default();
+    for key in keys {
+        let marker = match meta_store.get(&key, MetaOptions::None).await {
+            Ok(Some(m)) => m,
+            _ => continue,
+        };
+        if !marker_is_pending_move(&marker) || marker_from_broker(&marker) != Some(broker_id) {
+            continue;
+        }
+        let id = marker
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(new_marker_id);
+        let reclaim = serde_json::json!({
+            "reason": "reclaim",
+            "from_broker": broker_id,
+            "id": id,
+        });
+        match meta_store
+            .compare_and_swap(&key, Some(marker), reclaim)
+            .await
+        {
+            Ok(true) => info!(key = %key, broker_id, "interrupted move marked for reclaim"),
+            Ok(false) => debug!(key = %key, "marker changed, left to the leader"),
+            Err(e) => warn!(key = %key, error = %e, "reclaim of interrupted move failed"),
+        }
+    }
+
+    // 2. Deletions addressed to this broker that it did not finish before stopping.
+    let keys = meta_store
+        .get_childrens(BASE_DELETING_PATH)
+        .await
+        .unwrap_or_default();
+    for key in keys {
+        let owner = match meta_store.get(&key, MetaOptions::None).await {
+            Ok(Some(m)) => m.get("owner").and_then(|o| o.as_u64()),
+            _ => continue,
+        };
+        if owner != Some(broker_id) {
+            continue;
+        }
+        let topic = match key.strip_prefix(BASE_DELETING_PATH) {
+            Some(t) => t.to_string(),
+            None => continue,
+        };
+        match topic_manager.delete_storage_only(&topic).await {
+            Ok(()) => {
+                let _ = resources.cluster.clear_deleting_marker(&topic).await;
+                info!(topic = %topic, broker_id, "finished an interrupted topic deletion");
+            }
+            Err(e) => warn!(topic = %topic, error = %e, "finishing topic deletion failed"),
+        }
+    }
+}
+
+/// Leader-side reconciliation of unassigned markers, failovers and deletions (fix 3b).
+pub(crate) struct Reconciler {
+    broker_id: u64,
+    meta_store: MetadataStorage,
+    resources: Resources,
+    load_manager: LoadManager,
+    leadership: LeadershipHandle,
+    storage_factory: StorageFactory,
+    /// Marker values seen on the previous scan while their topic had an owner (rule 2)
+    /// or did not exist in its namespace (rule 1).
+    seen_markers: HashMap<String, Value>,
+    /// Topics seen with neither owner nor marker on the previous scan (rule 7).
+    seen_orphans: HashSet<String>,
+    /// Brokers holding assignments while not registered, and since when.
+    missing_since: HashMap<u64, Instant>,
+    /// Delete markers whose broker is not registered, and since when.
+    deleting_since: HashMap<String, Instant>,
+}
+
+impl Reconciler {
+    pub(crate) fn new(
+        broker_id: u64,
+        meta_store: MetadataStorage,
+        resources: Resources,
+        load_manager: LoadManager,
+        leadership: LeadershipHandle,
+        storage_factory: StorageFactory,
+    ) -> Self {
+        Self {
+            broker_id,
+            meta_store,
+            resources,
+            load_manager,
+            leadership,
+            storage_factory,
+            seen_markers: HashMap::new(),
+            seen_orphans: HashSet::new(),
+            missing_since: HashMap::new(),
+            deleting_since: HashMap::new(),
+        }
+    }
+
+    /// Run forever: scan once on gaining leadership, then every `SCAN_INTERVAL`.
+    pub(crate) async fn run(mut self) {
+        let mut was_leader = false;
+        let mut last_scan = Instant::now();
+        let mut ticker = tokio::time::interval(LEADER_CHECK_INTERVAL);
+        loop {
+            ticker.tick().await;
+            if !self.leadership.is_leader() {
+                if was_leader {
+                    self.forget();
+                }
+                was_leader = false;
+                continue;
+            }
+            if !was_leader {
+                // A new leader must see every committed write before deciding anything.
+                if !self.leadership.ensure_linearizable().await {
+                    continue;
+                }
+                info!(broker_id = self.broker_id, "leader: reconciling topic assignments");
+                was_leader = true;
+                self.scan().await;
+                last_scan = Instant::now();
+            } else if last_scan.elapsed() >= SCAN_INTERVAL {
+                self.scan().await;
+                last_scan = Instant::now();
+            }
+        }
+    }
+
+    fn forget(&mut self) {
+        self.seen_markers.clear();
+        self.seen_orphans.clear();
+        self.missing_since.clear();
+        self.deleting_since.clear();
+    }
+
+    /// One reconciliation pass. Public in the crate for tests.
+    pub(crate) async fn scan(&mut self) {
+        let registered: HashSet<u64> = self
+            .load_manager
+            .registered_brokers()
+            .await
+            .into_iter()
+            .collect();
+        self.failovers(&registered).await;
+        self.markers(&registered).await;
+        self.orphans().await;
+        self.deletions(&registered).await;
+    }
+
+    /// Rule 6 with the failover delay: move the topics of a broker that has been
+    /// unregistered for longer than the delay. Never this broker's own topics.
+    async fn failovers(&mut self, registered: &HashSet<u64>) {
+        let assigned: HashSet<u64> = self
+            .meta_store
+            .get_childrens(BASE_BROKER_PATH)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                (parts.len() >= 6).then(|| parts[3].parse::<u64>().ok()).flatten()
+            })
+            .collect();
+        self.missing_since
+            .retain(|b, _| assigned.contains(b) && !registered.contains(b));
+        let wait = Duration::from_secs(
+            self.load_manager
+                .failover_delay_seconds()
+                .saturating_sub(REGISTRATION_TTL_SECONDS),
+        );
+        for b in assigned {
+            if b == self.broker_id || registered.contains(&b) {
+                continue;
+            }
+            let since = *self.missing_since.entry(b).or_insert_with(Instant::now);
+            if since.elapsed() < wait {
+                continue;
+            }
+            info!(broker_id = b, "broker gone past the failover delay, moving its topics");
+            if let Err(e) = self.load_manager.delete_topic_allocation(b).await {
+                warn!(broker_id = b, error = %e, "failover failed");
+            }
+            self.missing_since.remove(&b);
+        }
+    }
+
+    /// Rules 1 to 5 for every `/cluster/unassigned` marker.
+    async fn markers(&mut self, registered: &HashSet<u64>) {
+        let keys = self
+            .meta_store
+            .get_childrens(BASE_UNASSIGNED_PATH)
+            .await
+            .unwrap_or_default();
+        let present: HashSet<String> = keys.iter().cloned().collect();
+        self.seen_markers.retain(|k, _| present.contains(k));
+
+        for key in keys {
+            let marker = match self.meta_store.get(&key, MetaOptions::None).await {
+                Ok(Some(m)) => m,
+                _ => continue,
+            };
+            let topic = match key.strip_prefix(BASE_UNASSIGNED_PATH) {
+                Some(t) => t.to_string(),
+                None => continue,
+            };
+
+            // Rule 1: the topic does not exist (deleted, or creation never finished).
+            // `post_new_topic` writes the marker before the metadata, so only act when
+            // the same marker is still there on the next scan.
+            let exists = self
+                .resources
+                .namespace
+                .check_if_topic_exist(namespace_of(&topic), &topic)
+                .await;
+            let owner = self.load_manager.topic_owner(&topic).await;
+            let owner_registered = owner.map_or(false, |o| registered.contains(&o));
+
+            if !exists || owner_registered {
+                // Rule 2: a registered owner already serves the topic. The marker is
+                // leftover (interrupted unload, crash between assignment and marker
+                // delete), unless an unload is between its two writes: second look.
+                if self.seen_markers.get(&key) == Some(&marker) {
+                    if self.delete_marker_if_unchanged(&key, &marker).await {
+                        info!(key = %key, exists, "removed leftover marker");
+                    }
+                    self.seen_markers.remove(&key);
+                } else {
+                    self.seen_markers.insert(key.clone(), marker);
+                }
+                continue;
+            }
+            self.seen_markers.remove(&key);
+
+            if owner.is_some() {
+                // Owner not registered: `failovers` moves it once the delay has passed.
+                continue;
+            }
+            // Rules 3 to 5: no owner.
+            match self.load_manager.try_assign_marker(&key).await {
+                Ok(outcome) => debug!(key = %key, ?outcome, "reconciled marker"),
+                Err(e) => warn!(key = %key, error = %e, "reconciling marker failed"),
+            }
+        }
+    }
+
+    /// Delete a marker only if it still has the value seen. Swapping to a short-lived
+    /// `done` value first means a marker written meanwhile (another unload) is never lost.
+    async fn delete_marker_if_unchanged(&self, key: &str, seen: &Value) -> bool {
+        let done = serde_json::json!({ "reason": "done", "id": new_marker_id() });
+        match self
+            .meta_store
+            .compare_and_swap(key, Some(seen.clone()), done.clone())
+            .await
+        {
+            Ok(true) => {
+                let _ = self.meta_store.delete(key).await;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Rule 7: a topic in its namespace with neither owner nor marker, seen on two scans
+    /// in a row and not being deleted, gets a marker so the rules above apply.
+    async fn orphans(&mut self) {
+        let mut orphans_now = HashSet::new();
+        for ns in self.resources.cluster.get_namespaces().await {
+            for topic in self.resources.namespace.get_topics_for_namespace(&ns).await {
+                let topic = if topic.starts_with('/') {
+                    topic
+                } else {
+                    format!("/{}", topic)
+                };
+                if self.load_manager.topic_owner(&topic).await.is_some() {
+                    continue;
+                }
+                if self
+                    .resources
+                    .cluster
+                    .get_unassigned_marker(&topic)
+                    .await
+                    .is_some()
+                    || self
+                        .resources
+                        .cluster
+                        .get_deleting_marker(&topic)
+                        .await
+                        .is_some()
+                {
+                    continue;
+                }
+                if self.seen_orphans.contains(&topic) {
+                    let key = join_path(&[BASE_UNASSIGNED_PATH, &topic]);
+                    match self
+                        .meta_store
+                        .compare_and_swap(&key, None, Value::Null)
+                        .await
+                    {
+                        Ok(true) => info!(topic = %topic, "topic had no owner, queued for assignment"),
+                        _ => debug!(topic = %topic, "orphan marker not written"),
+                    }
+                } else {
+                    orphans_now.insert(topic);
+                }
+            }
+        }
+        self.seen_orphans = orphans_now;
+    }
+
+    /// Delete markers whose broker never came back: after `DELETE_CLEANUP_TIMEOUT`,
+    /// remove the shared segments and the marker. Local files can only be removed by
+    /// their broker, at its next startup.
+    async fn deletions(&mut self, registered: &HashSet<u64>) {
+        let keys = self
+            .meta_store
+            .get_childrens(BASE_DELETING_PATH)
+            .await
+            .unwrap_or_default();
+        let present: HashSet<String> = keys.iter().cloned().collect();
+        self.deleting_since.retain(|k, _| present.contains(k));
+        for key in keys {
+            let owner = match self.meta_store.get(&key, MetaOptions::None).await {
+                Ok(Some(m)) => m.get("owner").and_then(|o| o.as_u64()),
+                _ => continue,
+            };
+            if owner.map_or(false, |o| registered.contains(&o)) {
+                self.deleting_since.remove(&key);
+                continue;
+            }
+            let since = *self
+                .deleting_since
+                .entry(key.clone())
+                .or_insert_with(Instant::now);
+            if since.elapsed() < DELETE_CLEANUP_TIMEOUT {
+                continue;
+            }
+            let topic = match key.strip_prefix(BASE_DELETING_PATH) {
+                Some(t) => t.to_string(),
+                None => continue,
+            };
+            if self.storage_factory.has_shared_storage() {
+                if let Err(e) = self.storage_factory.delete_storage_metadata(&topic).await {
+                    warn!(topic = %topic, error = %e, "cleaning up shared storage of a deleted topic failed");
+                    continue;
+                }
+            }
+            let _ = self.meta_store.delete(&key).await;
+            self.deleting_since.remove(&key);
+            info!(topic = %topic, ?owner, "finished a deletion whose broker did not come back");
+        }
+    }
+}
+
+fn namespace_of(topic: &str) -> &str {
+    topic.trim_start_matches('/').split('/').next().unwrap_or("")
+}

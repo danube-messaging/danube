@@ -57,6 +57,7 @@ enum BrokersCommands {
   danube broker unload --broker-id broker-123 --max-parallel 5
   danube broker unload --broker-id broker-123 --namespaces-include default --timeout-seconds 120
   danube broker unload --broker-id broker-123 --namespaces-exclude test
+  danube broker unload --broker-id broker-123 --force   # local storage: reliable topics' data stays behind
 
 Use Cases:
   - Graceful broker shutdown for maintenance
@@ -80,6 +81,8 @@ Use Cases:
         dry_run: bool,
         #[arg(long, default_value_t = 60, help = "Per-topic timeout seconds")]
         timeout_seconds: u32,
+        #[arg(long, help = "Unload even if reliable topics' stored messages stay behind (local storage)")]
+        force: bool,
     },
     #[command(
         about = "Activate a broker (set state to active)",
@@ -129,6 +132,7 @@ Coefficient of Variation (CV):
   danube broker rebalance
   danube broker rebalance --max-moves 10
   danube broker rebalance --max-moves 5 --dry-run
+  danube broker rebalance --force   # local storage: reliable topics' data stays behind
 
 Workflow:
   1. Check current balance: danube broker balance
@@ -151,6 +155,8 @@ When to Use:
         dry_run: bool,
         #[arg(long, help = "Maximum number of topic moves to execute")]
         max_moves: Option<u32>,
+        #[arg(long, help = "Rebalance even if reliable topics' stored messages stay behind (local storage)")]
+        force: bool,
     },
 }
 
@@ -230,6 +236,7 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
             namespaces_exclude,
             dry_run,
             timeout_seconds,
+            force,
         } => {
             let request = UnloadBrokerRequest {
                 broker_id,
@@ -238,8 +245,12 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
                 namespaces_exclude,
                 dry_run,
                 timeout_seconds,
+                force,
             };
             let resp = client.unload_broker(request).await?;
+            for w in &resp.warnings {
+                eprintln!("warning: {}", w);
+            }
             println!(
                 "UnloadBroker started={} total={} succeeded={} failed={} pending={}",
                 resp.started, resp.total, resp.succeeded, resp.failed, resp.pending
@@ -344,9 +355,20 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
             }
         }
 
-        BrokersCommands::Rebalance { dry_run, max_moves } => {
-            let request = RebalanceRequest { dry_run, max_moves };
+        BrokersCommands::Rebalance {
+            dry_run,
+            max_moves,
+            force,
+        } => {
+            let request = RebalanceRequest {
+                dry_run,
+                max_moves,
+                force,
+            };
             let result = client.trigger_rebalance(request).await?;
+            for w in &result.warnings {
+                eprintln!("warning: {}", w);
+            }
 
             if !result.success {
                 eprintln!("❌ Rebalancing failed: {}", result.error_message);

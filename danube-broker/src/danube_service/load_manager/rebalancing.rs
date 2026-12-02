@@ -340,6 +340,10 @@ where
             // Start timing the rebalancing cycle
             let cycle_start = std::time::Instant::now();
 
+            // Automatic rebalancing never moves a reliable topic whose stored messages
+            // would stay behind (local cluster storage): it only improves load.
+            let config = skip_node_bound_topics(&meta_store, &brokers_usage, config).await;
+
             // Step 4: Select one topic to move
             let rebalancing_move = match select_rebalancing_candidate(
                 rankings.clone(),
@@ -780,6 +784,54 @@ where
 ///
 /// ## Returns:
 /// `true` if topic is blacklisted, `false` otherwise
+/// Add the reliable topics to the rebalancing blacklist when cluster storage is local:
+/// moving them would leave their stored messages behind. Manual `danube broker rebalance`
+/// does not use this; it reports them and asks for `--force`.
+async fn skip_node_bound_topics(
+    meta_store: &MetadataStorage,
+    brokers_usage: &Arc<Mutex<HashMap<u64, LoadReport>>>,
+    mut config: config::RebalancingConfig,
+) -> config::RebalancingConfig {
+    let shared = matches!(
+        meta_store
+            .get("/cluster/config/storage", MetaOptions::None)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(|m| m.to_ascii_lowercase()))
+            .as_deref(),
+        Some("shared_fs") | Some("object_store")
+    );
+    if shared {
+        return config;
+    }
+    let topics: Vec<String> = {
+        let usage = brokers_usage.lock().await;
+        usage
+            .values()
+            .flat_map(|r| r.topics.iter().map(|t| t.topic_name.clone()))
+            .collect()
+    };
+    for topic in topics {
+        let path = crate::utils::join_path(&[crate::resources::BASE_TOPICS_PATH, &topic, "delivery"]);
+        let reliable = meta_store
+            .get(&path, MetaOptions::None)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|v| {
+                serde_json::from_value::<danube_core::dispatch_strategy::ConfigDispatchStrategy>(v).ok()
+            })
+            .map_or(false, |d| {
+                matches!(d, danube_core::dispatch_strategy::ConfigDispatchStrategy::Reliable)
+            });
+        if reliable && !config.blacklist_topics.contains(&topic) {
+            config.blacklist_topics.push(topic);
+        }
+    }
+    config
+}
+
 pub(super) fn is_topic_blacklisted(topic_name: &str, blacklist: &[String]) -> bool {
     for pattern in blacklist {
         // Exact match
@@ -946,17 +998,27 @@ pub(super) async fn execute_single_move(
     // Create unassigned marker with rebalance hint
     let unassigned_path = join_path(&[BASE_UNASSIGNED_PATH, &mv.topic_name]);
 
+    // `ready: false` until the source broker has sealed the topic (it flips it via
+    // `mark_topic_unload_ready`). The leader only assigns the target after that.
     let marker = serde_json::json!({
         "reason": "rebalance",
         "from_broker": mv.from_broker,
-        "to_broker": mv.to_broker,  // ← Target broker hint for Step 6
+        "to_broker": mv.to_broker,
+        "ready": false,
+        "id": crate::resources::cluster::new_marker_id(),
         "timestamp": mv.timestamp,
     });
 
-    // Post unassigned marker
-    meta_store
-        .put(&unassigned_path, marker, MetaOptions::None)
-        .await?;
+    // Post the marker only if the topic is not already moving or being assigned.
+    if !meta_store
+        .compare_and_swap(&unassigned_path, None, marker)
+        .await?
+    {
+        return Err(anyhow!(
+            "topic {} is already being moved or assigned",
+            mv.topic_name
+        ));
+    }
 
     // Delete assignment from source broker (triggers unload via watch)
     let assignment_path = join_path(&[

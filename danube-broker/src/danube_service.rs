@@ -4,6 +4,7 @@ mod broker_watcher;
 mod leader_election;
 pub(crate) mod load_manager;
 pub(crate) mod load_report;
+mod reconcile;
 pub(crate) mod metrics_collector;
 mod resource_monitor;
 mod syncronizer;
@@ -282,7 +283,15 @@ impl DanubeService {
         self.reconcile_cluster_config(Some(&cluster.load_manager))
             .await;
 
-        // 5. Reconcile pre-existing topic assignments
+        // 5. Recover this broker's interrupted moves and deletions (#256), then load the
+        //    topics it owns.
+        reconcile::reclaim_interrupted_moves(
+            self.broker_id,
+            &self.meta_store,
+            &self.resources,
+            &self.broker.topic_manager,
+        )
+        .await;
         self.reconcile_topic_assignments().await;
 
         // 6–7. Namespaces + auth cache
@@ -296,7 +305,23 @@ impl DanubeService {
         // 9. Start cluster orchestration services
         self.start_orchestration_services(&mut cluster).await?;
 
-        spawn_graceful_sigterm_drain(self.broker_id, self.resources.clone());
+        // 10. Leader-side reconciliation of interrupted moves, failovers and deletions.
+        //     Started after the broker watcher, so assignments it writes are loaded.
+        let reconciler = reconcile::Reconciler::new(
+            self.broker_id,
+            self.meta_store.clone(),
+            self.resources.clone(),
+            cluster.load_manager.clone(),
+            cluster.leadership.clone(),
+            self.broker.storage_factory().clone(),
+        );
+        tokio::spawn(reconciler.run());
+
+        spawn_graceful_sigterm_drain(
+            self.broker_id,
+            self.resources.clone(),
+            Arc::clone(&self.broker),
+        );
         spawn_dead_node_reaper(
             cluster.raft.clone(),
             cluster.leadership.clone(),
@@ -365,6 +390,9 @@ impl DanubeService {
             .start_broker_grpc(schema_registry, edge_service, Some(admin_impl))
             .await?;
 
+        // 6. Clean shutdown on SIGTERM / Ctrl-C (also as PID 1 in a container).
+        spawn_shutdown_keep_topics(self.broker_id, Arc::clone(&self.broker));
+
         info!(
             broker_id = %self.broker_id,
             "standalone mode: broker active (no leader election, no load manager, no broker watcher)"
@@ -423,6 +451,7 @@ impl DanubeService {
         let server_handle = self
             .start_broker_grpc(schema_registry, edge_service, Some(admin_impl))
             .await?;
+        spawn_shutdown_keep_topics(self.broker_id, Arc::clone(&self.broker));
 
         // 6. Ensure MQTT-mapped topics exist locally in the broker
         let mqtt_topics = edge_svc.mqtt_danube_topics();
@@ -1086,58 +1115,139 @@ pub(crate) fn should_reap_dead_node(
     true
 }
 
-/// On SIGTERM / SIGINT, drain this broker gracefully (mark `"draining"` and schedule
-/// hosted topics for unload) WITHOUT removing the node from Raft membership.
-fn spawn_graceful_sigterm_drain(broker_id: u64, resources: Resources) {
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
-                tokio::select! {
-                    _ = sigterm.recv() => {}
-                    _ = tokio::signal::ctrl_c() => {}
-                }
-            } else {
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tokio::signal::ctrl_c().await;
-        }
+/// Total time a shutdown may take before the process exits anyway. Below the 30s
+/// Kubernetes gives a pod before `SIGKILL`, so the broker exits on its own terms.
+const SHUTDOWN_TIME_LIMIT: Duration = Duration::from_secs(25);
 
-        info!(
-            broker_id,
-            "shutdown signal received: draining broker topics gracefully without removing Raft member"
-        );
-        let broker_key = broker_id.to_string();
-        if let Err(err) = resources
-            .cluster
-            .set_broker_state(&broker_key, "draining", Some("sigterm_drain"))
-            .await
-        {
-            warn!(broker_id, error = %err, "failed to mark broker draining on SIGTERM");
-        }
-        let topics = resources.cluster.get_topics_for_broker(&broker_key).await;
-        let had_topics = !topics.is_empty();
-        for topic in topics {
-            if let Err(err) = resources.cluster.mark_topic_for_unload(&topic, broker_id).await {
-                warn!(broker_id, topic = %topic, error = %err, "failed to mark topic for unload on SIGTERM");
+/// Wait for SIGTERM or Ctrl-C.
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut sigterm) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = sigterm.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
             }
-            if let Err(err) = resources.cluster.schedule_topic_deletion(&broker_key, &topic).await {
-                warn!(broker_id, topic = %topic, error = %err, "failed to schedule topic deletion on SIGTERM");
+            return;
+        }
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Run `work` for at most `SHUTDOWN_TIME_LIMIT`, then exit. A second signal exits at once.
+async fn run_shutdown<F: std::future::Future<Output = ()>>(broker_id: u64, work: F) -> ! {
+    tokio::select! {
+        res = tokio::time::timeout(SHUTDOWN_TIME_LIMIT, work) => {
+            if res.is_err() {
+                warn!(
+                    broker_id,
+                    limit_secs = SHUTDOWN_TIME_LIMIT.as_secs(),
+                    "shutdown did not finish in time, exiting"
+                );
             }
         }
-        if had_topics {
-            tokio::time::sleep(Duration::from_secs(2)).await;
+        _ = wait_for_shutdown_signal() => {
+            warn!(broker_id, "second shutdown signal, exiting now");
         }
-        let _ = resources
-            .cluster
-            .set_broker_state(&broker_key, "drained", Some("sigterm_drain"))
-            .await;
-        info!(broker_id, "graceful drain complete, exiting");
-        std::process::exit(0);
+    }
+    info!(broker_id, "shutdown complete, exiting");
+    std::process::exit(0);
+}
+
+/// Standalone and edge: on SIGTERM / SIGINT, keep every topic on this node, save
+/// subscription progress, close local storage cleanly and exit.
+fn spawn_shutdown_keep_topics(broker_id: u64, broker: Arc<BrokerService>) {
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!(broker_id, "shutdown signal received: saving progress and keeping topics");
+        run_shutdown(broker_id, async move {
+            broker.topic_manager.shutdown_keep_topics().await;
+        })
+        .await
+    });
+}
+
+/// Cluster mode: on SIGTERM / SIGINT, decide whether topics can move.
+///
+/// - **Another broker is registered and active**: drain (mark `"draining"`, hand topics
+///   over with the unload process), WITHOUT removing the node from Raft membership.
+/// - **No other active broker** (single-node cluster, or the last broker standing):
+///   nobody could take the topics, so keep them. Save progress, close storage, exit.
+///   Handing them over would leave them with no owner after the restart (#256).
+///
+/// Either way the process exits within `SHUTDOWN_TIME_LIMIT`: with the rest of the
+/// cluster already gone, Raft writes can wait forever for a quorum.
+fn spawn_graceful_sigterm_drain(broker_id: u64, resources: Resources, broker: Arc<BrokerService>) {
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!(broker_id, "shutdown signal received");
+        run_shutdown(broker_id, async move {
+            let broker_key = broker_id.to_string();
+
+            let mut other_active = 0usize;
+            for b in resources.cluster.get_brokers().await {
+                if b != broker_key && resources.cluster.is_broker_active(&b).await {
+                    other_active += 1;
+                }
+            }
+            if other_active == 0 {
+                info!(broker_id, "no other active broker: keeping topics on this broker");
+                broker.topic_manager.shutdown_keep_topics().await;
+                return;
+            }
+
+            info!(
+                broker_id,
+                other_active,
+                "draining broker topics to other brokers, without removing the Raft member"
+            );
+            if let Err(err) = resources
+                .cluster
+                .set_broker_state(&broker_key, "draining", Some("sigterm_drain"))
+                .await
+            {
+                warn!(broker_id, error = %err, "failed to mark broker draining on SIGTERM");
+            }
+            let shared = broker.storage_factory().has_shared_storage();
+            let topics = resources.cluster.get_topics_for_broker(&broker_key).await;
+            for topic in topics {
+                if !shared
+                    && matches!(
+                        resources.topic.get_dispatch_strategy(&topic).await,
+                        Some(danube_core::dispatch_strategy::ConfigDispatchStrategy::Reliable)
+                    )
+                {
+                    warn!(
+                        broker_id,
+                        topic = %topic,
+                        "reliable topic moves without its stored messages: cluster storage is local"
+                    );
+                }
+                if let Err(err) = resources.cluster.mark_topic_for_unload(&topic, broker_id).await {
+                    warn!(broker_id, topic = %topic, error = %err, "failed to mark topic for unload on SIGTERM");
+                    // Without our marker the owner would only release the topic: keep it.
+                    continue;
+                }
+                if let Err(err) = resources.cluster.schedule_topic_deletion(&broker_key, &topic).await {
+                    warn!(broker_id, topic = %topic, error = %err, "failed to schedule topic deletion on SIGTERM");
+                }
+            }
+            // Wait for the broker watcher to unload the topics (seal, hand over).
+            while !broker.get_topics().is_empty() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            let _ = resources
+                .cluster
+                .set_broker_state(&broker_key, "drained", Some("sigterm_drain"))
+                .await;
+            info!(broker_id, "graceful drain complete");
+        })
+        .await
     });
 }
 

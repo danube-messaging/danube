@@ -40,6 +40,21 @@ impl TopicCluster {
     ) -> Result<(), Status> {
         let ds = self.validate_topic_creation(topic_name, dispatch_strategy).await?;
 
+        // A deletion of a topic with the same name is still running: its owner may still
+        // be removing files, and storage is keyed by topic name.
+        if self
+            .resources
+            .cluster
+            .get_deleting_marker(topic_name)
+            .await
+            .is_some()
+        {
+            return Err(Status::failed_precondition(format!(
+                "topic {} is still being deleted, retry in a moment",
+                topic_name
+            )));
+        }
+
         self.post_new_topic(topic_name, ds, schema_ref, policies)
             .await
             .map_err(|e| {
@@ -329,22 +344,42 @@ impl TopicCluster {
     /// Performs: broker assignment deletion, namespace removal, and metadata cleanup.
     /// Used by cluster mode where topics have broker assignments.
     async fn delete_single_topic(&self, topic_name: &str) -> Result<()> {
-        // Find the broker owning the topic
-        let broker_id = match self
+        let owner = self
             .resources
             .cluster
             .get_broker_for_topic(topic_name)
-            .await
-        {
-            Some(broker_id) => broker_id,
-            None => return Err(anyhow!("Unable to find topic: {}", topic_name)),
-        };
+            .await;
+        let owner_id = owner.as_deref().and_then(|id| id.parse::<u64>().ok());
 
-        // 1) Schedule delete at assigned broker (triggers watch)
+        if owner.is_none() && !self.exists_topic_in_namespace(topic_name).await {
+            return Err(anyhow!("Unable to find topic: {}", topic_name));
+        }
+
+        // 1) Record the deletion, addressed to the owner, before removing the assignment.
+        //    Only this marker lets the owner delete stored data. With no owner (a topic
+        //    left without a broker), the leader cleans shared storage up later.
         self.resources
             .cluster
-            .schedule_topic_deletion(&broker_id, topic_name)
+            .mark_topic_deleting(topic_name, owner_id)
             .await?;
+
+        // 2) Schedule delete at the assigned broker (triggers its watch), or drop the
+        //    pending assignment marker of an unowned topic.
+        match owner {
+            Some(broker_id) => {
+                self.resources
+                    .cluster
+                    .schedule_topic_deletion(&broker_id, topic_name)
+                    .await?;
+            }
+            None => {
+                let path = crate::utils::join_path(&[
+                    crate::resources::BASE_UNASSIGNED_PATH,
+                    topic_name,
+                ]);
+                let _ = self.resources.cluster.delete(&path).await;
+            }
+        }
 
         // 2-3) Shared metadata cleanup
         self.delete_topic_metadata(topic_name).await

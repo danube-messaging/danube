@@ -224,6 +224,30 @@ impl MetadataStore for RaftMetadataStore {
         }
     }
 
+    async fn compare_and_swap(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new_value: Value,
+    ) -> Result<bool> {
+        let resp = self
+            .propose(RaftCommand::CompareAndSwap {
+                key: key.to_string(),
+                expected,
+                new_value,
+                ttl_ms: None,
+            })
+            .await?;
+        match resp {
+            RaftResponse::Ok => Ok(true),
+            RaftResponse::CasFailed { .. } => Ok(false),
+            other => Err(MetadataError::Unknown(format!(
+                "unexpected response: {:?}",
+                other
+            ))),
+        }
+    }
+
     async fn get_bulk(&self, prefix: &str) -> Result<Vec<KeyValueVersion>> {
         let d = self.data.read().await;
         Ok(d.kv

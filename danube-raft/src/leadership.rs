@@ -30,6 +30,13 @@ impl LeadershipHandle {
         metrics.current_leader
     }
 
+    /// Confirm leadership with a quorum and wait until the local state machine has
+    /// applied everything committed so far. Returns `false` when this node is not the
+    /// leader. Reads from the local replica after a `true` see all committed metadata.
+    pub async fn ensure_linearizable(&self) -> bool {
+        self.raft.ensure_linearizable().await.is_ok()
+    }
+
     /// This node's ID.
     pub fn node_id(&self) -> u64 {
         self.node_id

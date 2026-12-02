@@ -61,8 +61,9 @@ jobs:
         env:
           DANUBE_ENDPOINT: http://127.0.0.1:50051
         run: |
-          # Create failover test topic
+          # Create failover test topics: a default one and a reliable one
           ./target/release/danube topic create /default/failover-test
+          ./target/release/danube topic create /default/failover-reliable --intent event_stream
           
           # Verify topic was created successfully
           ./target/release/danube topic describe /default/failover-test || {
@@ -214,7 +215,33 @@ jobs:
             exit 1
           }
           
-          echo "✓ Broker B is operational and serving the failover topic"
+          # The reliable topic fails over too and accepts messages on Broker B.
+          # With local storage its earlier stored messages stay on Broker A (by design),
+          # so only check that it is usable (danube-messaging/danube#256).
+          for i in $(seq 1 12); do
+            if timeout 20 ./target/release/danube produce /default/failover-reliable -m after-failover \
+                --endpoint http://127.0.0.1:6651 > reliable-produce.out 2>&1; then
+              break
+            elif [ $i -eq 12 ]; then
+              cat reliable-produce.out
+              echo "ERROR: reliable topic not usable on Broker B after failover"
+              exit 1
+            fi
+            sleep 5
+          done
+          timeout 20 ./target/release/danube consume /default/failover-reliable -s after -l 1 \
+            --endpoint http://127.0.0.1:6651 > reliable-consume.out 2>&1 &
+          CONSUMER=$!
+          sleep 3
+          ./target/release/danube produce /default/failover-reliable -m delivered --endpoint http://127.0.0.1:6651
+          wait $CONSUMER || true
+          grep -q delivered reliable-consume.out || {
+            cat reliable-consume.out
+            echo "ERROR: reliable topic did not deliver on Broker B"
+            exit 1
+          }
+
+          echo "✓ Broker B is operational and serving the failover topics"
 
       - name: Upload logs on failure
         if: failure()

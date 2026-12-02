@@ -40,7 +40,24 @@ impl StorageFactory {
             metadata_root: config.metadata_root,
             write_buffer: Arc::new(std::sync::RwLock::new(config.write_buffer)),
             valkey_client: Arc::new(tokio::sync::RwLock::new(None)),
+            local_broker_id: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
+    }
+
+    /// Record the id of the broker running this factory. Call once at startup.
+    pub fn set_local_broker_id(&self, broker_id: u64) {
+        self.local_broker_id
+            .store(broker_id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn local_broker_id(&self) -> u64 {
+        self.local_broker_id.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// True when sealed segments go to shared storage (shared filesystem or object store),
+    /// so a sealed reliable topic keeps its data when it moves to another broker.
+    pub fn has_shared_storage(&self) -> bool {
+        !self.current_mode().is_local()
     }
 
     pub fn current_mode(&self) -> super::StorageMode {
@@ -706,6 +723,22 @@ impl StorageFactory {
         Ok(SealInfo {
             last_committed_offset: last_local_wal_offset,
         })
+    }
+
+    /// Close a topic's local storage without sealing, exporting or deleting anything.
+    ///
+    /// Background tasks (segment exporter, retention deleter) are stopped first so none
+    /// of them runs against a closed WAL, then the WAL is shut down (buffered frames are
+    /// written). No metadata is written: used when the topic is released because another
+    /// broker owns it now, and at shutdown when the broker keeps its topics.
+    pub async fn close_topic(&self, topic_name: &str) -> Result<(), PersistentStorageError> {
+        let topic_path = normalize_topic_path(topic_name);
+        self.stop_topic_background_tasks(&topic_path).await;
+        self.sealed_resumed_topics.remove(&topic_path);
+        if let Some((_, wal)) = self.topics.remove(&topic_path) {
+            wal.shutdown().await?;
+        }
+        Ok(())
     }
 
     /// Remove all persistent state associated with a topic.

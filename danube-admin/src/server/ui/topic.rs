@@ -242,6 +242,7 @@ async fn fetch_core_topic_data(
     let desc = state.client.describe_topic(req).await?;
     let req = danube_core::admin_proto::TopicRequest {
         name: topic.to_string(),
+        ..Default::default()
     };
     let subs = state.client.list_subscriptions(req).await?;
     Ok((desc, subs))

@@ -493,6 +493,14 @@ impl SubscriptionEngine {
     /// # Returns
     ///
     /// Always returns `Ok(())`.
+    /// Stop persisting progress for good: no cursor, start position or checkpoint
+    /// writes from now on. Used when another broker took over the topic, so this
+    /// engine's view of the subscription is out of date.
+    pub(crate) fn fence_progress(&mut self) {
+        self.progress_resources = None;
+        self.dirty = false;
+    }
+
     /// Flush the cursor if acks are pending and the debounce interval has elapsed.
     ///
     /// Called from the dispatcher heartbeat. The ack path only flushes when a new

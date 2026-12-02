@@ -238,6 +238,7 @@ pub async fn cluster_rebalance(
     let request = danube_core::admin_proto::RebalanceRequest {
         dry_run: req.dry_run.unwrap_or(false),
         max_moves: req.max_moves,
+        ..Default::default()
     };
     match leader_client.trigger_rebalance(request).await {
         Ok(res) => {

@@ -306,3 +306,39 @@ async fn allocate_monotonic_id_increments_independently() {
     assert_eq!(other2, 2);
 }
 
+
+/// **What**: `compare_and_swap` only writes when the current value matches.
+///
+/// **Why**: Topic move markers are claimed with compare-and-swap so two brokers, or a
+/// deposed and a new leader, can never both win (danube-messaging/danube#256).
+///
+/// **Checks**:
+/// - `expected: None` creates a missing key, and fails once the key exists
+/// - a matching `expected` swaps, a stale one does not and leaves the value unchanged
+#[tokio::test]
+async fn compare_and_swap_writes_only_on_match() {
+    let (node, _tmp) = common::start_cluster().await;
+    let store = &node.store;
+    let key = "/cluster/unassigned/default/cas";
+
+    assert!(store.compare_and_swap(key, None, json!({"v": 1})).await.unwrap());
+    assert!(
+        !store.compare_and_swap(key, None, json!({"v": 2})).await.unwrap(),
+        "create-if-absent must fail when the key exists"
+    );
+    assert!(store
+        .compare_and_swap(key, Some(json!({"v": 1})), json!({"v": 3}))
+        .await
+        .unwrap());
+    assert!(
+        !store
+            .compare_and_swap(key, Some(json!({"v": 1})), json!({"v": 4}))
+            .await
+            .unwrap(),
+        "a stale expected value must not swap"
+    );
+    assert_eq!(
+        store.get(key, MetaOptions::None).await.unwrap(),
+        Some(json!({"v": 3}))
+    );
+}

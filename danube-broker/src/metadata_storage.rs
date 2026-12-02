@@ -96,4 +96,16 @@ impl MetadataStore for MetadataStorage {
             Self::InMemory(s) => s.allocate_monotonic_id(counter_key).await,
         }
     }
+
+    async fn compare_and_swap(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new_value: Value,
+    ) -> Result<bool> {
+        match self {
+            Self::Raft(s) => s.compare_and_swap(key, expected, new_value).await,
+            Self::InMemory(s) => s.compare_and_swap(key, expected, new_value).await,
+        }
+    }
 }

@@ -42,4 +42,17 @@ pub trait MetadataStore: Send + Sync + 'static {
     /// Used for schema ID allocation — eliminates the read-modify-write race
     /// by going through Raft consensus as a single atomic command.
     async fn allocate_monotonic_id(&self, counter_key: &str) -> Result<u64>;
+
+    /// Atomically replace the value at `key` with `new_value`, only if its current
+    /// value equals `expected` (`None` means "the key must not exist").
+    ///
+    /// Returns `Ok(true)` when the swap happened and `Ok(false)` when the current
+    /// value did not match. Used for metadata transitions that more than one broker
+    /// may attempt at the same time (topic move markers).
+    async fn compare_and_swap(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new_value: Value,
+    ) -> Result<bool>;
 }

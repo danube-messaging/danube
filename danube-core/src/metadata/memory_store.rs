@@ -92,10 +92,16 @@ impl MetadataStore for MemoryStore {
         // Access the map directly without creating a new one if it doesn't exist
         if let Some(bmap_ref) = self.inner.get(&map_key) {
             for key in bmap_ref.keys() {
-                if key.starts_with(&minimum_path)
-                    && key.len() > minimum_path.len()
-                    && key.chars().nth(minimum_path.len()).unwrap() == '/'
-                {
+                // Directly under the map prefix (e.g. `/cluster/register`) every key is a
+                // child; deeper paths need a `/` right after the prefix.
+                let is_child = if minimum_path.is_empty() {
+                    !key.is_empty()
+                } else {
+                    key.starts_with(&minimum_path)
+                        && key.len() > minimum_path.len()
+                        && key.chars().nth(minimum_path.len()).unwrap() == '/'
+                };
+                if is_child {
                     // Return full path to match ETCD behavior
                     let full_path = format!("{}/{}", map_prefix, key);
                     child_paths.push(full_path);
@@ -173,6 +179,21 @@ impl MetadataStore for MemoryStore {
         self.put(counter_key, serde_json::json!(next), MetaOptions::None)
             .await?;
         Ok(next)
+    }
+
+    async fn compare_and_swap(
+        &self,
+        key: &str,
+        expected: Option<Value>,
+        new_value: Value,
+    ) -> Result<bool> {
+        // Testing only: not atomic across tasks. Real atomicity comes from Raft.
+        let current = self.get(key, MetaOptions::None).await?;
+        if current != expected {
+            return Ok(false);
+        }
+        self.put(key, new_value, MetaOptions::None).await?;
+        Ok(true)
     }
 
     async fn get_bulk(&self, prefix: &str) -> Result<Vec<KeyValueVersion>> {

@@ -65,6 +65,7 @@ pub async fn trigger_rebalance(client: &Arc<AdminGrpcClient>, params: RebalanceP
     let req = danube_core::admin_proto::RebalanceRequest {
         dry_run: params.dry_run,
         max_moves: params.max_moves,
+        ..Default::default()
     };
 
     match client.trigger_rebalance(req).await {
@@ -74,6 +75,9 @@ pub async fn trigger_rebalance(client: &Arc<AdminGrpcClient>, params: RebalanceP
             }
 
             let mut output = String::new();
+            for w in &response.warnings {
+                output.push_str(&format!("Warning: {}\n", w));
+            }
 
             if params.dry_run {
                 output.push_str("DRY RUN - No changes were made\n\n");
@@ -224,11 +228,15 @@ pub async fn unload_broker(client: &Arc<AdminGrpcClient>, params: UnloadBrokerPa
         namespaces_exclude: vec![],
         dry_run: params.dry_run,
         timeout_seconds: 60,
+        ..Default::default()
     };
 
     match client.unload_broker(req).await {
         Ok(response) => {
             let mut output = String::new();
+            for w in &response.warnings {
+                output.push_str(&format!("Warning: {}\n", w));
+            }
 
             if params.dry_run {
                 output.push_str("DRY RUN - No topics were actually unloaded\n\n");
@@ -834,6 +842,10 @@ pub struct ConfigureLoadManagerParams {
     pub blacklist_topics: Vec<String>,
     #[serde(default)]
     pub replace_blacklist: bool,
+    /// Total seconds a broker may stay unresponsive before its topics move to other
+    /// brokers. Default 32 (the registration TTL).
+    #[serde(default)]
+    pub failover_delay_seconds: Option<u64>,
 }
 
 pub async fn configure_load_manager(
@@ -852,6 +864,7 @@ pub async fn configure_load_manager(
         min_topic_age_seconds: params.min_topic_age_seconds,
         blacklist_topics: params.blacklist_topics,
         replace_blacklist: params.replace_blacklist,
+        failover_delay_seconds: params.failover_delay_seconds,
     };
     match client.configure_load_manager(req).await {
         Ok(resp) => resp.message,

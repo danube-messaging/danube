@@ -326,66 +326,60 @@ impl PersistentStorage for TieredStorage {
             "creating tiered reader"
         );
 
+        let ranges = tier_ranges(
+            start_offset,
+            warm_start,
+            hot_start,
+            self.cold.is_some(),
+            self.warm.is_some(),
+        );
+
         // --- Cold Tier (S3) ---
-        let cold_stream: Option<TopicStream> = if let Some(ref cold) = self.cold {
-            if start_offset < warm_start {
-                let end = warm_start.saturating_sub(1);
+        let cold_stream: Option<TopicStream> = match (&self.cold, ranges.cold) {
+            (Some(cold), Some((from, end))) => {
                 info!(
                     target = "tiered_storage",
                     topic = %self.topic_path,
-                    start = start_offset,
+                    start = from,
                     end = end,
                     "reading from Cold Tier (S3)"
                 );
                 counter!(DURABLE_HISTORY_TO_HOT_TOTAL.name, "topic" => topic_name.to_string())
                     .increment(1);
-                Some(cold.read_range(start_offset, Some(end)).await?)
-            } else {
+                Some(cold.read_range(from, Some(end)).await?)
+            }
+            _ => {
+                // No Cold Tier — if the requested offset is before the Warm Tier, it's a gap
+                if self.cold.is_none() && start_offset < warm_start {
+                    warn!(
+                        target = "tiered_storage",
+                        topic = %self.topic_path,
+                        start = start_offset,
+                        warm_start = warm_start,
+                        "requested offset is before warm tier but no cold tier is configured — data may be unavailable"
+                    );
+                }
                 None
             }
-        } else {
-            // No Cold Tier — if the requested offset is before the Warm Tier, it's a gap
-            if start_offset < warm_start {
-                warn!(
-                    target = "tiered_storage",
-                    topic = %self.topic_path,
-                    start = start_offset,
-                    warm_start = warm_start,
-                    "requested offset is before warm tier but no cold tier is configured — data may be unavailable"
-                );
-            }
-            None
         };
 
         // --- Warm Tier (Valkey) ---
-        let warm_stream: Option<TopicStream> = if let Some(ref warm) = self.warm {
-            let warm_read_start = std::cmp::max(start_offset, warm_start);
-            if warm_read_start < hot_start {
-                let end = hot_start.saturating_sub(1);
+        let warm_stream: Option<TopicStream> = match (&self.warm, ranges.warm) {
+            (Some(warm), Some((from, end))) => {
                 debug!(
                     target = "tiered_storage",
                     topic = %self.topic_path,
-                    start = warm_read_start,
+                    start = from,
                     end = end,
                     "reading from Warm Tier (Valkey)"
                 );
-                Some(warm.reader.read_range(warm_read_start, end).await?)
-            } else {
-                None
+                Some(warm.reader.read_range(from, end).await?)
             }
-        } else {
-            None
+            _ => None,
         };
 
         // --- Hot Tier (WAL) ---
-        // When no Cold or Warm tier contributed a stream, let the WAL try from
-        // the original requested offset — the WAL's StatefulReader can still
-        // replay from physical files on disk even if they predate the checkpoint.
-        let hot_read_start = if cold_stream.is_none() && warm_stream.is_none() {
-            start_offset
-        } else {
-            std::cmp::max(start_offset, hot_start)
-        };
+        let hot_read_start = ranges.hot_from;
         let hot_stream = self
             .hot
             .create_hot_reader(topic_name, hot_read_start, false)
@@ -428,8 +422,121 @@ impl PersistentStorage for TieredStorage {
     }
 }
 
+/// Offset ranges each tier serves for a historical read from `start`.
+#[derive(Debug, PartialEq)]
+pub(crate) struct TierRanges {
+    /// Inclusive range read from the Cold Tier (durable segments).
+    pub(crate) cold: Option<(u64, u64)>,
+    /// Inclusive range read from the Warm Tier (Valkey).
+    pub(crate) warm: Option<(u64, u64)>,
+    /// First offset read from the Hot Tier (local WAL).
+    pub(crate) hot_from: u64,
+}
+
+/// Split a read from `start` into contiguous, non-overlapping tier ranges.
+///
+/// - Cold covers `[start, min(warm_start, hot_start))`. Valkey can be trimmed further
+///   than local retention (`warm_start > hot_start`); Cold must still stop before
+///   `hot_start`, or the Hot reader replays the overlap and offsets are delivered twice.
+/// - Warm covers `[max(start, warm_start), hot_start)`.
+/// - Hot starts at `hot_start`. When neither Cold nor Warm contributes, it starts at
+///   `start`: the WAL can still replay files on disk that predate the checkpoint.
+pub(crate) fn tier_ranges(
+    start: u64,
+    warm_start: u64,
+    hot_start: u64,
+    has_cold: bool,
+    has_warm: bool,
+) -> TierRanges {
+    let cold_end_exclusive = warm_start.min(hot_start);
+    let cold = (has_cold && start < cold_end_exclusive).then(|| (start, cold_end_exclusive - 1));
+    let warm_from = start.max(warm_start);
+    let warm = (has_warm && warm_from < hot_start).then(|| (warm_from, hot_start - 1));
+    let hot_from = if cold.is_none() && warm.is_none() {
+        start
+    } else {
+        start.max(hot_start)
+    };
+    TierRanges {
+        cold,
+        warm,
+        hot_from,
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::{tier_ranges, TierRanges};
+
+    /// The CI failure: Valkey trimmed past the start of the local WAL (warm_start 115,
+    /// hot_start 1). Cold used to read 0..=114 and Hot replayed from 1.
+    #[test]
+    fn tier_ranges_never_overlap_when_warm_is_trimmed_past_hot() {
+        assert_eq!(
+            tier_ranges(0, 115, 1, true, true),
+            TierRanges { cold: Some((0, 0)), warm: None, hot_from: 1 }
+        );
+    }
+
+    #[test]
+    fn tier_ranges_cold_warm_hot_are_contiguous() {
+        assert_eq!(
+            tier_ranges(0, 40, 80, true, true),
+            TierRanges { cold: Some((0, 39)), warm: Some((40, 79)), hot_from: 80 }
+        );
+        // Start inside the warm range: no cold.
+        assert_eq!(
+            tier_ranges(50, 40, 80, true, true),
+            TierRanges { cold: None, warm: Some((50, 79)), hot_from: 80 }
+        );
+        // Start inside the hot range: hot only.
+        assert_eq!(
+            tier_ranges(90, 40, 80, true, true),
+            TierRanges { cold: None, warm: None, hot_from: 90 }
+        );
+    }
+
+    #[test]
+    fn tier_ranges_without_warm_or_cold() {
+        // No Valkey: warm_start is hot_start, cold covers up to it.
+        assert_eq!(
+            tier_ranges(0, 80, 80, true, false),
+            TierRanges { cold: Some((0, 79)), warm: None, hot_from: 80 }
+        );
+        // No cold tier: the WAL tries from the requested offset.
+        assert_eq!(
+            tier_ranges(0, 80, 80, false, false),
+            TierRanges { cold: None, warm: None, hot_from: 0 }
+        );
+    }
+
+    /// Every offset from start onward is covered exactly once, for all orderings.
+    #[test]
+    fn tier_ranges_cover_each_offset_once() {
+        for start in 0..12u64 {
+            for warm_start in 0..12u64 {
+                for hot_start in 0..12u64 {
+                    let r = tier_ranges(start, warm_start, hot_start, true, true);
+                    let mut seen = vec![0u32; 20];
+                    for (from, end) in [r.cold, r.warm].into_iter().flatten() {
+                        for o in from..=end {
+                            seen[o as usize] += 1;
+                        }
+                    }
+                    for o in r.hot_from..20 {
+                        seen[o as usize] += 1;
+                    }
+                    for o in start..20 {
+                        assert_eq!(
+                            seen[o as usize], 1,
+                            "offset {o} start={start} warm={warm_start} hot={hot_start} {r:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     use super::*;
     use danube_core::message::MessageID;
     use std::collections::HashMap;

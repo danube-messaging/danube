@@ -153,6 +153,20 @@ pub struct LoadManagerConfig {
     /// Automated rebalancing configuration
     #[serde(default)]
     pub rebalancing: RebalancingConfig,
+
+    /// Total time (seconds) a broker may stay unresponsive before its topics move to
+    /// other brokers. Default 32, the broker registration TTL. Larger values give a
+    /// restarting broker (for example a rescheduled pod with its volume) time to come
+    /// back and keep its topics; values at or below 32 fail over at the TTL.
+    #[serde(default = "default_failover_delay")]
+    pub failover_delay_seconds: u64,
+}
+
+/// Broker registration TTL in cluster mode (seconds).
+pub(crate) const REGISTRATION_TTL_SECONDS: u64 = 32;
+
+pub(crate) fn default_failover_delay() -> u64 {
+    REGISTRATION_TTL_SECONDS
 }
 
 impl AssignmentStrategy {
@@ -203,6 +217,7 @@ impl Default for LoadManagerConfig {
             assignment_strategy: AssignmentStrategy::default(),
             load_report_interval_seconds: default_load_report_interval(),
             rebalancing: RebalancingConfig::default(),
+            failover_delay_seconds: default_failover_delay(),
         }
     }
 }

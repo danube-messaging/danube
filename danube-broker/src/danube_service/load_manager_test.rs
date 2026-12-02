@@ -24,6 +24,33 @@ async fn create_test_load_manager() -> LoadManager {
     LoadManager::new(1, meta_store)
 }
 
+/// Register brokers and store a marker the way production does, and return the watch
+/// event for it. The load manager reads the current marker from the store, not the
+/// event payload, and only assigns to registered brokers.
+async fn store_marker(lm: &LoadManager, brokers: &[u64], topic: &str, marker: Value) -> WatchEvent {
+    for b in brokers {
+        lm.meta_store
+            .put(
+                &format!("{}/{}", BASE_REGISTER_PATH, b),
+                serde_json::json!({"broker_url": format!("http://b{}", b)}),
+                MetaOptions::None,
+            )
+            .await
+            .unwrap();
+    }
+    let key = format!("{}{}", BASE_UNASSIGNED_PATH, topic);
+    lm.meta_store
+        .put(&key, marker.clone(), MetaOptions::None)
+        .await
+        .unwrap();
+    WatchEvent::Put {
+        key: key.into_bytes(),
+        value: serde_json::to_vec(&marker).unwrap(),
+        mod_revision: None,
+        version: None,
+    }
+}
+
 // ============================================================================
 // Imbalance Detection Tests
 // ============================================================================
@@ -718,25 +745,29 @@ async fn test_assign_topic_respects_rebalance_hint() {
     );
     drop(brokers);
 
-    // Create rebalance marker with target broker hint
-    let marker = serde_json::json!({
-        "reason": "rebalance",
-        "from_broker": 1,
-        "to_broker": 2,  // Target hint - should be used!
-        "timestamp": 1234567890
-    });
-
-    let event = WatchEvent::Put {
-        key: format!("{}/default/test-topic", BASE_UNASSIGNED_PATH)
-            .as_bytes()
-            .to_vec(),
-        value: serde_json::to_vec(&marker).unwrap(),
-        mod_revision: None,
-        version: None,
+    let rebalance = |ready: bool| {
+        serde_json::json!({
+            "reason": "rebalance",
+            "from_broker": 1,
+            "to_broker": 2,  // Target hint - should be used!
+            "ready": ready,
+            "timestamp": 1234567890
+        })
     };
 
-    // Assign topic
-    lm.assign_topic_to_broker(event).await;
+    // Not sealed by the source broker yet: the target must not be assigned
+    // (the source still owns the data).
+    let ev = store_marker(&lm, &[1, 2], "/default/test-topic", rebalance(false)).await;
+    lm.assign_topic_to_broker(ev).await;
+    let early = format!("{}/2/default/test-topic", BASE_BROKER_PATH);
+    assert!(
+        lm.meta_store.get(&early, MetaOptions::None).await.unwrap().is_none(),
+        "rebalance must wait for ready: true"
+    );
+
+    // Sealed: assign to the hinted target.
+    let ev = store_marker(&lm, &[1, 2], "/default/test-topic", rebalance(true)).await;
+    lm.assign_topic_to_broker(ev).await;
 
     // Verify topic was assigned to broker 2 (the hint), NOT broker 1 (least loaded)
     let assignment_path = format!("{}/2/default/test-topic", BASE_BROKER_PATH);
@@ -808,14 +839,7 @@ async fn test_assign_topic_unload_marker_waits_until_ready() {
         "ready": false
     });
 
-    let event = WatchEvent::Put {
-        key: format!("{}/default/unload-topic", BASE_UNASSIGNED_PATH)
-            .as_bytes()
-            .to_vec(),
-        value: serde_json::to_vec(&marker).unwrap(),
-        mod_revision: None,
-        version: None,
-    };
+    let event = store_marker(&lm, &[1, 2], "/default/unload-topic", marker).await;
 
     lm.assign_topic_to_broker(event).await;
 
@@ -870,14 +894,7 @@ async fn test_assign_topic_unload_marker_still_works() {
         "ready": true
     });
 
-    let event = WatchEvent::Put {
-        key: format!("{}/default/unload-topic", BASE_UNASSIGNED_PATH)
-            .as_bytes()
-            .to_vec(),
-        value: serde_json::to_vec(&marker).unwrap(),
-        mod_revision: None,
-        version: None,
-    };
+    let event = store_marker(&lm, &[1, 2], "/default/unload-topic", marker).await;
 
     // Assign topic
     lm.assign_topic_to_broker(event).await;
@@ -945,4 +962,135 @@ async fn test_start_rebalancing_loop_basic() {
     handle.abort();
 
     // If we got here without panicking, the loop started successfully
+}
+
+
+// ============================================================================
+// Claim-then-assign rules (danube-messaging/danube#256 fix 3)
+// ============================================================================
+
+fn marker_key(topic: &str) -> String {
+    format!("{}{}", BASE_UNASSIGNED_PATH, topic)
+}
+
+async fn owner_of(lm: &LoadManager, topic: &str) -> Option<u64> {
+    lm.topic_owner(topic).await
+}
+
+/// An unload still sealing on a registered source broker is not assigned yet.
+#[tokio::test]
+async fn assign_waits_for_pending_move_of_registered_broker() {
+    let mut lm = create_test_load_manager().await;
+    let m = serde_json::json!({"reason": "unload", "from_broker": 1, "ready": false, "id": "a"});
+    store_marker(&lm, &[1, 2], "/default/w", m.clone()).await;
+    let out = lm.try_assign_marker(&marker_key("/default/w")).await.unwrap();
+    assert_eq!(out, AssignOutcome::Waiting);
+    assert_eq!(owner_of(&lm, "/default/w").await, None);
+    assert_eq!(
+        lm.meta_store.get(&marker_key("/default/w"), MetaOptions::None).await.unwrap(),
+        Some(m),
+        "marker untouched"
+    );
+}
+
+/// The source broker of a pending move is gone (not registered): the move was
+/// interrupted, so another active broker takes the topic.
+#[tokio::test]
+async fn assign_interrupted_move_of_unregistered_broker() {
+    let mut lm = create_test_load_manager().await;
+    let m = serde_json::json!({"reason": "unload", "from_broker": 9, "ready": false, "id": "b"});
+    store_marker(&lm, &[1, 2], "/default/x", m).await;
+    let out = lm.try_assign_marker(&marker_key("/default/x")).await.unwrap();
+    assert!(matches!(out, AssignOutcome::Assigned(1) | AssignOutcome::Assigned(2)), "{:?}", out);
+    assert!(owner_of(&lm, "/default/x").await.is_some());
+    assert!(
+        lm.meta_store.get(&marker_key("/default/x"), MetaOptions::None).await.unwrap().is_none(),
+        "marker removed after the assignment"
+    );
+}
+
+/// A broker that restarted during its unload reclaims the topic: it goes back to it.
+#[tokio::test]
+async fn assign_reclaim_goes_back_to_source() {
+    let mut lm = create_test_load_manager().await;
+    let m = serde_json::json!({"reason": "reclaim", "from_broker": 2, "id": "c"});
+    store_marker(&lm, &[1, 2], "/default/y", m).await;
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/y")).await.unwrap(),
+        AssignOutcome::Assigned(2)
+    );
+    assert_eq!(owner_of(&lm, "/default/y").await, Some(2));
+}
+
+/// A single-broker cluster: an unload that finished (`ready: true`) has nowhere else
+/// to go, so it returns to its source instead of staying stranded (the #256 case).
+#[tokio::test]
+async fn assign_ready_unload_falls_back_to_only_broker() {
+    let mut lm = create_test_load_manager().await;
+    let m = serde_json::json!({"reason": "unload", "from_broker": 1, "ready": true});
+    store_marker(&lm, &[1], "/default/only", m).await;
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/only")).await.unwrap(),
+        AssignOutcome::Assigned(1)
+    );
+}
+
+/// A claim whose target is gone is re-claimed for an active broker.
+#[tokio::test]
+async fn assign_reclaims_when_claim_target_is_gone() {
+    let mut lm = create_test_load_manager().await;
+    let m = serde_json::json!({"reason": "assigning", "to_broker": 7, "from_broker": null, "id": "d"});
+    store_marker(&lm, &[1, 2], "/default/z", m).await;
+    let out = lm.try_assign_marker(&marker_key("/default/z")).await.unwrap();
+    assert!(matches!(out, AssignOutcome::Assigned(1) | AssignOutcome::Assigned(2)), "{:?}", out);
+    assert_eq!(
+        lm.meta_store
+            .get(&format!("{}/7/default/z", BASE_BROKER_PATH), MetaOptions::None)
+            .await
+            .unwrap(),
+        None,
+        "never assigned to the unregistered target"
+    );
+}
+
+/// A topic that already has an owner is never assigned a second time.
+#[tokio::test]
+async fn assign_never_gives_a_second_owner() {
+    let mut lm = create_test_load_manager().await;
+    store_marker(&lm, &[1, 2], "/default/o", Value::Null).await;
+    lm.meta_store
+        .put(&format!("{}/2/default/o", BASE_BROKER_PATH), Value::Null, MetaOptions::None)
+        .await
+        .unwrap();
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/o")).await.unwrap(),
+        AssignOutcome::HasOwner
+    );
+    assert!(lm
+        .meta_store
+        .get(&format!("{}/1/default/o", BASE_BROKER_PATH), MetaOptions::None)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// A new topic (`null` marker) is assigned and its marker removed; no registered
+/// broker means it waits.
+#[tokio::test]
+async fn assign_new_topic_and_no_broker() {
+    let mut lm = create_test_load_manager().await;
+    store_marker(&lm, &[], "/default/n", Value::Null).await;
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/n")).await.unwrap(),
+        AssignOutcome::NoBroker
+    );
+    store_marker(&lm, &[3], "/default/n", Value::Null).await;
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/n")).await.unwrap(),
+        AssignOutcome::Assigned(3)
+    );
+    assert_eq!(
+        lm.try_assign_marker(&marker_key("/default/n")).await.unwrap(),
+        AssignOutcome::NoMarker
+    );
 }

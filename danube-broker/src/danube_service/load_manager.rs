@@ -14,7 +14,6 @@ use danube_core::metadata::{MetaOptions, MetadataError, MetadataStore, WatchEven
 use futures::stream::StreamExt;
 use metrics::counter;
 use rebalancing::{ImbalanceMetrics, RebalancingMove};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -59,6 +58,25 @@ pub(crate) struct LoadManager {
     assignment_strategy: Arc<std::sync::RwLock<config::AssignmentStrategy>>,
     load_report_interval_seconds: Arc<std::sync::atomic::AtomicU64>,
     rebalancing_config: Arc<std::sync::RwLock<Option<config::RebalancingConfig>>>,
+    /// Total time a broker may stay unresponsive before its topics move (seconds).
+    failover_delay_seconds: Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Result of [`LoadManager::try_assign_marker`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum AssignOutcome {
+    /// No marker at that key (already handled).
+    NoMarker,
+    /// The topic already has an owner; the leader scan decides about the marker.
+    HasOwner,
+    /// An unload or rebalance is still sealing on its source broker.
+    Waiting,
+    /// No registered and active broker to assign to.
+    NoBroker,
+    /// Another claim or a newer marker won.
+    ClaimLost,
+    /// Assigned to this broker.
+    Assigned(u64),
 }
 
 impl LoadManager {
@@ -90,6 +108,9 @@ impl LoadManager {
             assignment_strategy: Arc::new(std::sync::RwLock::new(assignment_strategy)),
             load_report_interval_seconds: Arc::new(std::sync::atomic::AtomicU64::new(30)),
             rebalancing_config: Arc::new(std::sync::RwLock::new(rebalancing_config)),
+            failover_delay_seconds: Arc::new(std::sync::atomic::AtomicU64::new(
+                config::default_failover_delay(),
+            )),
         }
     }
 
@@ -113,6 +134,16 @@ impl LoadManager {
                 .expect("rebalancing config lock");
             *rebalancing = Some(cfg.rebalancing);
         }
+        self.failover_delay_seconds.store(
+            cfg.failover_delay_seconds,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Total time a broker may stay unresponsive before its topics move (seconds).
+    pub(crate) fn failover_delay_seconds(&self) -> u64 {
+        self.failover_delay_seconds
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Return a snapshot of the effective LoadManagerConfig.
@@ -136,6 +167,7 @@ impl LoadManager {
             assignment_strategy,
             load_report_interval_seconds,
             rebalancing,
+            failover_delay_seconds: self.failover_delay_seconds(),
         }
     }
 
@@ -210,30 +242,25 @@ impl LoadManager {
     /// 3. **Deserialize Load Reports**: Converts JSON data to `LoadReport` structs
     /// 4. **Update Internal State**: Populates the `brokers_usage` HashMap
     pub(crate) async fn fetch_initial_load(&self) -> Result<()> {
-        // Query all broker load reports from metadata store
-        let response = self
-            .meta_store
-            .get(BASE_BROKER_LOAD_PATH, MetaOptions::WithPrefix)
-            .await?;
-
-        if let Some(Value::Object(map)) = response {
-            let mut brokers_usage = self.brokers_usage.lock().await;
-
-            for (key, value) in map {
-                // Extract broker ID from the key path
-                if let Some(broker_id_str) = key.strip_prefix(BASE_BROKER_LOAD_PATH) {
-                    if let Ok(broker_id) = broker_id_str.parse::<u64>() {
-                        // Deserialize JSON to LoadReport struct
-                        if let Ok(load_report) = serde_json::from_value::<LoadReport>(value) {
-                            brokers_usage.insert(broker_id, load_report);
-                        } else {
-                            return Err(anyhow!(
-                                "Failed to deserialize LoadReport for broker_id: {}",
-                                broker_id
-                            ));
-                        }
-                    }
+        // `get_bulk` returns every key under the prefix. (`get` with `WithPrefix` returns
+        // only the first value, which left the load view empty after a restart.)
+        let entries = self.meta_store.get_bulk(BASE_BROKER_LOAD_PATH).await?;
+        let mut brokers_usage = self.brokers_usage.lock().await;
+        for entry in entries {
+            let broker_id = match entry
+                .key
+                .rsplit('/')
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                Some(id) => id,
+                None => continue,
+            };
+            match serde_json::from_slice::<LoadReport>(&entry.value) {
+                Ok(load_report) => {
+                    brokers_usage.insert(broker_id, load_report);
                 }
+                Err(e) => warn!(broker_id, error = %e, "skipping unreadable load report"),
             }
         }
         Ok(())
@@ -243,28 +270,16 @@ impl LoadManager {
     /// This ensures all registered brokers participate in topic assignment immediately,
     /// even if they haven't published a load report yet.
     async fn fetch_registered_brokers(&self) -> Result<()> {
-        let response = self
-            .meta_store
-            .get(BASE_REGISTER_PATH, MetaOptions::WithPrefix)
-            .await?;
-
-        if let Some(Value::Object(map)) = response {
-            let mut brokers_usage = self.brokers_usage.lock().await;
-
-            for (key, _value) in map {
-                // Extract broker ID from the key path: /cluster/register/{broker_id}
-                if let Some(broker_id_str) = key.strip_prefix(&format!("{}/", BASE_REGISTER_PATH)) {
-                    if let Ok(broker_id) = broker_id_str.parse::<u64>() {
-                        // Only add if not already present (don't overwrite existing load data)
-                        if !brokers_usage.contains_key(&broker_id) {
-                            info!(
-                                broker_id = %broker_id,
-                                "initializing registered broker with empty load report"
-                            );
-                            brokers_usage.insert(broker_id, LoadReport::empty(broker_id));
-                        }
-                    }
-                }
+        let registered = self.registered_brokers().await;
+        let mut brokers_usage = self.brokers_usage.lock().await;
+        for broker_id in registered {
+            // Only add if not already present (don't overwrite existing load data)
+            if !brokers_usage.contains_key(&broker_id) {
+                info!(
+                    broker_id = %broker_id,
+                    "initializing registered broker with empty load report"
+                );
+                brokers_usage.insert(broker_id, LoadReport::empty(broker_id));
             }
         }
         Ok(())
@@ -386,7 +401,7 @@ impl LoadManager {
         state: LeaderElectionState,
     ) -> Result<()> {
         // Only leader assigns topics
-        if state == LeaderElectionState::Following {
+        if state != LeaderElectionState::Leading {
             return Ok(());
         }
 
@@ -442,7 +457,7 @@ impl LoadManager {
         state: LeaderElectionState,
     ) -> Result<()> {
         // Only leader handles broker registration
-        if state == LeaderElectionState::Following {
+        if state != LeaderElectionState::Leading {
             return Ok(());
         }
 
@@ -459,7 +474,25 @@ impl LoadManager {
                     }
                 };
 
+                // The leader is processing this event, so it is alive. Its own
+                // registration expired because it was paused (laptop sleep, VM pause,
+                // long GC): it registers again on its next renewal. Never fail over
+                // the leader's own topics, in particular on a single-broker cluster.
+                if remove_broker == self.broker_id {
+                    warn!(
+                        broker_id = %remove_broker,
+                        "own registration expired while this broker was paused, keeping its topics"
+                    );
+                    return Ok(());
+                }
+
                 info!(broker_id = %remove_broker, "broker is no longer alive");
+
+                // A failover delay longer than the registration TTL: the leader's
+                // reconciler moves the topics once the broker has been gone that long.
+                let delay_after_ttl = self
+                    .failover_delay_seconds()
+                    .saturating_sub(config::REGISTRATION_TTL_SECONDS);
 
                 // Remove from brokers usage
                 {
@@ -471,6 +504,15 @@ impl LoadManager {
                 {
                     let mut rankings_lock = self.rankings.lock().await;
                     rankings_lock.retain(|&(entry_id, _)| entry_id != remove_broker);
+                }
+
+                if delay_after_ttl > 0 {
+                    info!(
+                        broker_id = %remove_broker,
+                        wait_secs = delay_after_ttl,
+                        "failover delayed, the broker may still come back"
+                    );
+                    return Ok(());
                 }
 
                 // Trigger topic reassignment for failed broker
@@ -529,7 +571,7 @@ impl LoadManager {
         .await?;
 
         // Only leader proceeds with rankings calculation
-        if state == LeaderElectionState::Following {
+        if state != LeaderElectionState::Leading {
             return Ok(());
         }
 
@@ -550,179 +592,243 @@ impl LoadManager {
         Ok(())
     }
 
-    // Post the topic on the broker address /cluster/brokers/{broker-id}/{namespace}/{topic}
-    // to be further read and processed by the selected broker
-    async fn assign_topic_to_broker(&mut self, event: WatchEvent) {
-        match event {
-            WatchEvent::Put { key, value, .. } => {
-                // Convert key from bytes to string
-                let key_str = match std::str::from_utf8(&key) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        error!(error = %e, "invalid UTF-8 in key");
-                        return;
-                    }
-                };
-
-                let parts: Vec<_> = key_str.split(BASE_UNASSIGNED_PATH).collect();
-                let topic_name = parts[1];
-
-                // Parse unload/rebalance marker to determine assignment strategy
-                let mut exclude_broker: Option<u64> = None;
-                let mut target_broker_hint: Option<u64> = None;
-                let mut unload_ready = true;
-
-                if !value.is_empty() {
-                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&value) {
-                        if let Some(obj) = val.as_object() {
-                            let reason = obj.get("reason").and_then(|v| v.as_str());
-
-                            // Handle unload (exclude source broker)
-                            if reason == Some("unload") {
-                                if let Some(from_broker) =
-                                    obj.get("from_broker").and_then(|v| v.as_u64())
-                                {
-                                    exclude_broker = Some(from_broker);
-                                }
-                                unload_ready =
-                                    obj.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
-                            }
-
-                            // Handle rebalance (prefer target broker)
-                            if reason == Some("rebalance") {
-                                if let Some(from_broker) =
-                                    obj.get("from_broker").and_then(|v| v.as_u64())
-                                {
-                                    exclude_broker = Some(from_broker);
-                                }
-                                if let Some(to_broker) =
-                                    obj.get("to_broker").and_then(|v| v.as_u64())
-                                {
-                                    target_broker_hint = Some(to_broker);
-                                }
-                            }
-                        }
-                    }
+    /// Event-path entry: assign the topic of an `/cluster/unassigned` Put event.
+    ///
+    /// The event payload is ignored: the current marker is read from the store, so a
+    /// queued event that is out of date cannot cause a wrong assignment.
+    pub(crate) async fn assign_topic_to_broker(&mut self, event: WatchEvent) {
+        if let WatchEvent::Put { key, .. } = event {
+            if let Ok(key_str) = std::str::from_utf8(&key) {
+                if let Err(e) = self.try_assign_marker(key_str).await {
+                    error!(key = %key_str, error = %e, "topic assignment failed");
                 }
-
-                if exclude_broker.is_some() && !unload_ready {
-                    return;
-                }
-
-                // Select broker based on marker type and hints
-                let broker_id = if let Some(target) = target_broker_hint {
-                    // Priority 1: Rebalancing - prefer the target broker hint
-                    if self.is_broker_active(target).await {
-                        target
-                    } else {
-                        // Fallback: Target broker is not active, select alternative
-                        warn!(
-                            topic = %topic_name,
-                            target_broker = %target,
-                            "rebalance target broker is not active, selecting alternative"
-                        );
-                        match self
-                            .get_next_broker_excluding(exclude_broker.unwrap_or(0))
-                            .await
-                        {
-                            Ok(id) => id,
-                            Err(e) => {
-                                error!(topic = %topic_name, error = %e, "cannot select alternative broker");
-                                return;
-                            }
-                        }
-                    }
-                } else if let Some(ex) = exclude_broker {
-                    // Priority 2: Unload - exclude source broker, use rankings
-                    match self.get_next_broker_excluding(ex).await {
-                        Ok(id) => id,
-                        Err(e) => {
-                            error!(topic = %topic_name, error = %e, "cannot reassign topic for unload");
-                            return;
-                        }
-                    }
-                } else {
-                    // Priority 3: Normal assignment - use rankings
-                    self.get_next_broker().await
-                };
-
-                let path = join_path(&[BASE_BROKER_PATH, &broker_id.to_string(), topic_name]);
-
-                match self
-                    .meta_store
-                    .put(&path, serde_json::Value::Null, MetaOptions::None)
-                    .await
-                {
-                    Ok(_) => {
-                        info!(
-                            topic = %topic_name,
-                            broker_id = %broker_id,
-                            "the topic was successfully assigned to broker"
-                        );
-                        counter!(
-                            BROKER_ASSIGNMENTS_TOTAL.name,
-                            "broker_id" => broker_id.to_string(),
-                            "action" => "assign"
-                        )
-                        .increment(1);
-                    }
-                    Err(err) => warn!(
-                        topic = %topic_name,
-                        broker_id = %broker_id,
-                        error = %err,
-                        "unable to assign topic to the broker"
-                    ),
-                }
-
-                // Delete the unassigned entry after successful assignment to keep the path clean
-                let unassigned_key = key_str.to_string();
-                if let Err(err) = self.meta_store.delete(&unassigned_key).await {
-                    warn!(
-                        key = %unassigned_key,
-                        error = %err,
-                        "failed to delete unassigned entry after assignment"
-                    );
-                }
-
-                // Update internal state with placeholder topic load
-                {
-                    let mut brokers_usage = self.brokers_usage.lock().await;
-
-                    // First, remove this topic from ALL brokers to prevent duplicates
-                    // (handles reassignment case where topic is moving between brokers)
-                    for (other_broker_id, load_report) in brokers_usage.iter_mut() {
-                        if *other_broker_id != broker_id {
-                            load_report.topics.retain(|t| t.topic_name != topic_name);
-                        }
-                    }
-
-                    // Then add placeholder to the target broker if not already present
-                    if let Some(load_report) = brokers_usage.get_mut(&broker_id) {
-                        if !load_report
-                            .topics
-                            .iter()
-                            .any(|t| t.topic_name == topic_name)
-                        {
-                            load_report.topics.push(TopicLoad {
-                                topic_name: topic_name.to_string(),
-                                message_rate: 0,
-                                byte_rate: 0,
-                                byte_rate_mbps: 0.0,
-                                producer_count: 0,
-                                consumer_count: 0,
-                                subscription_count: 0,
-                                backlog_messages: 0,
-                            });
-                        }
-                    }
-                }
-
-                // Recalculate rankings AFTER updating internal state
-                // This ensures the next topic assignment sees the updated load
-                self.calculate_rankings().await;
             }
-            WatchEvent::Delete { .. } => (), // Ignore delete events
         }
+    }
+
+    /// Assign the topic of one `/cluster/unassigned/{topic}` marker, if it has no owner
+    /// and the marker allows it.
+    ///
+    /// Claim, then assign: the marker is first swapped (compare-and-swap) to
+    /// `{"reason": "assigning", "to_broker": ...}`, ownership is checked again, and only
+    /// then is `/cluster/brokers/{id}/{topic}` written and the marker removed. A deposed
+    /// leader, a stale event or a broker reclaiming its topic can then never give the
+    /// topic two owners: only one claim wins, and finishing a claim always writes the
+    /// same target. A leader paused between the final check and its write is the one
+    /// window left; closing it needs an assign-if-unowned command in Raft.
+    pub(crate) async fn try_assign_marker(&mut self, key: &str) -> Result<AssignOutcome> {
+        let topic_name = key
+            .strip_prefix(BASE_UNASSIGNED_PATH)
+            .ok_or_else(|| anyhow!("not an unassigned marker key: {}", key))?
+            .to_string();
+        let current = match self.meta_store.get(key, MetaOptions::None).await? {
+            Some(v) => v,
+            None => return Ok(AssignOutcome::NoMarker),
+        };
+        if self.topic_owner(&topic_name).await.is_some() {
+            return Ok(AssignOutcome::HasOwner);
+        }
+
+        let reason = crate::resources::cluster::marker_reason(&current).map(str::to_string);
+        let from = crate::resources::cluster::marker_from_broker(&current);
+        let to = current.get("to_broker").and_then(|v| v.as_u64());
+        let ready = current.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+        let registered = self.registered_brokers().await;
+        let mut active = Vec::new();
+        for b in &registered {
+            if self.is_broker_active(*b).await {
+                active.push(*b);
+            }
+        }
+
+        let target = match reason.as_deref() {
+            // Finish a claim with the same target, or re-claim if that broker is gone.
+            Some("assigning") => match to {
+                Some(t) if active.contains(&t) => Some(t),
+                _ => self.pick_broker(&active, None, from).await,
+            },
+            // An unload or rebalance still sealing on its source broker: wait. If the
+            // source is no longer registered, the move was interrupted.
+            Some("unload") | Some("rebalance") if !ready => {
+                if from.map_or(false, |f| registered.contains(&f)) {
+                    return Ok(AssignOutcome::Waiting);
+                }
+                self.pick_broker(&active, from, None).await
+            }
+            Some("rebalance") => match to {
+                Some(t) if active.contains(&t) => Some(t),
+                _ => self.pick_broker(&active, from, None).await,
+            },
+            // The source broker restarted during its unload (3a): give it back.
+            Some("reclaim") => self.pick_broker(&active, None, from).await,
+            // `unload` ready, `drain_redirect`, `null` (new topic, failover): any active
+            // broker but the source, or the source if it is the only one.
+            _ => self.pick_broker(&active, from, None).await,
+        };
+        let target = match target {
+            Some(t) => t,
+            None => {
+                warn!(topic = %topic_name, "no active broker to assign the topic to");
+                return Ok(AssignOutcome::NoBroker);
+            }
+        };
+
+        // Claim.
+        let id = current
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .unwrap_or_else(crate::resources::cluster::new_marker_id);
+        let claim = serde_json::json!({
+            "reason": "assigning",
+            "to_broker": target,
+            "from_broker": from,
+            "id": id,
+        });
+        if current != claim
+            && !self
+                .meta_store
+                .compare_and_swap(key, Some(current.clone()), claim.clone())
+                .await?
+        {
+            return Ok(AssignOutcome::ClaimLost);
+        }
+
+        // Check again, then assign.
+        if self.topic_owner(&topic_name).await.is_some() {
+            return Ok(AssignOutcome::HasOwner);
+        }
+        if self.meta_store.get(key, MetaOptions::None).await? != Some(claim) {
+            return Ok(AssignOutcome::ClaimLost);
+        }
+        let path = join_path(&[BASE_BROKER_PATH, &target.to_string(), &topic_name]);
+        self.meta_store
+            .put(&path, serde_json::Value::Null, MetaOptions::None)
+            .await?;
+        info!(
+            topic = %topic_name,
+            broker_id = %target,
+            "the topic was successfully assigned to broker"
+        );
+        counter!(
+            BROKER_ASSIGNMENTS_TOTAL.name,
+            "broker_id" => target.to_string(),
+            "action" => "assign"
+        )
+        .increment(1);
+        if let Err(err) = self.meta_store.delete(key).await {
+            warn!(key = %key, error = %err, "failed to delete unassigned entry after assignment");
+        }
+
+        self.record_assignment(&topic_name, target).await;
+        Ok(AssignOutcome::Assigned(target))
+    }
+
+    /// Choose a broker among `active`: `prefer` if it is active, otherwise any active
+    /// broker but `exclude` (the least loaded first), otherwise `exclude` itself when it
+    /// is the only active broker.
+    async fn pick_broker(
+        &mut self,
+        active: &[u64],
+        exclude: Option<u64>,
+        prefer: Option<u64>,
+    ) -> Option<u64> {
+        if let Some(p) = prefer {
+            if active.contains(&p) {
+                return Some(p);
+            }
+        }
+        let candidates: Vec<u64> = active
+            .iter()
+            .copied()
+            .filter(|b| Some(*b) != exclude)
+            .collect();
+        if candidates.is_empty() {
+            return exclude.filter(|e| active.contains(e));
+        }
+        // Rankings may be empty or stale (for example right after a leader change), so
+        // they only order the candidates.
+        let next = self.get_next_broker().await;
+        if candidates.contains(&next) {
+            return Some(next);
+        }
+        {
+            let rankings = self.rankings.lock().await;
+            for (b, _) in rankings.iter() {
+                if candidates.contains(b) {
+                    return Some(*b);
+                }
+            }
+        }
+        let mut best: Option<(u64, usize)> = None;
+        for b in candidates {
+            let n = self
+                .meta_store
+                .get_childrens(&join_path(&[BASE_BROKER_PATH, &b.to_string()]))
+                .await
+                .map(|c| c.len())
+                .unwrap_or(0);
+            if best.map_or(true, |(_, bn)| n < bn) {
+                best = Some((b, n));
+            }
+        }
+        best.map(|(b, _)| b)
+    }
+
+    /// Broker ids with a registration under `/cluster/register`.
+    pub(crate) async fn registered_brokers(&self) -> Vec<u64> {
+        self.meta_store
+            .get_childrens(BASE_REGISTER_PATH)
+            .await
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|p| p.rsplit('/').next().and_then(|s| s.parse::<u64>().ok()))
+            .collect()
+    }
+
+    /// The broker that owns `topic_name`, if any.
+    pub(crate) async fn topic_owner(&self, topic_name: &str) -> Option<u64> {
+        let normalized = if topic_name.starts_with('/') {
+            topic_name.to_string()
+        } else {
+            format!("/{}", topic_name)
+        };
+        let keys = self
+            .meta_store
+            .get_childrens(BASE_BROKER_PATH)
+            .await
+            .unwrap_or_default();
+        keys.iter().find_map(|path| {
+            crate::resources::cluster::match_broker_for_topic_path(path, &normalized)
+                .and_then(|id| id.parse::<u64>().ok())
+        })
+    }
+
+    /// Update the in-memory load view after an assignment.
+    async fn record_assignment(&mut self, topic_name: &str, broker_id: u64) {
+        {
+            let mut brokers_usage = self.brokers_usage.lock().await;
+            for (other_broker_id, load_report) in brokers_usage.iter_mut() {
+                if *other_broker_id != broker_id {
+                    load_report.topics.retain(|t| t.topic_name != topic_name);
+                }
+            }
+            if let Some(load_report) = brokers_usage.get_mut(&broker_id) {
+                if !load_report.topics.iter().any(|t| t.topic_name == topic_name) {
+                    load_report.topics.push(TopicLoad {
+                        topic_name: topic_name.to_string(),
+                        message_rate: 0,
+                        byte_rate: 0,
+                        byte_rate_mbps: 0.0,
+                        producer_count: 0,
+                        consumer_count: 0,
+                        subscription_count: 0,
+                        backlog_messages: 0,
+                    });
+                }
+            }
+        }
+        self.calculate_rankings().await;
     }
 
     async fn process_event(&mut self, event: WatchEvent) -> Result<()> {
@@ -828,19 +934,6 @@ impl LoadManager {
         chosen_broker
     }
 
-    /// Select next broker excluding a specific broker id, and skipping non-active brokers.
-    async fn get_next_broker_excluding(&self, exclude_id: u64) -> Result<u64> {
-        let rankings = self.rankings.lock().await;
-        for (broker_id, _) in rankings.iter() {
-            if *broker_id != exclude_id && self.is_broker_active(*broker_id).await {
-                return Ok(*broker_id);
-            }
-        }
-        Err(anyhow!(
-            "Cannot unload topic: no alternative active broker available. Unload requires at least 2 active brokers in the cluster."
-        ))
-    }
-
     /// Returns true if broker state is active or missing (default active); false for draining/drained.
     async fn is_broker_active(&self, broker_id: u64) -> bool {
         let state_path = join_path(&[BASE_BROKER_PATH, &broker_id.to_string(), "state"]);
@@ -907,10 +1000,11 @@ impl LoadManager {
                     &topic_part, // topic
                 ]);
 
-                // Create unassigned entry with empty value to signal Load Manager for reassignment
+                // Create unassigned entry with empty value to signal Load Manager for reassignment.
+                // Never overwrite an existing marker (a move or assignment in progress).
                 if let Err(e) = self
                     .meta_store
-                    .put(&unassigned_path, serde_json::Value::Null, MetaOptions::None)
+                    .compare_and_swap(&unassigned_path, None, serde_json::Value::Null)
                     .await
                 {
                     warn!(

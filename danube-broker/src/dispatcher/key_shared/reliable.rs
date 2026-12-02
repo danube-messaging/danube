@@ -152,7 +152,14 @@ async fn handle_command(
                 dispatch_unblocked(state, engine, window).await;
             }
         }
-        DispatcherCommand::DisconnectAllConsumers => {
+        DispatcherCommand::DisconnectAllConsumers { persist } => {
+            if !persist {
+                // Lost the topic to another owner: write nothing, and fence the
+                // engine so no later ack or heartbeat persists progress either.
+                engine.fence_progress();
+                state.disconnect_all();
+                return;
+            }
             engine.save_checkpoints(window.collect_checkpoints()).await;
             if let Err(e) = engine.flush_progress_now().await {
                 warn!(error = %e, "DisconnectAllConsumers: flush failed");
@@ -182,10 +189,13 @@ async fn handle_command(
                 handle_poll_and_dispatch(state, engine, window).await;
             }
         }
-        DispatcherCommand::FlushProgressNow => {
+        DispatcherCommand::FlushProgressNow(reply) => {
             engine.save_checkpoints(window.collect_checkpoints()).await;
             if let Err(e) = engine.flush_progress_now().await {
                 warn!(error = %e, "FlushProgressNow: failed");
+            }
+            if let Some(tx) = reply {
+                let _ = tx.send(());
             }
         }
         DispatcherCommand::ExtendVisibility {

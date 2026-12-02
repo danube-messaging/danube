@@ -144,7 +144,7 @@ pub async fn topic_actions(
                 target = "gateway",
                 "topic_actions delete request: name={}", name
             );
-            let request = danube_core::admin_proto::TopicRequest { name: name.clone() };
+            let request = danube_core::admin_proto::TopicRequest { name: name.clone(), ..Default::default() };
             state.client.delete_topic(request).await.map(|r| r.success)
         }
         "unload" => {
@@ -152,7 +152,7 @@ pub async fn topic_actions(
                 target = "gateway",
                 "topic_actions unload request: name={}", name
             );
-            let request = danube_core::admin_proto::TopicRequest { name: name.clone() };
+            let request = danube_core::admin_proto::TopicRequest { name: name.clone(), ..Default::default() };
             state.client.unload_topic(request).await.map(|r| r.success)
         }
         _ => Err(anyhow::anyhow!("unsupported action")),

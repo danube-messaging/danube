@@ -116,7 +116,7 @@ pub struct WalConfig {
 
 impl WalConfig {
     /// Resolve full path to the active WAL file (e.g., `<dir>/<file_name>`), if a directory is configured.
-    fn wal_file_path(&self) -> Option<PathBuf> {
+    pub(crate) fn wal_file_path(&self) -> Option<PathBuf> {
         let dir = self.dir.as_ref()?;
         let name = self
             .file_name
@@ -758,4 +758,27 @@ async fn resume_local_wal(
         active_first_offset: file_first.or_else(|| ckpt.and_then(|c| c.active_file_first_offset)),
         last_offset,
     }))
+}
+
+/// Last offset of the local WAL on disk, without changing anything.
+///
+/// Reads the active file named in the checkpoint (or `default_path`) up to its last
+/// complete frame, and takes the larger of that and the checkpoint's `last_offset`.
+/// Returns `None` when there is no checkpoint and no frame.
+pub(crate) async fn local_wal_last_offset(
+    default_path: &std::path::Path,
+    ckpt: Option<&WalCheckpoint>,
+) -> Option<u64> {
+    let path = ckpt
+        .map(|c| PathBuf::from(&c.file_path))
+        .filter(|p| !p.as_os_str().is_empty() && p.exists())
+        .unwrap_or_else(|| default_path.to_path_buf());
+    let bytes = tokio::fs::read(&path).await.unwrap_or_default();
+    let safe_len = crate::frames::scan_safe_frame_boundary(&bytes);
+    let (_, file_last) = crate::frames::extract_offsets(&bytes[..safe_len]);
+    match (ckpt.map(|c| c.last_offset), file_last) {
+        (Some(c), Some(f)) => Some(c.max(f)),
+        (Some(c), None) => Some(c),
+        (None, f) => f,
+    }
 }
