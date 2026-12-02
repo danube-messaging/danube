@@ -1113,3 +1113,13 @@ async fn assign_ignores_done_marker() {
         "left for the reconciler to delete"
     );
 }
+
+/// With no rankings yet (right after a leader change), assignment must not default to the
+/// leader itself: it falls back to the broker with the fewest topics.
+#[tokio::test]
+async fn pick_broker_without_rankings_does_not_default_to_leader() {
+    let mut lm = create_test_load_manager().await;
+    assert!(lm.rankings.lock().await.is_empty());
+    // Both brokers own no topics, so the first candidate wins the tie, not the leader (1).
+    assert_eq!(lm.pick_broker(&[2, 1], None, None).await, Some(2));
+}

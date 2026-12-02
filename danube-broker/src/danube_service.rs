@@ -303,6 +303,9 @@ impl DanubeService {
             .await?;
 
         // 9. Start cluster orchestration services
+        cluster
+            .load_manager
+            .set_storage_factory(self.broker.storage_factory().clone());
         self.start_orchestration_services(&mut cluster).await?;
 
         // 10. Leader-side reconciliation of interrupted moves, failovers and deletions.

@@ -501,9 +501,18 @@ impl TopicManager {
                 topic.unavailable_topic().await;
             }
         }
+        // Bound each flush so one slow metadata write cannot use the whole shutdown
+        // budget: storage is closed for every topic either way.
+        const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         for topic_name in &topics {
-            if let Err(e) = self.flush_subscription_cursors(topic_name).await {
-                warn!(topic = %topic_name, error = %e, "cursor flush on shutdown failed");
+            match tokio::time::timeout(FLUSH_TIMEOUT, self.flush_subscription_cursors(topic_name))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    warn!(topic = %topic_name, error = %e, "cursor flush on shutdown failed")
+                }
+                Err(_) => warn!(topic = %topic_name, "cursor flush on shutdown timed out"),
             }
             if let Err(e) = self.storage_factory.close_topic(topic_name).await {
                 warn!(topic = %topic_name, error = %e, "closing storage on shutdown failed");

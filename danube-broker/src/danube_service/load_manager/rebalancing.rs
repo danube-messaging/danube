@@ -238,6 +238,7 @@ pub(super) fn start_rebalancing_loop<F>(
     fallback_config: config::RebalancingConfig,
     leader_election: LeaderElection,
     is_broker_active: F,
+    shared_storage: Arc<dyn Fn() -> bool + Send + Sync>,
 ) -> JoinHandle<()>
 where
     F: Fn(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>>
@@ -342,7 +343,8 @@ where
 
             // Automatic rebalancing never moves a reliable topic whose stored messages
             // would stay behind (local cluster storage): it only improves load.
-            let config = skip_node_bound_topics(&meta_store, &brokers_usage, config).await;
+            let config =
+                skip_node_bound_topics(&meta_store, &brokers_usage, shared_storage(), config).await;
 
             // Step 4: Select one topic to move
             let rebalancing_move = match select_rebalancing_candidate(
@@ -764,45 +766,16 @@ where
     ))
 }
 
-/// Checks if topic matches any blacklist pattern
-///
-/// ## Purpose:
-/// Determines if a topic should never be rebalanced based on blacklist patterns.
-/// Supports exact matches and namespace wildcards.
-///
-/// ## Pattern Matching:
-/// - **Exact**: `/default/critical-topic` matches only that topic
-/// - **Namespace wildcard**: `/default/*` matches all topics in the `/default` namespace
-///
-/// ## Topic Format:
-/// Topics are structured as: `/{namespace}/{topic_name}`
-/// Examples: `/default/my-topic`, `/system/metrics`, `/production/orders`
-///
-/// ## Parameters:
-/// - `topic_name`: Topic to check (must start with `/`)
-/// - `blacklist`: List of blacklist patterns
-///
-/// ## Returns:
-/// `true` if topic is blacklisted, `false` otherwise
 /// Add the reliable topics to the rebalancing blacklist when cluster storage is local:
 /// moving them would leave their stored messages behind. Manual `danube broker rebalance`
 /// does not use this; it reports them and asks for `--force`.
 async fn skip_node_bound_topics(
     meta_store: &MetadataStorage,
     brokers_usage: &Arc<Mutex<HashMap<u64, LoadReport>>>,
+    shared_storage: bool,
     mut config: config::RebalancingConfig,
 ) -> config::RebalancingConfig {
-    let shared = matches!(
-        meta_store
-            .get("/cluster/config/storage", MetaOptions::None)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|v| v.get("mode").and_then(|m| m.as_str()).map(|m| m.to_ascii_lowercase()))
-            .as_deref(),
-        Some("shared_fs") | Some("object_store")
-    );
-    if shared {
+    if shared_storage {
         return config;
     }
     let topics: Vec<String> = {
@@ -832,6 +805,26 @@ async fn skip_node_bound_topics(
     config
 }
 
+/// Checks if topic matches any blacklist pattern
+///
+/// ## Purpose:
+/// Determines if a topic should never be rebalanced based on blacklist patterns.
+/// Supports exact matches and namespace wildcards.
+///
+/// ## Pattern Matching:
+/// - **Exact**: `/default/critical-topic` matches only that topic
+/// - **Namespace wildcard**: `/default/*` matches all topics in the `/default` namespace
+///
+/// ## Topic Format:
+/// Topics are structured as: `/{namespace}/{topic_name}`
+/// Examples: `/default/my-topic`, `/system/metrics`, `/production/orders`
+///
+/// ## Parameters:
+/// - `topic_name`: Topic to check (must start with `/`)
+/// - `blacklist`: List of blacklist patterns
+///
+/// ## Returns:
+/// `true` if topic is blacklisted, `false` otherwise
 pub(super) fn is_topic_blacklisted(topic_name: &str, blacklist: &[String]) -> bool {
     for pattern in blacklist {
         // Exact match

@@ -77,7 +77,9 @@ impl DanubeMcpServer {
 
     /// Trigger cluster rebalancing to distribute topics evenly across brokers.
     ///
-    /// Side effects: Moves topics between brokers gracefully (no message loss or downtime).
+    /// Side effects: Moves topics between brokers gracefully. With shared cluster storage no
+    /// messages are lost. With local storage, reliable topics would leave their stored
+    /// messages behind: the request is refused and the dry run lists them in its warnings.
     /// Topics are reassigned to balance load automatically based on current broker utilization.
     ///
     /// Always use dry_run=true first to preview which topics will move without applying changes.

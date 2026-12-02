@@ -198,11 +198,15 @@ pub async fn create_topic(client: &Arc<AdminGrpcClient>, params: CreateTopicPara
         };
 
         match client.create_partitioned_topic(req).await {
-            Ok(_) => {
-                format!(
+            Ok(resp) => {
+                let mut out = format!(
                     "Successfully created partitioned topic '{}' with {} partitions ({}){}",
                     params.name, params.partitions, effective_dispatch, intent_note
-                )
+                );
+                for w in &resp.warnings {
+                    out.push_str(&format!("\nWarning: {}", w));
+                }
+                out
             }
             Err(e) => format!("Error creating partitioned topic: {}", e),
         }
