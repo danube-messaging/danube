@@ -24,6 +24,33 @@ async fn create_test_load_manager() -> LoadManager {
     LoadManager::new(1, meta_store)
 }
 
+/// Register brokers and store a marker the way production does, and return the watch
+/// event for it. The load manager reads the current marker from the store, not the
+/// event payload, and only assigns to registered brokers.
+async fn store_marker(lm: &LoadManager, brokers: &[u64], topic: &str, marker: Value) -> WatchEvent {
+    for b in brokers {
+        lm.meta_store
+            .put(
+                &format!("{}/{}", BASE_REGISTER_PATH, b),
+                serde_json::json!({"broker_url": format!("http://b{}", b)}),
+                MetaOptions::None,
+            )
+            .await
+            .unwrap();
+    }
+    let key = format!("{}{}", BASE_UNASSIGNED_PATH, topic);
+    lm.meta_store
+        .put(&key, marker.clone(), MetaOptions::None)
+        .await
+        .unwrap();
+    WatchEvent::Put {
+        key: key.into_bytes(),
+        value: serde_json::to_vec(&marker).unwrap(),
+        mod_revision: None,
+        version: None,
+    }
+}
+
 // ============================================================================
 // Imbalance Detection Tests
 // ============================================================================
@@ -718,25 +745,20 @@ async fn test_assign_topic_respects_rebalance_hint() {
     );
     drop(brokers);
 
-    let make_event = |ready: bool| WatchEvent::Put {
-        key: format!("{}/default/test-topic", BASE_UNASSIGNED_PATH)
-            .as_bytes()
-            .to_vec(),
-        value: serde_json::to_vec(&serde_json::json!({
+    let rebalance = |ready: bool| {
+        serde_json::json!({
             "reason": "rebalance",
             "from_broker": 1,
             "to_broker": 2,  // Target hint - should be used!
             "ready": ready,
             "timestamp": 1234567890
-        }))
-        .unwrap(),
-        mod_revision: None,
-        version: None,
+        })
     };
 
     // Not sealed by the source broker yet: the target must not be assigned
     // (the source still owns the data).
-    lm.assign_topic_to_broker(make_event(false)).await;
+    let ev = store_marker(&lm, &[1, 2], "/default/test-topic", rebalance(false)).await;
+    lm.assign_topic_to_broker(ev).await;
     let early = format!("{}/2/default/test-topic", BASE_BROKER_PATH);
     assert!(
         lm.meta_store.get(&early, MetaOptions::None).await.unwrap().is_none(),
@@ -744,7 +766,8 @@ async fn test_assign_topic_respects_rebalance_hint() {
     );
 
     // Sealed: assign to the hinted target.
-    lm.assign_topic_to_broker(make_event(true)).await;
+    let ev = store_marker(&lm, &[1, 2], "/default/test-topic", rebalance(true)).await;
+    lm.assign_topic_to_broker(ev).await;
 
     // Verify topic was assigned to broker 2 (the hint), NOT broker 1 (least loaded)
     let assignment_path = format!("{}/2/default/test-topic", BASE_BROKER_PATH);
@@ -816,14 +839,7 @@ async fn test_assign_topic_unload_marker_waits_until_ready() {
         "ready": false
     });
 
-    let event = WatchEvent::Put {
-        key: format!("{}/default/unload-topic", BASE_UNASSIGNED_PATH)
-            .as_bytes()
-            .to_vec(),
-        value: serde_json::to_vec(&marker).unwrap(),
-        mod_revision: None,
-        version: None,
-    };
+    let event = store_marker(&lm, &[1, 2], "/default/unload-topic", marker).await;
 
     lm.assign_topic_to_broker(event).await;
 
@@ -878,14 +894,7 @@ async fn test_assign_topic_unload_marker_still_works() {
         "ready": true
     });
 
-    let event = WatchEvent::Put {
-        key: format!("{}/default/unload-topic", BASE_UNASSIGNED_PATH)
-            .as_bytes()
-            .to_vec(),
-        value: serde_json::to_vec(&marker).unwrap(),
-        mod_revision: None,
-        version: None,
-    };
+    let event = store_marker(&lm, &[1, 2], "/default/unload-topic", marker).await;
 
     // Assign topic
     lm.assign_topic_to_broker(event).await;
@@ -954,3 +963,4 @@ async fn test_start_rebalancing_loop_basic() {
 
     // If we got here without panicking, the loop started successfully
 }
+

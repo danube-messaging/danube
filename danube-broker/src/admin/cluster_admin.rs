@@ -1002,6 +1002,9 @@ impl ClusterAdmin for DanubeAdminImpl {
         if req.replace_blacklist || !req.blacklist_topics.is_empty() {
             cfg.rebalancing.blacklist_topics = req.blacklist_topics.clone();
         }
+        if let Some(delay) = req.failover_delay_seconds {
+            cfg.failover_delay_seconds = delay;
+        }
 
         self.apply_load_manager_config(&cfg).await?;
 

@@ -4,6 +4,7 @@ mod broker_watcher;
 mod leader_election;
 pub(crate) mod load_manager;
 pub(crate) mod load_report;
+mod reconcile;
 pub(crate) mod metrics_collector;
 mod resource_monitor;
 mod syncronizer;
@@ -282,7 +283,15 @@ impl DanubeService {
         self.reconcile_cluster_config(Some(&cluster.load_manager))
             .await;
 
-        // 5. Reconcile pre-existing topic assignments
+        // 5. Recover this broker's interrupted moves and deletions (#256), then load the
+        //    topics it owns.
+        reconcile::reclaim_interrupted_moves(
+            self.broker_id,
+            &self.meta_store,
+            &self.resources,
+            &self.broker.topic_manager,
+        )
+        .await;
         self.reconcile_topic_assignments().await;
 
         // 6–7. Namespaces + auth cache
@@ -295,6 +304,18 @@ impl DanubeService {
 
         // 9. Start cluster orchestration services
         self.start_orchestration_services(&mut cluster).await?;
+
+        // 10. Leader-side reconciliation of interrupted moves, failovers and deletions.
+        //     Started after the broker watcher, so assignments it writes are loaded.
+        let reconciler = reconcile::Reconciler::new(
+            self.broker_id,
+            self.meta_store.clone(),
+            self.resources.clone(),
+            cluster.load_manager.clone(),
+            cluster.leadership.clone(),
+            self.broker.storage_factory().clone(),
+        );
+        tokio::spawn(reconciler.run());
 
         spawn_graceful_sigterm_drain(
             self.broker_id,

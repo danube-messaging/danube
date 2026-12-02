@@ -92,10 +92,16 @@ impl MetadataStore for MemoryStore {
         // Access the map directly without creating a new one if it doesn't exist
         if let Some(bmap_ref) = self.inner.get(&map_key) {
             for key in bmap_ref.keys() {
-                if key.starts_with(&minimum_path)
-                    && key.len() > minimum_path.len()
-                    && key.chars().nth(minimum_path.len()).unwrap() == '/'
-                {
+                // Directly under the map prefix (e.g. `/cluster/register`) every key is a
+                // child; deeper paths need a `/` right after the prefix.
+                let is_child = if minimum_path.is_empty() {
+                    !key.is_empty()
+                } else {
+                    key.starts_with(&minimum_path)
+                        && key.len() > minimum_path.len()
+                        && key.chars().nth(minimum_path.len()).unwrap() == '/'
+                };
+                if is_child {
                     // Return full path to match ETCD behavior
                     let full_path = format!("{}/{}", map_prefix, key);
                     child_paths.push(full_path);

@@ -391,7 +391,7 @@ fn chrono_now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn match_broker_for_topic_path<'a>(path: &'a str, normalized_topic: &str) -> Option<&'a str> {
+pub(crate) fn match_broker_for_topic_path<'a>(path: &'a str, normalized_topic: &str) -> Option<&'a str> {
     let prefix = path.strip_suffix(normalized_topic)?;
     let parts: Vec<&str> = prefix.split('/').collect();
     if parts.len() == 4 && parts[1] == "cluster" && parts[2] == "brokers" && !parts[3].is_empty() {

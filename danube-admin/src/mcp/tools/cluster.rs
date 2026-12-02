@@ -834,6 +834,10 @@ pub struct ConfigureLoadManagerParams {
     pub blacklist_topics: Vec<String>,
     #[serde(default)]
     pub replace_blacklist: bool,
+    /// Total seconds a broker may stay unresponsive before its topics move to other
+    /// brokers. Default 32 (the registration TTL).
+    #[serde(default)]
+    pub failover_delay_seconds: Option<u64>,
 }
 
 pub async fn configure_load_manager(
@@ -852,6 +856,7 @@ pub async fn configure_load_manager(
         min_topic_age_seconds: params.min_topic_age_seconds,
         blacklist_topics: params.blacklist_topics,
         replace_blacklist: params.replace_blacklist,
+        failover_delay_seconds: params.failover_delay_seconds,
     };
     match client.configure_load_manager(req).await {
         Ok(resp) => resp.message,

@@ -1061,6 +1061,9 @@ pub struct ConfigureLoadManagerRequest {
     pub blacklist_topics: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(bool, tag = "11")]
     pub replace_blacklist: bool,
+    /// Total seconds a broker may stay unresponsive before its topics move (default 32).
+    #[prost(uint64, optional, tag = "12")]
+    pub failover_delay_seconds: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfigureLoadManagerResponse {
