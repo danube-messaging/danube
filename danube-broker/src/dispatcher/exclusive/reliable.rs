@@ -276,6 +276,12 @@ async fn handle_command(
                 let _ = tx.send(());
             }
         }
+        DispatcherCommand::WindowStatus(reply) => {
+            let _ = reply.send(super::super::commands::WindowStatus {
+                in_flight: window.in_flight_count(),
+                ack_timeout_pending: window.find_ack_timed_out(Instant::now()).is_some(),
+            });
+        }
         DispatcherCommand::ExtendVisibility {
             offset,
             extension_ms,

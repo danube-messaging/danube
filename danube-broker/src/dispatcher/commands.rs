@@ -75,4 +75,16 @@ pub(super) enum DispatcherCommand {
         root_msg_id: String,
         reply: Option<tokio::sync::oneshot::Sender<u32>>,
     },
+
+    /// Report the live state of the dispatch window (for `ExplainConsumerStall`).
+    WindowStatus(tokio::sync::oneshot::Sender<WindowStatus>),
+}
+
+/// Live state of a reliable dispatcher's window.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct WindowStatus {
+    /// Messages dispatched and awaiting an ack.
+    pub(crate) in_flight: usize,
+    /// At least one in-flight message is past its ack deadline.
+    pub(crate) ack_timeout_pending: bool,
 }
