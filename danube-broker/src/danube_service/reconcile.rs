@@ -407,7 +407,8 @@ impl Reconciler {
                 Ok(Some(m)) => m.get("owner").and_then(|o| o.as_u64()),
                 _ => continue,
             };
-            if owner.map_or(false, |o| registered.contains(&o)) {
+            let owner_registered = owner.map_or(false, |o| registered.contains(&o));
+            if owner_registered {
                 self.deleting_since.remove(&key);
                 continue;
             }
@@ -415,13 +416,26 @@ impl Reconciler {
                 .deleting_since
                 .entry(key.clone())
                 .or_insert_with(Instant::now);
-            if since.elapsed() < DELETE_CLEANUP_TIMEOUT {
+            if !deletion_cleanup_due(owner, owner_registered, since.elapsed()) {
                 continue;
             }
             let topic = match key.strip_prefix(BASE_DELETING_PATH) {
                 Some(t) => t.to_string(),
                 None => continue,
             };
+            // Never clean up a topic that is in use again: it has an owner or exists in
+            // its namespace (recreation is refused while the marker exists, so this only
+            // guards against inconsistent metadata).
+            if self.load_manager.topic_owner(&topic).await.is_some()
+                || self
+                    .resources
+                    .namespace
+                    .check_if_topic_exist(namespace_of(&topic), &topic)
+                    .await
+            {
+                warn!(topic = %topic, "delete marker for a topic that is in use, leaving it");
+                continue;
+            }
             if self.storage_factory.has_shared_storage() {
                 if let Err(e) = self.storage_factory.delete_storage_metadata(&topic).await {
                     warn!(topic = %topic, error = %e, "cleaning up shared storage of a deleted topic failed");
@@ -432,6 +446,23 @@ impl Reconciler {
             self.deleting_since.remove(&key);
             info!(topic = %topic, ?owner, "finished a deletion whose broker did not come back");
         }
+    }
+}
+
+/// Whether the leader should finish a deletion itself now.
+///
+/// - No owner (the topic had no broker when it was deleted): nobody to wait for.
+/// - Owner registered: the owner deletes it, the leader never does.
+/// - Owner gone: wait `DELETE_CLEANUP_TIMEOUT` for it to come back first.
+pub(crate) fn deletion_cleanup_due(
+    owner: Option<u64>,
+    owner_registered: bool,
+    waited: Duration,
+) -> bool {
+    match owner {
+        None => true,
+        Some(_) if owner_registered => false,
+        Some(_) => waited >= DELETE_CLEANUP_TIMEOUT,
     }
 }
 
@@ -467,5 +498,17 @@ mod tests {
         store.put(&key, old.clone(), MetaOptions::None).await.unwrap();
         assert!(marker_still_current(&store, &key, &old).await);
         assert_eq!(store.get(&key, MetaOptions::None).await.unwrap(), Some(old));
+    }
+
+    /// Deleting a topic that had no owner (stranded) must not block recreating it for the
+    /// full timeout; an owner that is alive does the deletion itself; a gone owner gets
+    /// the timeout to come back.
+    #[test]
+    fn deletion_cleanup_timing() {
+        let zero = Duration::ZERO;
+        assert!(deletion_cleanup_due(None, false, zero));
+        assert!(!deletion_cleanup_due(Some(7), true, DELETE_CLEANUP_TIMEOUT * 2));
+        assert!(!deletion_cleanup_due(Some(7), false, zero));
+        assert!(deletion_cleanup_due(Some(7), false, DELETE_CLEANUP_TIMEOUT));
     }
 }
