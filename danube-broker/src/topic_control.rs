@@ -101,6 +101,37 @@ impl TopicManager {
         );
     }
 
+    /// Remove one consumer at its client's request (`CloseConsumer`). Returns false
+    /// when the consumer is not registered here.
+    pub(crate) async fn close_consumer(&self, consumer_id: u64) -> Result<bool> {
+        let Some((topic_name, subscription_name)) = self.consumers.get(consumer_id) else {
+            return Ok(false);
+        };
+        let Some(topic) = self.topic_registry.get_topic(&topic_name) else {
+            self.consumers.remove(&consumer_id);
+            return Ok(false);
+        };
+        let removed = {
+            let mut subs = topic.subscriptions.write().await;
+            match subs.get_mut(&subscription_name) {
+                Some(sub) => sub.remove_consumer(consumer_id).await?,
+                None => false,
+            }
+        };
+        if removed {
+            forget_consumers(
+                &self.consumers,
+                &self.metrics_collector,
+                &topic,
+                &[consumer_id],
+            )
+            .await;
+        } else {
+            self.consumers.remove(&consumer_id);
+        }
+        Ok(removed)
+    }
+
     /// Remove the expired consumers of one topic now, before a subscribe checks the
     /// exclusive rule and the consumer limits.
     pub(crate) async fn reap_expired_consumers(&self, topic_name: &str) {

@@ -1,5 +1,6 @@
 use crate::{
     errors::{DanubeError, Result},
+    health_check::HealthCheckHandle,
     retry_manager::{status_to_danube_error, RetryManager},
     DanubeClient, ProducerOptions,
 };
@@ -63,6 +64,8 @@ pub(crate) struct TopicProducer {
     pub(crate) proxy: bool,
     // stop_signal received from broker, should close the producer
     stop_signal: Arc<AtomicBool>,
+    // health-check task of the current registration; replaced on re-create
+    health_check: Option<HealthCheckHandle>,
     // unified reconnection manager
     retry_manager: RetryManager,
 }
@@ -100,6 +103,7 @@ impl TopicProducer {
             connect_url,
             proxy: false,
             stop_signal: Arc::new(AtomicBool::new(false)),
+            health_check: None,
             retry_manager,
         }
     }
@@ -133,6 +137,8 @@ impl TopicProducer {
     /// Attempt a single create_producer RPC call: connect, register, start health check,
     /// and resolve schema metadata if configured.
     async fn try_create(&mut self) -> Result<u64> {
+        // Stop the previous registration's health checks before registering again.
+        self.health_check = None;
         let mut stream_client = self.connect().await?;
 
         let producer_request = ProducerRequest {
@@ -164,7 +170,7 @@ impl TopicProducer {
 
         // Start health check
         let stop_signal = Arc::clone(&self.stop_signal);
-        let _ = self
+        self.health_check = self
             .client
             .health_check_service
             .start_health_check(
@@ -175,7 +181,8 @@ impl TopicProducer {
                 response.producer_id,
                 stop_signal,
             )
-            .await;
+            .await
+            .ok();
 
         // If producer has schema_ref, resolve schema metadata and cache it
         // IMPORTANT: Schema resolution errors must fail producer creation to ensure

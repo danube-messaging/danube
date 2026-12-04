@@ -20,6 +20,19 @@ use tracing::warn;
 /// Interval between health check pings to the broker.
 const HEALTH_CHECK_INTERVAL_SECS: u64 = 5;
 
+/// The running health-check task of one producer or consumer registration.
+/// Dropping it stops the task, so a resubscribe or a dropped client never leaves an
+/// old loop running (an old loop could report `Close` for the previous id and stop
+/// the new registration).
+#[derive(Debug)]
+pub(crate) struct HealthCheckHandle(tokio::task::AbortHandle);
+
+impl Drop for HealthCheckHandle {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 // HealthCheckService is used to validate that the producer/consumer are still served by the connected broker
 #[derive(Debug, Clone)]
 pub(crate) struct HealthCheckService {
@@ -46,7 +59,7 @@ impl HealthCheckService {
         client_type: ClientType,
         client_id: u64,
         stop_signal: Arc<AtomicBool>,
-    ) -> Result<()> {
+    ) -> Result<HealthCheckHandle> {
         let grpc_cnx = self
             .cnx_manager
             .get_connection(connect_url, connect_url)
@@ -57,7 +70,7 @@ impl HealthCheckService {
         let connect_url = connect_url.clone();
         let broker_addr = broker_addr.clone();
         let auth_service = self.auth_service.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             loop {
                 if stop_signal.load(Ordering::Relaxed) {
                     break;
@@ -79,13 +92,15 @@ impl HealthCheckService {
                 )
                 .await
                 {
+                    // Keep going: one failed check (a network blip, a broker restart)
+                    // must not end health checks for a registration that is still in
+                    // use. The broker answers `Close` once it no longer knows the id.
                     warn!("Error in health check: {:?}", e);
-                    break;
                 }
                 sleep(Duration::from_secs(HEALTH_CHECK_INTERVAL_SECS)).await;
             }
         });
-        Ok(())
+        Ok(HealthCheckHandle(task.abort_handle()))
     }
 
     async fn health_check(

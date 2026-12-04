@@ -21,8 +21,8 @@ use tracing::{error, info, warn};
 
 /// Buffer size for the message channel between per-partition tasks and the consumer.
 const RECEIVE_CHANNEL_BUFFER: usize = 100;
-/// Small delay after signaling shutdown to allow the broker to observe closure.
-const GRACEFUL_CLOSE_DELAY_MS: u64 = 100;
+/// Upper bound for the close request sent to the broker by `Consumer::close`.
+const CLOSE_RPC_TIMEOUT_MS: u64 = 2000;
 
 /// Represents the type of subscription
 ///
@@ -298,21 +298,26 @@ impl Consumer {
             .await
     }
 
-    /// Gracefully close all receive tasks and stop background activities for this consumer
+    /// Close the consumer: stop receiving, stop health checks, and tell the broker.
+    ///
+    /// The broker removes the consumer right away, so a fail-over standby or a new
+    /// exclusive consumer takes over immediately. The subscription and its progress
+    /// stay. With a broker that predates this request, the consumer is removed once
+    /// the broker stops hearing from it (about 30s).
     pub async fn close(&mut self) {
-        // signal shutdown
         self.shutdown.store(true, Ordering::SeqCst);
-        // stop topic-level activities (e.g., health checks)
-        for (_, topic_consumer) in self.consumers.iter() {
-            let locked = topic_consumer.lock().await;
-            locked.stop();
-        }
-        // abort receive tasks
+        // Abort the receive tasks first: one may hold a topic consumer's lock while
+        // it opens a stream or resubscribes.
         for handle in self.task_handles.drain(..) {
             handle.abort();
         }
-        // small delay to allow server to observe closure
-        tokio::time::sleep(std::time::Duration::from_millis(GRACEFUL_CLOSE_DELAY_MS)).await;
+        for (_, topic_consumer) in self.consumers.iter() {
+            let mut locked = topic_consumer.lock().await;
+            locked.stop();
+            locked
+                .close_on_broker(std::time::Duration::from_millis(CLOSE_RPC_TIMEOUT_MS))
+                .await;
+        }
     }
 }
 

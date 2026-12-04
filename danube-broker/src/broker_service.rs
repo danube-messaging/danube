@@ -605,6 +605,11 @@ impl BrokerService {
         self.topic_manager.health_consumer(consumer_id).await
     }
 
+    /// Remove a consumer at its client's request.
+    pub(crate) async fn close_consumer(&self, consumer_id: u64) -> Result<bool> {
+        self.topic_manager.close_consumer(consumer_id).await
+    }
+
     /// Remove the expired consumers of a topic before a new consumer is admitted.
     pub(crate) async fn reap_expired_consumers(&self, topic_name: &str) {
         self.topic_manager.reap_expired_consumers(topic_name).await

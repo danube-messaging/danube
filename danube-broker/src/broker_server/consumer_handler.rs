@@ -3,9 +3,9 @@ use crate::message::{AckMessage, NackMessage};
 use crate::subscription::SubscriptionOptions;
 use danube_core::proto::{
     consumer_service_server::ConsumerService, AckRequest, AckResponse, CancelTaskTreeRequest,
-    CancelTaskTreeResponse, ConsumerRequest, ConsumerResponse, ExtendVisibilityRequest,
-    ExtendVisibilityResponse, NackRequest, NackResponse, ReceiveRequest, ReportProgressRequest,
-    ReportProgressResponse, StreamMessage,
+    CancelTaskTreeResponse, CloseConsumerRequest, CloseConsumerResponse, ConsumerRequest,
+    ConsumerResponse, ExtendVisibilityRequest, ExtendVisibilityResponse, NackRequest, NackResponse,
+    ReceiveRequest, ReportProgressRequest, ReportProgressResponse, StreamMessage,
 };
 
 use crate::broker_metrics::BROKER_RPC_TOTAL;
@@ -249,6 +249,52 @@ impl ConsumerService for DanubeServerImpl {
     }
 
     // Consumer acknowledge the received message
+    /// Remove a consumer that its client closed (#261). Unknown ids return OK, so a
+    /// retry or a close after expiry is harmless.
+    #[tracing::instrument(level = Level::INFO, skip_all)]
+    async fn close_consumer(
+        &self,
+        request: Request<CloseConsumerRequest>,
+    ) -> Result<Response<CloseConsumerResponse>, Status> {
+        let security_context = get_security_context(&request)?;
+        let req = request.into_inner();
+        let service = self.service.as_ref();
+
+        let Some(consumer) = service.find_consumer_by_id(req.consumer_id).await else {
+            counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"close_consumer", "result"=>"ok").increment(1);
+            return Ok(Response::new(CloseConsumerResponse {
+                request_id: req.request_id,
+            }));
+        };
+        enforce_authorization(
+            &security_context,
+            &Resource::Topic(consumer.topic_name.clone()),
+            Permission::Consume,
+            &self.service.resources.security,
+        )
+        .await?;
+
+        match service.close_consumer(req.consumer_id).await {
+            Ok(_) => {
+                info!(
+                    consumer_id = %req.consumer_id,
+                    consumer_name = %consumer.consumer_name,
+                    subscription = %consumer.subscription_name,
+                    topic = %consumer.topic_name,
+                    "consumer closed by its client"
+                );
+                counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"close_consumer", "result"=>"ok").increment(1);
+                Ok(Response::new(CloseConsumerResponse {
+                    request_id: req.request_id,
+                }))
+            }
+            Err(err) => {
+                counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"close_consumer", "result"=>"error").increment(1);
+                Err(Status::internal(format!("failed to close consumer: {err}")))
+            }
+        }
+    }
+
     async fn ack(
         &self,
         request: tonic::Request<AckRequest>,
