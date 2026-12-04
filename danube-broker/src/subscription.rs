@@ -333,6 +333,9 @@ impl Subscription {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
                         let dispatcher = Dispatcher::reliable_exclusive(engine, replicator.clone());
+                        // Wait for the start offset, like the other types: a message
+                        // published right after subscribe must not be skipped (#261).
+                        dispatcher.ready().await;
                         dispatcher
                     }
 
