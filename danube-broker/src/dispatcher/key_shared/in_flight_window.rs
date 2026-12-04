@@ -193,6 +193,22 @@ impl InFlightWindow {
         self.key_in_flight_cost.get(key).copied().unwrap_or(0)
     }
 
+    /// True when an earlier message with this key is waiting in the blocked queue:
+    /// a later one must queue behind it to keep the key's order.
+    pub(crate) fn has_blocked_key(&self, key: &str) -> bool {
+        !self.blocked_queue.is_empty()
+            && self
+                .blocked_queue
+                .iter()
+                .any(|msg| msg.effective_routing_key() == key)
+    }
+
+    /// Put back a message taken with `take_unblocked` that could not be sent. It
+    /// goes to the front so it stays ahead of later messages with the same key.
+    pub(crate) fn push_blocked_front(&mut self, msg: StreamMessage) {
+        self.blocked_queue.push_front(msg);
+    }
+
     /// Push a blocked message (key is currently in-flight).
     pub(crate) fn push_blocked(&mut self, msg: StreamMessage) {
         self.blocked_queue.push_back(msg);
