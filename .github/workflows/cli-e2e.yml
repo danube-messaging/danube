@@ -219,6 +219,65 @@ jobs:
           done
           echo "✅ Far-behind subscriptions deliver every message for every type"
 
+      - name: Test fail-over hand-over and exclusive takeover (#261)
+        env:
+          DANUBE_ENDPOINT: http://127.0.0.1:6650
+        run: |
+          # On 0.18.0 a fail-over subscription kept its first consumer for good and an
+          # exclusive one refused every other name after its holder died.
+          D=./target/release/danube
+          count() { grep -c '"offset"' "$1" || true; }
+          for T in fo-closed fo-killed fo-classic ex-killed; do
+            $D topic create /default/$T --dispatch-strategy reliable > /dev/null
+          done
+
+          # 1. The creator exits (SIGTERM closes it), a consumer with another name gets all.
+          timeout 5 $D consume /default/fo-closed -s s -t fail-over -n creator > /dev/null 2>&1 || true
+          $D produce /default/fo-closed -m m -c 30 -i 10 -r > /dev/null
+          timeout 20 $D consume /default/fo-closed -s s -t fail-over -n worker -l 30 -o jsonl > fo-closed.out 2> /dev/null || true
+          [ "$(count fo-closed.out)" = "30" ] || { echo "FAIL closed creator: $(count fo-closed.out)/30"; exit 1; }
+          echo "OK closed creator: worker got 30/30"
+
+          # 2. Same, but the creator is killed (no close): the connected worker takes over.
+          $D consume /default/fo-killed -s s -t fail-over -n creator > /dev/null 2>&1 &
+          P=$!; sleep 3; kill -9 $P
+          $D produce /default/fo-killed -m m -c 30 -i 10 -r > /dev/null
+          timeout 20 $D consume /default/fo-killed -s s -t fail-over -n worker -l 30 -o jsonl > fo-killed.out 2> /dev/null || true
+          [ "$(count fo-killed.out)" = "30" ] || { echo "FAIL killed creator: $(count fo-killed.out)/30"; exit 1; }
+          echo "OK killed creator: worker got 30/30"
+
+          # 3. Classic fail-over: the active consumer dies, the standby gets the rest.
+          $D consume /default/fo-classic -s s -t fail-over -n a -o jsonl > fo-a.out 2> /dev/null &
+          PA=$!; sleep 2
+          $D consume /default/fo-classic -s s -t fail-over -n b -o jsonl > fo-b.out 2> /dev/null &
+          PB=$!; sleep 2
+          $D produce /default/fo-classic -m first -c 5 -i 10 -r > /dev/null; sleep 2
+          kill -9 $PA; sleep 2
+          $D produce /default/fo-classic -m second -c 5 -i 10 -r > /dev/null; sleep 5
+          kill $PB; wait $PB 2> /dev/null || true
+          [ "$(count fo-a.out)" = "5" ] && [ "$(count fo-b.out)" = "5" ] || { echo "FAIL classic: a $(count fo-a.out), b $(count fo-b.out)"; exit 1; }
+          echo "OK classic fail-over: a 5, b 5"
+
+          # 4. Exclusive: the holder dies; another name is refused, then accepted after expiry (30s).
+          $D consume /default/ex-killed -s s -t exclusive -n a > /dev/null 2>&1 &
+          PA=$!; sleep 3; kill -9 $PA
+          ACCEPTED=""
+          for i in $(seq 1 20); do
+            OUT=$(timeout 5 $D consume /default/ex-killed -s s -t exclusive -n c 2>&1 || true)
+            if ! echo "$OUT" | grep -q "can't be shared"; then ACCEPTED=yes; break; fi
+            sleep 3
+          done
+          [ "$ACCEPTED" = "yes" ] || { echo "FAIL exclusive: new consumer never accepted"; exit 1; }
+          echo "OK exclusive takeover after the holder expired"
+
+          # Every consumer above is closed or expired.
+          sleep 12
+          for T in fo-closed fo-killed fo-classic ex-killed; do
+            N=$(curl -s 127.0.0.1:9040/metrics | grep "danube_subscription_active_consumers{" | grep "topic=\"/default/$T\"" | grep -o '[0-9.]*$')
+            [ "${N%.*}" = "0" ] || { echo "FAIL $T: active consumers metric is '$N', expected 0"; exit 1; }
+          done
+          echo "✅ Fail-over hand-over, consumer expiry and exclusive takeover verified"
+
       - name: Upload broker logs on failure
         if: failure()
         uses: actions/upload-artifact@v4

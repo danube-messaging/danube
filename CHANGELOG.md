@@ -1,3 +1,14 @@
+## Unreleased
+
+### 🐛 Fail-over and exclusive subscriptions no longer get stuck on a consumer that left ([#261](https://github.com/danube-messaging/danube/issues/261))
+
+* **Fail-over hands over.** When the active consumer of a fail-over subscription disconnects or closes, a connected standby now takes over and receives the unacked messages again, in order. Previously the first consumer stayed active for good and the standby received nothing.
+* **No skipped first message.** A fail-over subscription now waits for its start position before `subscribe` returns, like the other types, so a message published right after subscribing is no longer skipped.
+* **Consumers that are gone expire.** A consumer with no open stream and no health check for 30s is removed from its subscription. The subscription and its saved position stay. Exclusive subscriptions then accept a new consumer name, and dead consumers no longer count against consumer limits or in `danube_subscription_active_consumers` and `danube_topic_active_consumers`.
+* **Closing a consumer is immediate.** `Consumer::close()` in `danube-client` now tells the broker (new `CloseConsumer` RPC), so the hand-over happens at once instead of after 30s. `danube consume` closes its consumer on `--limit`, Ctrl-C and SIGTERM. Older clients still work and are removed by the 30s expiry.
+* **No duplicate deliveries from standby churn.** A fail-over standby connecting or disconnecting no longer makes the active consumer receive its in-flight messages again. When a Shared consumer is removed, its unacked messages go to the other consumers right away instead of after the ack timeout.
+* **Client health checks survive a failed check.** A single failed health check no longer stops a client's health checks for good.
+
 <!-- v0.18.0 START -->
 ## v0.18.0 - 2026-12-02
 
