@@ -258,16 +258,25 @@ jobs:
           [ "$(count fo-a.out)" = "5" ] && [ "$(count fo-b.out)" = "5" ] || { echo "FAIL classic: a $(count fo-a.out), b $(count fo-b.out)"; exit 1; }
           echo "OK classic fail-over: a 5, b 5"
 
-          # 4. Exclusive: the holder dies; another name is refused, then accepted after expiry (30s).
+          # 4. Exclusive: the holder dies; another name is refused at first, then accepted
+          #    after expiry (30s) and receives the message published meanwhile.
           $D consume /default/ex-killed -s s -t exclusive -n a > /dev/null 2>&1 &
           PA=$!; sleep 3; kill -9 $PA
-          ACCEPTED=""
+          $D produce /default/ex-killed -m after-holder -r > /dev/null
+          SAW_REFUSAL=""; ACCEPTED=""
           for i in $(seq 1 20); do
-            OUT=$(timeout 5 $D consume /default/ex-killed -s s -t exclusive -n c 2>&1 || true)
-            if ! echo "$OUT" | grep -q "can't be shared"; then ACCEPTED=yes; break; fi
+            OUT=$(timeout 5 $D consume /default/ex-killed -s s -t exclusive -n c -l 1 -o jsonl 2>&1 || true)
+            if echo "$OUT" | grep -q "can't be shared"; then
+              SAW_REFUSAL=yes
+            elif echo "$OUT" | grep -q '"offset"'; then
+              ACCEPTED=yes; break
+            else
+              echo "unexpected output from c: $OUT"
+            fi
             sleep 3
           done
-          [ "$ACCEPTED" = "yes" ] || { echo "FAIL exclusive: new consumer never accepted"; exit 1; }
+          [ "$SAW_REFUSAL" = "yes" ] || { echo "FAIL exclusive: c was never refused while the holder was in its grace period"; exit 1; }
+          [ "$ACCEPTED" = "yes" ] || { echo "FAIL exclusive: c never received the message after the holder expired"; exit 1; }
           echo "OK exclusive takeover after the holder expired"
 
           # Every consumer above is closed or expired.
