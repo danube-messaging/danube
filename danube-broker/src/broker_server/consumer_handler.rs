@@ -70,6 +70,7 @@ impl ConsumerService for DanubeServerImpl {
                 // Simplified takeover: cancel existing streaming task and prepare for new stream
                 consumer.cancel_stream().await;
                 consumer.set_status_inactive().await;
+                consumer.touch();
             }
             // Key-Shared: keep the filters this reconnect sends (re-applied on attach).
             service
@@ -96,6 +97,9 @@ impl ConsumerService for DanubeServerImpl {
             counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"subscribe", "result"=>"error").increment(1);
             return Err(status);
         }
+
+        // Consumers that are gone must not count against the limit below.
+        service.reap_expired_consumers(&req.topic_name).await;
 
         // Early policy check: max_consumers_per_topic
         if let Some(topic) = service.topic_registry.get_topic(&req.topic_name) {

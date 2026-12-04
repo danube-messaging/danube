@@ -13,7 +13,7 @@ use crate::policies::Policies;
 use crate::replicator::Replicator;
 use crate::resources::TopicResources;
 use crate::subscription::{
-    SubscriptionFailurePolicy, SubscriptionOptions, SubscriptionPoisonPolicy,
+    SubscriptionFailurePolicy, SubscriptionOptions, SubscriptionPoisonPolicy, CONSUMER_EXPIRY,
 };
 use crate::topic::Topic;
 use crate::topic::TopicStore;
@@ -522,4 +522,71 @@ async fn non_reliable_topic_publish_does_not_stall_on_full_subscription() -> Any
     }
 
     Ok(())
+}
+
+/// #261: an exclusive subscription accepts a different consumer once the holder
+/// is gone, and not before.
+#[tokio::test(start_paused = true)]
+async fn exclusive_accepts_new_consumer_after_holder_expires() {
+    let topic_name = "/default/exclusive_expiry";
+    let topic = mk_topic(topic_name).await;
+    topic
+        .subscribe(topic_name, sub_opts("ex", "holder", 0))
+        .await
+        .expect("holder subscribes");
+
+    assert!(
+        topic
+            .subscribe(topic_name, sub_opts("ex", "other", 0))
+            .await
+            .is_err(),
+        "holder is within its grace period"
+    );
+    assert!(topic
+        .remove_expired_consumers(CONSUMER_EXPIRY)
+        .await
+        .is_empty());
+
+    tokio::time::advance(CONSUMER_EXPIRY + Duration::from_secs(1)).await;
+    assert_eq!(
+        topic.remove_expired_consumers(CONSUMER_EXPIRY).await.len(),
+        1
+    );
+    topic
+        .subscribe(topic_name, sub_opts("ex", "other", 0))
+        .await
+        .expect("holder expired: a new consumer is accepted");
+    assert_eq!(topic.get_consumer_count().await, 1);
+}
+
+/// #261: a fail-over consumer that keeps sending health checks is kept, one that
+/// stopped is removed; the subscription itself stays.
+#[tokio::test(start_paused = true)]
+async fn expiry_keeps_live_consumers_and_the_subscription() {
+    let topic_name = "/default/failover_expiry";
+    let topic = mk_reliable_topic(topic_name).await;
+    let gone = topic
+        .subscribe(topic_name, sub_opts("fo", "gone", 2))
+        .await
+        .unwrap();
+    let live = topic
+        .subscribe(topic_name, sub_opts("fo", "live", 2))
+        .await
+        .unwrap();
+
+    tokio::time::advance(Duration::from_secs(20)).await;
+    {
+        let subs = topic.subscriptions.read().await;
+        subs.get("fo").unwrap().get_consumer(live).unwrap().touch();
+    }
+    tokio::time::advance(Duration::from_secs(15)).await;
+
+    assert_eq!(
+        topic.remove_expired_consumers(CONSUMER_EXPIRY).await,
+        vec![gone]
+    );
+    let subs = topic.subscriptions.read().await;
+    let sub = subs.get("fo").expect("subscription kept");
+    assert!(sub.get_consumer(live).is_some());
+    assert!(sub.get_consumer(gone).is_none());
 }

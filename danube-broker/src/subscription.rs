@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use tokio::time::Instant;
-use tracing::trace;
+use tracing::{debug, trace};
 
 use crate::{
     broker_metrics::{SUBSCRIPTION_ACTIVE_CONSUMERS, TOPIC_ACTIVE_CONSUMERS},
@@ -22,6 +22,10 @@ use crate::{
 // How long an idle non-reliable subscription is kept before removal (seconds).
 // Consumers that reconnect within this window reuse their identity.
 pub(crate) const SUBSCRIPTION_IDLE_GRACE: Duration = Duration::from_secs(60);
+
+/// A consumer with no stream and no health check for this long is removed (#261).
+/// Six client health-check intervals (5s).
+pub(crate) const CONSUMER_EXPIRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub(crate) enum SubscriptionBackoffStrategy {
@@ -426,6 +430,47 @@ impl Subscription {
             .as_ref()
             .ok_or_else(|| anyhow!("Dispatcher not initialized"))?;
         dispatcher.cancel_root(root_msg_id).await
+    }
+
+    /// Remove one consumer: cancel its stream, take it out of the dispatcher (its
+    /// in-flight messages go to the other consumers) and forget it. Writes nothing
+    /// to the metadata store: the subscription and its saved progress stay.
+    /// Returns false when the consumer was not there.
+    pub(crate) async fn remove_consumer(&mut self, consumer_id: u64) -> Result<bool> {
+        let Some(consumer) = self.consumers.remove(&consumer_id) else {
+            return Ok(false);
+        };
+        self.key_filters.remove(&consumer_id);
+        // The stream watcher then exits through its cancellation token instead of
+        // reporting a disconnect for a consumer that no longer exists.
+        consumer.cancel_stream().await;
+        consumer.set_status_inactive().await;
+        if let Some(dispatcher) = self.dispatcher.as_ref() {
+            dispatcher.remove_consumer(consumer_id).await?;
+        }
+        gauge!(
+            SUBSCRIPTION_ACTIVE_CONSUMERS.name,
+            "topic" => self.topic_name.to_string(),
+            "subscription" => self.subscription_name.clone()
+        )
+        .decrement(1.0);
+        debug!(
+            consumer_id = %consumer_id,
+            consumer_name = %consumer.consumer_name,
+            subscription = %self.subscription_name,
+            topic = %self.topic_name,
+            "consumer removed from subscription"
+        );
+        Ok(true)
+    }
+
+    /// Ids of the consumers that are no longer alive (see `Consumer::is_alive`).
+    pub(crate) fn expired_consumers(&self, expiry: Duration) -> Vec<u64> {
+        self.consumers
+            .values()
+            .filter(|c| !c.is_alive(expiry))
+            .map(|c| c.consumer_id)
+            .collect()
     }
 
     pub(crate) fn get_consumer(&self, consumer_id: u64) -> Option<Consumer> {

@@ -2,8 +2,9 @@ use anyhow::{anyhow, Result};
 use danube_core::message::StreamMessage;
 use danube_core::proto::StreamMessage as ProtoStreamMessage;
 use metrics::counter;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::sync::{mpsc, Mutex};
 use tokio_util::sync::CancellationToken;
 use tonic::Status;
@@ -141,6 +142,12 @@ pub(crate) struct Consumer {
     /// Protected by RwLock for thread-safe stream attachment and detachment.
     pub(crate) stream_sender: Arc<RwLock<Option<StreamSender>>>,
 
+    /// Liveness for consumer expiry (#261): when this consumer last showed a sign of
+    /// life, in milliseconds since `created_at`. Touched on subscribe, stream attach
+    /// and detach, and health checks. Shared by clones like `active`.
+    created_at: tokio::time::Instant,
+    last_seen_ms: Arc<AtomicU64>,
+
     /// Pre-registered egress counters for zero-allocation hot path
     messages_out_counter: metrics::Counter,
     bytes_out_counter: metrics::Counter,
@@ -191,6 +198,8 @@ impl Consumer {
             session,
             active,
             stream_sender: Arc::new(RwLock::new(None)),
+            created_at: tokio::time::Instant::now(),
+            last_seen_ms: Arc::new(AtomicU64::new(0)),
             messages_out_counter,
             bytes_out_counter,
         }
@@ -237,6 +246,7 @@ impl Consumer {
         }
 
         self.set_status_active().await;
+        self.touch();
 
         debug!(
             consumer_id = %self.consumer_id,
@@ -253,7 +263,7 @@ impl Consumer {
     pub(crate) async fn detach_stream_if_session(&self, session_id: u64) {
         let session = self.session.lock().await;
         if session.session_id == session_id {
-            self.active.store(false, Ordering::Release);
+            self.mark_inactive();
             let mut guard = self.stream_sender.write().unwrap();
             *guard = None;
             debug!(
@@ -330,7 +340,7 @@ impl Consumer {
         let sender = match sender {
             Some(s) => s,
             None => {
-                self.active.store(false, Ordering::Release);
+                self.mark_inactive();
                 return ConsumerSendStatus::Closed(Some(message));
             }
         };
@@ -354,7 +364,7 @@ impl Consumer {
                 ConsumerSendStatus::Full
             }
             Err(mpsc::error::TrySendError::Closed(item)) => {
-                self.active.store(false, Ordering::Release);
+                self.mark_inactive();
                 warn!(
                     consumer_id = %self.consumer_id,
                     subscription = %self.subscription_name,
@@ -378,9 +388,38 @@ impl Consumer {
 
     /// Set the consumer status to inactive and detach sender
     pub(crate) async fn set_status_inactive(&self) {
-        self.active.store(false, Ordering::Release);
+        self.mark_inactive();
         let mut guard = self.stream_sender.write().unwrap();
         *guard = None;
+    }
+
+    /// Clear the active flag. Only a real connected -> disconnected change counts as
+    /// a sign of life: it starts the grace period to reconnect, and repeated calls
+    /// on a consumer that is already inactive never extend it.
+    fn mark_inactive(&self) {
+        if self.active.swap(false, Ordering::AcqRel) {
+            self.touch();
+        }
+    }
+
+    /// Record a sign of life (subscribe, stream attach, health check).
+    pub(crate) fn touch(&self) {
+        let elapsed = tokio::time::Instant::now().saturating_duration_since(self.created_at);
+        self.last_seen_ms
+            .store(elapsed.as_millis() as u64, Ordering::Release);
+    }
+
+    /// A consumer is alive while its stream is attached, or for `expiry` after its
+    /// last sign of life. One that is not alive is removed (#261).
+    pub(crate) fn is_alive(&self, expiry: Duration) -> bool {
+        if self.active.load(Ordering::Acquire) {
+            return true;
+        }
+        let now_ms = tokio::time::Instant::now()
+            .saturating_duration_since(self.created_at)
+            .as_millis() as u64;
+        let last = self.last_seen_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last) <= expiry.as_millis() as u64
     }
 }
 
@@ -521,6 +560,40 @@ mod tests {
         // Detach with correct session ID should detach
         consumer.detach_stream_if_session(session_id).await;
         assert!(!consumer.get_status().await);
+    }
+
+    /// Consumer expiry (#261): an attached stream keeps a consumer alive; after a
+    /// disconnect it gets `expiry` to come back, and only the first disconnect
+    /// starts that grace period.
+    #[tokio::test(start_paused = true)]
+    async fn liveness_grace_starts_on_the_real_disconnect_only() {
+        let expiry = Duration::from_secs(30);
+        let (tx, _rx) = mpsc::channel(1);
+        let consumer = Consumer::new_with_stream(1, "c", 2, "/default/t", "s", tx);
+
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert!(consumer.is_alive(expiry), "attached stream: always alive");
+
+        consumer.set_status_inactive().await; // real disconnect at t=100
+        tokio::time::advance(Duration::from_secs(20)).await;
+        consumer.set_status_inactive().await; // already inactive: no new grace
+        assert!(consumer.is_alive(expiry));
+
+        tokio::time::advance(Duration::from_secs(15)).await; // t=135
+        assert!(!consumer.is_alive(expiry), "grace counts from t=100");
+
+        consumer.touch(); // a health check
+        assert!(consumer.is_alive(expiry));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn never_attached_consumer_expires_without_health_checks() {
+        let expiry = Duration::from_secs(30);
+        let session = Arc::new(Mutex::new(ConsumerSession::new()));
+        let consumer = Consumer::new(1, "c", 2, "/default/t", "s", session);
+        assert!(consumer.is_alive(expiry));
+        tokio::time::advance(Duration::from_secs(31)).await;
+        assert!(!consumer.is_alive(expiry));
     }
 
     #[tokio::test]
