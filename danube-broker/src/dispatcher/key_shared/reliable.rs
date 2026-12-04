@@ -129,6 +129,8 @@ async fn handle_command(
         DispatcherCommand::AddConsumerKeyShared(c, filters) => {
             trace!(consumer_id = %c.consumer_id, filters = ?filters, total = state.consumers.len() + 1, "key-shared consumer added");
             state.add_consumer(c, filters);
+            // Messages left by a removed consumer wait in the blocked queue.
+            dispatch_unblocked(state, engine, window).await;
             if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset())
             {
                 handle_poll_and_dispatch(state, engine, window).await;
@@ -138,18 +140,19 @@ async fn handle_command(
             // Fallback: add without filters (accepts all keys)
             trace!(consumer_id = %c.consumer_id, total = state.consumers.len() + 1, "key-shared consumer added (no filters)");
             state.add_consumer(c, Vec::new());
+            // Messages left by a removed consumer wait in the blocked queue.
+            dispatch_unblocked(state, engine, window).await;
             if window.has_capacity() && engine.has_unpolled_messages(window.highest_polled_offset())
             {
                 handle_poll_and_dispatch(state, engine, window).await;
             }
         }
         DispatcherCommand::RemoveConsumer(id) => {
-            // Free any in-flight keys held by this consumer
-            let freed_keys = window.remove_consumer_entries(id);
+            // Its unacked messages go back for redelivery to the other consumers.
+            let requeued = window.requeue_consumer_entries(id);
             state.remove_consumer(id);
-            if !freed_keys.is_empty() {
-                trace!(consumer_id = %id, freed_keys = %freed_keys.len(), "freed keys from removed consumer");
-                // Try to dispatch unblocked messages
+            if requeued > 0 {
+                trace!(consumer_id = %id, requeued, "requeued in-flight messages of removed consumer");
                 dispatch_unblocked(state, engine, window).await;
             }
         }
@@ -337,6 +340,11 @@ async fn dispatch_unblocked(
     engine: &mut SubscriptionEngine,
     window: &mut InFlightWindow,
 ) {
+    // With no consumer at all, blocked messages wait for the next one. Without this
+    // they would look like keys no consumer wants and be skipped.
+    if state.is_empty() {
+        return;
+    }
     let failure_policy = engine.failure_policy();
     let ack_timeout = Duration::from_millis(failure_policy.ack_timeout_ms);
 
@@ -648,18 +656,12 @@ async fn handle_heartbeat(
             grace_ticks = INACTIVE_EVICTION_TICKS,
             "evicting inactive consumer from Key-Shared ring"
         );
-        let freed_keys = window.remove_consumer_entries(cid);
+        // Its unacked messages go back for redelivery; the cursor does not move.
+        let requeued = window.requeue_consumer_entries(cid);
         state.remove_consumer(cid);
         inactive_ticks.remove(&cid);
 
-        // Persist cursor if it advanced during eviction cleanup
-        if let Some(safe) = window.get_safe_cursor() {
-            if let Err(e) = engine.advance_cursor_to(safe).await {
-                warn!(error = %e, "advance_cursor_to failed after consumer eviction");
-            }
-        }
-
-        if !freed_keys.is_empty() {
+        if requeued > 0 {
             dispatch_unblocked(state, engine, window).await;
         }
     }

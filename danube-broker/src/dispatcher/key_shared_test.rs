@@ -14,6 +14,7 @@ use tokio::time::timeout;
 use crate::consumer::{Consumer, ConsumerSession};
 use crate::dispatcher::subscription_engine::SubscriptionEngine;
 use crate::dispatcher::Dispatcher;
+use crate::message::AckMessage;
 use crate::topic::TopicStore;
 
 fn keyed_msg(offset: u64, topic: &str, key: &str) -> StreamMessage {
@@ -80,4 +81,149 @@ async fn blocked_message_keeps_its_place_in_the_key_order() {
         .expect("some")
         .expect("ok");
     assert_eq!(first.msg_id.unwrap().topic_offset, 0, "key order broken");
+}
+
+async fn reliable_key_shared(topic: &str) -> (TopicStore, Dispatcher) {
+    let wal = Wal::with_config(WalConfig::default())
+        .await
+        .expect("create wal");
+    let storage: Arc<dyn PersistentStorage> = Arc::new(TieredStorage::new(
+        WalStorage::from_wal(wal),
+        None,
+        None,
+        topic.to_string(),
+    ));
+    let ts = TopicStore::new(topic.to_string(), storage);
+    let engine = SubscriptionEngine::new("sub-ks".to_string(), Arc::new(ts.clone()));
+    let dispatcher = Dispatcher::reliable_key_shared(engine, None);
+    dispatcher.ready().await;
+    (ts, dispatcher)
+}
+
+type Rx = mpsc::Receiver<Result<danube_core::proto::StreamMessage, tonic::Status>>;
+
+async fn next_offset(rx: &mut Rx) -> Option<u64> {
+    match timeout(Duration::from_secs(2), rx.recv()).await {
+        Ok(Some(Ok(m))) => m.msg_id.map(|id| id.topic_offset),
+        _ => None,
+    }
+}
+
+async fn ack(dispatcher: &Dispatcher, topic: &str, offset: u64) {
+    let msg_id = MessageID {
+        producer_id: 1,
+        topic_name: topic.to_string(),
+        broker_addr: "127.0.0.1:8080".to_string(),
+        topic_offset: offset,
+    };
+    dispatcher
+        .ack_message(AckMessage {
+            request_id: offset,
+            msg_id,
+            subscription_name: "sub-ks".to_string(),
+        })
+        .await
+        .expect("ack");
+}
+
+/// #261: a removed consumer's unacked messages go to another consumer, in key
+/// order, and are not counted as acked.
+#[tokio::test]
+async fn removed_consumer_messages_are_redelivered_in_key_order() {
+    let topic = "/default/key_shared_remove";
+    let (ts, dispatcher) = reliable_key_shared(topic).await;
+
+    let (tx1, mut rx1) = mpsc::channel(8);
+    let c1 = Consumer::new_with_stream(1, "c1", 3, topic, "sub-ks", tx1);
+    dispatcher
+        .add_consumer_with_filters(c1, Vec::new())
+        .await
+        .unwrap();
+
+    // 0 (a) and 1 (b) in flight on c1; 2 (a) waits behind 0.
+    for (offset, key) in [(0, "a"), (1, "b"), (2, "a")] {
+        ts.store_message(keyed_msg(offset, topic, key))
+            .await
+            .unwrap();
+    }
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(next_offset(&mut rx1).await, Some(0));
+    assert_eq!(next_offset(&mut rx1).await, Some(1));
+
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let c2 = Consumer::new_with_stream(2, "c2", 3, topic, "sub-ks", tx2);
+    dispatcher
+        .add_consumer_with_filters(c2, Vec::new())
+        .await
+        .unwrap();
+    dispatcher.remove_consumer(1).await.unwrap();
+
+    assert_eq!(next_offset(&mut rx2).await, Some(0));
+    assert_eq!(next_offset(&mut rx2).await, Some(1));
+    ack(&dispatcher, topic, 0).await;
+    assert_eq!(next_offset(&mut rx2).await, Some(2));
+}
+
+/// #261: when the only consumer is removed, its messages and the ones published
+/// after wait for the next consumer instead of being skipped.
+#[tokio::test]
+async fn messages_wait_for_the_next_consumer_when_the_last_one_leaves() {
+    let topic = "/default/key_shared_last_leaves";
+    let (ts, dispatcher) = reliable_key_shared(topic).await;
+
+    let (tx1, mut rx1) = mpsc::channel(8);
+    let c1 = Consumer::new_with_stream(1, "c1", 3, topic, "sub-ks", tx1);
+    dispatcher
+        .add_consumer_with_filters(c1, Vec::new())
+        .await
+        .unwrap();
+    ts.store_message(keyed_msg(0, topic, "k")).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(next_offset(&mut rx1).await, Some(0));
+
+    dispatcher.remove_consumer(1).await.unwrap();
+    ts.store_message(keyed_msg(1, topic, "k")).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await; // a couple of heartbeats
+
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let c2 = Consumer::new_with_stream(2, "c2", 3, topic, "sub-ks", tx2);
+    dispatcher
+        .add_consumer_with_filters(c2, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(next_offset(&mut rx2).await, Some(0));
+    ack(&dispatcher, topic, 0).await;
+    assert_eq!(next_offset(&mut rx2).await, Some(1));
+}
+
+/// A consumer evicted from the ring after being disconnected for a few heartbeats
+/// hands its unacked message to another consumer instead of losing it.
+#[tokio::test]
+async fn evicted_consumer_messages_are_redelivered() {
+    let topic = "/default/key_shared_evict";
+    let (ts, dispatcher) = reliable_key_shared(topic).await;
+
+    let (tx1, mut rx1) = mpsc::channel(8);
+    let c1 = Consumer::new_with_stream(1, "c1", 3, topic, "sub-ks", tx1);
+    dispatcher
+        .add_consumer_with_filters(c1.clone(), Vec::new())
+        .await
+        .unwrap();
+    ts.store_message(keyed_msg(0, topic, "k")).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(next_offset(&mut rx1).await, Some(0));
+
+    // A second consumer joins; c1 disconnects without acking and is evicted after
+    // six heartbeats (about 3s).
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let c2 = Consumer::new_with_stream(2, "c2", 3, topic, "sub-ks", tx2);
+    dispatcher
+        .add_consumer_with_filters(c2, Vec::new())
+        .await
+        .unwrap();
+    c1.set_status_inactive().await;
+    tokio::time::sleep(Duration::from_millis(3600)).await;
+
+    assert_eq!(next_offset(&mut rx2).await, Some(0), "unacked message lost");
 }

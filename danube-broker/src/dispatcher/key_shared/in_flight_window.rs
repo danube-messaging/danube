@@ -97,11 +97,6 @@ impl InFlightWindow {
         self.in_flight.len() + self.blocked_queue.len() < self.max_window_size
     }
 
-    /// Get the current safe cursor value.
-    pub(crate) fn get_safe_cursor(&self) -> Option<u64> {
-        self.safe_cursor
-    }
-
     /// Check if a routing key is currently in-flight (would need to be blocked).
     pub(crate) fn is_key_active(&self, key: &str) -> bool {
         self.active_keys.contains_key(key)
@@ -403,13 +398,15 @@ impl InFlightWindow {
         count < self.max_per_consumer
     }
 
-    /// Remove all in-flight entries for a given consumer (e.g., on disconnect/eviction).
-    /// Returns the list of routing keys that were freed.
+    /// Take a removed consumer's in-flight messages back for redelivery (#261).
     ///
-    /// Adds removed offsets to `acked_offsets` so the safe cursor can advance
-    /// past them. Without this, orphaned offsets permanently stall cursor
-    /// advancement since they're no longer in `in_flight` but were never acked.
-    pub(crate) fn remove_consumer_entries(&mut self, consumer_id: u64) -> Vec<String> {
+    /// Their keys are freed and the messages go to the front of the blocked queue in
+    /// offset order, ahead of any later message with the same key, so another
+    /// consumer gets them (at-least-once, per-key order kept). They are not marked
+    /// acked: the cursor stays before them until a consumer acks them.
+    ///
+    /// Returns how many messages were requeued.
+    pub(crate) fn requeue_consumer_entries(&mut self, consumer_id: u64) -> usize {
         let offsets: Vec<u64> = self
             .in_flight
             .iter()
@@ -417,27 +414,19 @@ impl InFlightWindow {
             .map(|(off, _)| *off)
             .collect();
 
-        let mut freed_keys = Vec::new();
-        for offset in &offsets {
+        // Highest offset first, each pushed to the front: the queue ends up in
+        // ascending offset order.
+        for offset in offsets.iter().rev() {
             if let Some(entry) = self.in_flight.remove(offset) {
                 if self.active_keys.get(&entry.routing_key) == Some(offset) {
                     self.active_keys.remove(&entry.routing_key);
-                    freed_keys.push(entry.routing_key.clone());
                 }
                 self.decrement_entry_tracking(&entry);
-                // Mark as acked so safe_cursor can advance past this offset.
-                // The message is lost (consumer is gone), but the cursor must not stall.
-                self.acked_offsets.insert(*offset);
+                self.blocked_queue.push_front(entry.delivery.message);
             }
         }
         self.per_consumer_in_flight.remove(&consumer_id);
-
-        // Try to advance cursor past newly-acked offsets
-        if let Some(safe) = self.advance_safe_cursor() {
-            tracing::trace!(safe_cursor = %safe, "cursor advanced after consumer eviction");
-        }
-
-        freed_keys
+        offsets.len()
     }
 
     #[cfg(test)]
