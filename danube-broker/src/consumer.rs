@@ -147,11 +147,13 @@ pub(crate) struct Consumer {
 }
 
 /// Result of a non-blocking send attempt to the consumer's channel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum ConsumerSendStatus {
     Sent,
     Full,
-    Closed,
+    /// The stream is gone. Carries the message back so the caller can send it to
+    /// another consumer.
+    Closed(Option<StreamMessage>),
 }
 
 impl Consumer {
@@ -329,7 +331,7 @@ impl Consumer {
             Some(s) => s,
             None => {
                 self.active.store(false, Ordering::Release);
-                return ConsumerSendStatus::Closed;
+                return ConsumerSendStatus::Closed(Some(message));
             }
         };
 
@@ -351,7 +353,7 @@ impl Consumer {
                 );
                 ConsumerSendStatus::Full
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
+            Err(mpsc::error::TrySendError::Closed(item)) => {
                 self.active.store(false, Ordering::Release);
                 warn!(
                     consumer_id = %self.consumer_id,
@@ -359,7 +361,7 @@ impl Consumer {
                     topic = %self.topic_name,
                     "failed to send message to consumer: channel closed"
                 );
-                ConsumerSendStatus::Closed
+                ConsumerSendStatus::Closed(item.ok().map(StreamMessage::from))
             }
         }
     }
@@ -526,20 +528,20 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(2);
         let mut consumer = Consumer::new_with_stream(1, "cons-1", 0, "/default/test", "sub", tx);
 
-        assert_eq!(
+        assert!(matches!(
             consumer.try_send_message(make_test_msg(1)),
             ConsumerSendStatus::Sent
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             consumer.try_send_message(make_test_msg(2)),
             ConsumerSendStatus::Sent
-        );
+        ));
 
         // Channel capacity is 2; next try_send must report Full
-        assert_eq!(
+        assert!(matches!(
             consumer.try_send_message(make_test_msg(3)),
             ConsumerSendStatus::Full
-        );
+        ));
         assert!(consumer.get_status().await);
 
         // Drain messages
@@ -549,10 +551,10 @@ mod tests {
         // Drop receiver -> channel is closed
         drop(rx);
 
-        assert_eq!(
+        assert!(matches!(
             consumer.try_send_message(make_test_msg(4)),
-            ConsumerSendStatus::Closed
-        );
+            ConsumerSendStatus::Closed(Some(_))
+        ));
         assert!(!consumer.get_status().await);
     }
 

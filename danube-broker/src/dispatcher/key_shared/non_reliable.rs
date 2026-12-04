@@ -64,7 +64,7 @@ pub(in crate::dispatcher) async fn dispatch(
             // Consumer channel full — drop (best-effort, no blocking)
             Ok(())
         }
-        ConsumerSendStatus::Closed => {
+        ConsumerSendStatus::Closed(_) => {
             consumer.set_status_inactive().await;
             Ok(())
         }

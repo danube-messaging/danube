@@ -209,6 +209,10 @@ async fn handle_command(
         }
         DispatcherCommand::RemoveConsumer(id) => {
             state.remove_consumer(id);
+            // Its in-flight messages go to the remaining consumers now, not after
+            // the ack timeout.
+            window.force_retry_for_consumer(id, Some("consumer_removed".to_string()));
+            handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
         DispatcherCommand::DisconnectAllConsumers { persist } => {
             if !persist {
