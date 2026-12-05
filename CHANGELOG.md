@@ -1,5 +1,18 @@
 ## Unreleased
 
+### 🔁 Consumers see how many times a message was delivered ([#264](https://github.com/danube-messaging/danube/issues/264))
+
+```rust
+if msg.delivery_count > 1 {
+    // a retry: resume from the checkpoint, check for a duplicate, log "attempt 3"
+}
+```
+
+* **New `delivery_count` on `StreamMessage`.** 1 on the first delivery, 2 on the first redelivery, and so on: after a nack, an ack timeout, or a consumer that left without acking. The broker keeps one count per message and subscription, so it survives a consumer restart and is the same for every consumer of a Shared subscription. `danube consume -o jsonl` prints it.
+* **Best effort.** Read it as "at least this many attempts". The count lives in broker memory, so it starts again at 1 after a broker restart or a topic move. A send to a consumer that then disconnected counts as an attempt. Non-reliable topics always report 1, and an older broker reports 0.
+* **Key-Shared keeps the count when a consumer leaves.** A message taken back from a departed Key-Shared consumer started over at attempt 1, so a failing message could get more tries than `max_redelivery_count`. It now continues its count.
+* New optional proto field `StreamMessage.delivery_count` (11). Older clients ignore it. The stored message format does not change.
+
 ### 🐛 Fail-over and exclusive subscriptions no longer get stuck on a consumer that left ([#261](https://github.com/danube-messaging/danube/issues/261))
 
 * **Fail-over hands over.** When the active consumer of a fail-over subscription disconnects or closes, a connected standby now takes over and receives the unacked messages again, in order. Previously the first consumer stayed active for good and the standby received nothing.
