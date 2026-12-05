@@ -39,6 +39,34 @@ pub enum SubType {
     KeyShared,
 }
 
+/// Where a new subscription starts reading.
+///
+/// Used only when the subscription is created: an existing subscription keeps its
+/// position, whatever a consumer that joins it asks for.
+///
+/// - `Latest` (default): only messages published after the subscription is created.
+/// - `Earliest`: the oldest message the topic still retains. Reliable topics only: the
+///   broker rejects it on a non-reliable topic, which keeps no history.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum InitialPosition {
+    #[default]
+    Latest,
+    Earliest,
+}
+
+impl InitialPosition {
+    pub(crate) fn to_proto(self) -> i32 {
+        match self {
+            InitialPosition::Latest => {
+                danube_core::proto::consumer_request::InitialPosition::Latest as i32
+            }
+            InitialPosition::Earliest => {
+                danube_core::proto::consumer_request::InitialPosition::Earliest as i32
+            }
+        }
+    }
+}
+
 /// Consumer represents a message consumer that subscribes to a topic and receives messages.
 /// It handles communication with the message broker and manages the consumer's state.
 #[derive(Debug)]
@@ -59,6 +87,8 @@ pub struct Consumer {
     consumer_options: ConsumerOptions,
     // key filter patterns for KeyShared subscriptions
     key_filters: Vec<String>,
+    // where a new subscription starts reading
+    initial_position: InitialPosition,
     // shutdown flag and task handles for graceful close
     shutdown: Arc<AtomicBool>,
     task_handles: Vec<JoinHandle<()>>,
@@ -73,6 +103,7 @@ impl Consumer {
         sub_type: Option<SubType>,
         consumer_options: ConsumerOptions,
         key_filters: Vec<String>,
+        initial_position: InitialPosition,
     ) -> Self {
         let subscription_type = sub_type.unwrap_or(SubType::Shared);
 
@@ -85,6 +116,7 @@ impl Consumer {
             subscription_type,
             consumer_options,
             key_filters,
+            initial_position,
             shutdown: Arc::new(AtomicBool::new(false)),
             task_handles: Vec::new(),
         }
@@ -113,6 +145,7 @@ impl Consumer {
             let subscription_type = self.subscription_type.clone();
             let consumer_options = self.consumer_options.clone();
             let key_filters = self.key_filters.clone();
+            let initial_position = self.initial_position;
             let client = self.client.clone();
 
             let task = tokio::spawn(async move {
@@ -123,6 +156,7 @@ impl Consumer {
                     subscription,
                     Some(subscription_type),
                     key_filters,
+                    initial_position,
                     consumer_options,
                 );
                 match topic_consumer.subscribe().await {
@@ -455,6 +489,7 @@ pub struct ConsumerBuilder {
     subscription_type: Option<SubType>,
     consumer_options: ConsumerOptions,
     key_filters: Vec<String>,
+    initial_position: InitialPosition,
 }
 
 impl ConsumerBuilder {
@@ -467,6 +502,7 @@ impl ConsumerBuilder {
             subscription_type: None,
             consumer_options: ConsumerOptions::default(),
             key_filters: Vec::new(),
+            initial_position: InitialPosition::Latest,
         }
     }
 
@@ -534,6 +570,33 @@ impl ConsumerBuilder {
         self
     }
 
+    /// Sets where the subscription starts reading if this consumer creates it.
+    /// Defaults to `InitialPosition::Latest`.
+    ///
+    /// The position is used only when the subscription does not exist yet. A consumer
+    /// joining an existing subscription, or reconnecting to it, continues from the
+    /// subscription's position. `InitialPosition::Earliest` reads the oldest message the
+    /// topic still retains, so messages published before the first consumer started are
+    /// not missed; it fails with `FailedPrecondition` on a non-reliable topic.
+    ///
+    /// ```no_run
+    /// # use danube_client::{DanubeClient, InitialPosition};
+    /// # fn example(client: &DanubeClient) -> danube_client::errors::Result<()> {
+    /// let consumer = client
+    ///     .new_consumer()
+    ///     .with_topic("/default/orders")
+    ///     .with_consumer_name("worker-1")
+    ///     .with_subscription("orders-workers")
+    ///     .with_initial_position(InitialPosition::Earliest)
+    ///     .build()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_initial_position(mut self, position: InitialPosition) -> Self {
+        self.initial_position = position;
+        self
+    }
+
     /// Add multiple key filter patterns for KeyShared subscriptions.
     pub fn with_key_filters(mut self, patterns: Vec<String>) -> Self {
         self.key_filters.extend(patterns);
@@ -565,6 +628,7 @@ impl ConsumerBuilder {
             self.subscription_type,
             self.consumer_options,
             self.key_filters,
+            self.initial_position,
         ))
     }
 }

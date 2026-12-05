@@ -73,6 +73,9 @@ pub struct ConsumerRequest {
     /// Empty = accept all keys from hash ring assignment.
     #[prost(string, repeated, tag = "6")]
     pub key_filters: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Start position for a new subscription (default Latest).
+    #[prost(enumeration = "consumer_request::InitialPosition", tag = "7")]
+    pub initial_position: i32,
 }
 /// Nested message and enum types in `ConsumerRequest`.
 pub mod consumer_request {
@@ -118,6 +121,46 @@ pub mod consumer_request {
                 "Shared" => Some(Self::Shared),
                 "Failover" => Some(Self::Failover),
                 "KeyShared" => Some(Self::KeyShared),
+                _ => None,
+            }
+        }
+    }
+    /// Where a new subscription starts reading. Used only when the subscription is
+    /// created; an existing subscription keeps its position.
+    #[derive(
+        Clone,
+        Copy,
+        Debug,
+        PartialEq,
+        Eq,
+        Hash,
+        PartialOrd,
+        Ord,
+        ::prost::Enumeration
+    )]
+    #[repr(i32)]
+    pub enum InitialPosition {
+        /// Only messages published after the subscription is created.
+        Latest = 0,
+        /// The oldest message the topic still retains (reliable topics only).
+        Earliest = 1,
+    }
+    impl InitialPosition {
+        /// String value of the enum field names used in the ProtoBuf definition.
+        ///
+        /// The values are not transformed in any way and thus are considered stable
+        /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+        pub fn as_str_name(&self) -> &'static str {
+            match self {
+                Self::Latest => "Latest",
+                Self::Earliest => "Earliest",
+            }
+        }
+        /// Creates an enum from field names used in the ProtoBuf definition.
+        pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+            match value {
+                "Latest" => Some(Self::Latest),
+                "Earliest" => Some(Self::Earliest),
                 _ => None,
             }
         }
