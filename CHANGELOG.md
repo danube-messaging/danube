@@ -1,5 +1,15 @@
 ## Unreleased
 
+### 🐛 Deleting a topic on a standalone node removes its messages ([#262](https://github.com/danube-messaging/danube/issues/262))
+
+```bash
+danube topic delete /default/orders-dlq
+danube topic peek /default/orders-dlq      # now: topic /default/orders-dlq does not exist
+```
+
+* **Deleted messages are gone.** On `danube up standalone` (and edge nodes), `topic delete` removed the topic from the list but kept its stored messages: `peek` still showed them, and a topic recreated with the same name continued the old offsets with the old messages in front. The delete now closes the topic, disconnects its producers and consumers, and removes its stored messages, also for every partition of a partitioned topic. Cluster mode already did this.
+* **Unknown topics are reported as missing.** `topic describe` answered for any name, deleted or never created, as an empty `NonReliable` topic. `describe`, `peek`, the topic time range, sampling, schema inference, seek and DLQ replay now return "not found" for a topic that does not exist, and no longer create empty storage for it.
+
 ### 🔁 Consumers see how many times a message was delivered ([#264](https://github.com/danube-messaging/danube/issues/264))
 
 ```rust
