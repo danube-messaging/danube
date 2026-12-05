@@ -412,7 +412,10 @@ impl InFlightWindow {
         let offsets: Vec<u64> = self
             .in_flight
             .iter()
-            .filter(|(_, e)| e.consumer_id == consumer_id)
+            // A retry-exhausted entry stays where it is: the poison policy
+            // resolves it (dead letter, drop) or keeps it holding its key (block).
+            // Requeued, it would be sent again past max_redelivery_count.
+            .filter(|(_, e)| e.consumer_id == consumer_id && !e.delivery.is_retry_exhausted())
             .map(|(off, _)| *off)
             .collect();
 
