@@ -563,6 +563,10 @@ impl TopicAdmin for DanubeAdminImpl {
         )
         .await?;
 
+        // Without this check an unknown or deleted name was described as an empty
+        // NonReliable topic (danube#262).
+        self.ensure_topic_exists(&req.name).await?;
+
         // Subscriptions
         let subscriptions = self
             .resources
@@ -1916,6 +1920,27 @@ impl DanubeAdminImpl {
         }
     }
 
+    /// NotFound unless the topic is loaded here or exists in the cluster metadata.
+    async fn ensure_topic_exists(&self, topic_name: &str) -> Result<(), Status> {
+        let normalized = format!("/{}", topic_name.trim_start_matches('/'));
+        let registry = &self.broker_service.topic_registry;
+        if registry.contains_topic(&normalized)
+            || registry.contains_topic(normalized.trim_start_matches('/'))
+            || self
+                .broker_service
+                .topic_cluster
+                .topic_exists(&normalized)
+                .await
+        {
+            Ok(())
+        } else {
+            Err(Status::not_found(format!(
+                "topic {} does not exist",
+                normalized
+            )))
+        }
+    }
+
     async fn resolve_topic_store(&self, topic_name: &str) -> Result<TopicStore, Status> {
         let trimmed = topic_name.trim_start_matches('/');
         if let Some(topic) = self
@@ -1928,6 +1953,10 @@ impl DanubeAdminImpl {
                 return Ok(store.clone());
             }
         }
+
+        // Opening storage for a name creates it: never do that for a topic that does not
+        // exist, or a deleted topic's leftover messages could be read (danube#262).
+        self.ensure_topic_exists(topic_name).await?;
 
         let normalized = if topic_name.starts_with('/') {
             topic_name.to_string()
