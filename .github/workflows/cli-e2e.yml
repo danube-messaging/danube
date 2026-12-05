@@ -287,9 +287,38 @@ jobs:
           done
           echo "✅ Fail-over hand-over, consumer expiry and exclusive takeover verified"
 
+      - name: Test topic delete on a standalone node (#262)
+        run: |
+          # On 0.18.0 a standalone node kept a deleted topic's messages readable, and a
+          # topic recreated with the same name continued the old offsets.
+          D=./target/release/danube
+          DIR=$(mktemp -d)
+          $D up standalone --data-dir "$DIR" --listen 127.0.0.1:6656 --advertised-addr 127.0.0.1:6656 \
+            --raft-port 7656 --metrics-listen 127.0.0.1:9046 > standalone.log 2>&1 &
+          PID=$!
+          trap 'kill $PID 2>/dev/null; rm -rf "$DIR"' EXIT
+          for a in $(seq 1 30); do nc -z 127.0.0.1 6656 && break; sleep 1; done
+          E="--endpoint http://127.0.0.1:6656"
+          T=/default/delete-me
+
+          $D produce $T -m '{"old":1}' -r $E
+          $D topic delete $T $E
+          [ ! -e "$DIR/wal/default/delete-me" ] || { echo "FAIL: WAL still on disk"; ls -la "$DIR/wal/default/delete-me"; exit 1; }
+          if $D topic describe $T $E; then echo "FAIL: describe of a deleted topic succeeded"; exit 1; fi
+          if $D topic peek $T $E; then echo "FAIL: peek of a deleted topic succeeded"; exit 1; fi
+
+          $D produce $T -m '{"new":1}' -r $E
+          OUT=$($D topic peek $T $E)
+          echo "$OUT"
+          echo "$OUT" | grep -q '{"old":1}' && { echo "FAIL: deleted message came back"; exit 1; }
+          echo "$OUT" | grep -q '\[offset=0\].*{"new":1}' || { echo "FAIL: recreated topic must start at offset 0"; exit 1; }
+          echo "✅ Standalone topic delete removes the data and a recreated topic starts empty"
+
       - name: Upload broker logs on failure
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: broker-logs
-          path: broker.log
+          path: |
+            broker.log
+            standalone.log

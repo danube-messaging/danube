@@ -141,7 +141,8 @@ impl ConsumerService for DanubeServerImpl {
             })?;
 
         // Subscribe-time warning: KeyShared on partitioned topic
-        if req.subscription_type == 3 && req.topic_name.contains("-part-") {
+        if req.subscription_type == 3 && crate::resources::partition_base(&req.topic_name).is_some()
+        {
             warn!(
                 topic = %req.topic_name,
                 subscription = %sub_name,

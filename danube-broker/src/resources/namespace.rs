@@ -5,6 +5,19 @@ use serde_json::Value;
 
 use crate::{policies::Policies, resources::BASE_NAMESPACES_PATH, utils::join_path};
 
+/// The base topic of a partition name (`/default/orders-part-3` -> `/default/orders`),
+/// or `None` when the name is not a partition: the suffix must be `-part-` and digits.
+pub(crate) fn partition_base(topic_name: &str) -> Option<&str> {
+    let (base, idx) = topic_name.rsplit_once("-part-")?;
+    (!base.is_empty() && !idx.is_empty() && idx.chars().all(|c| c.is_ascii_digit())).then_some(base)
+}
+
+/// True when `candidate` is a partition of `base_topic`, exactly (`orders-part-0` is
+/// one of `orders`, `orders-v2-part-0` is not).
+pub(crate) fn is_partition_of(candidate: &str, base_topic: &str) -> bool {
+    partition_base(candidate) == Some(base_topic)
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct NamespaceResources {
     store: MetadataStorage,
@@ -138,12 +151,16 @@ impl NamespaceResources {
         topics
     }
 
+    /// The partitions of `topic_name` (`/ns/topic-part-N`), matched exactly: never
+    /// `/ns/topic-v2-part-0` or `/ns/topic-dlq`. Lists the namespace's topics rather than
+    /// the children of `topic_name`, because the Raft store matches children by raw
+    /// string prefix and the in-memory store only below a `/`.
     pub(crate) async fn get_topic_partitions(
         &self,
         ns_name: &str,
         topic_name: &str,
     ) -> Vec<String> {
-        let path = join_path(&[BASE_NAMESPACES_PATH, ns_name, "topics", topic_name]);
+        let path = join_path(&[BASE_NAMESPACES_PATH, ns_name, "topics", ns_name]);
 
         let keys = self.store.get_childrens(&path).await.unwrap_or_default();
 
@@ -155,11 +172,70 @@ impl NamespaceResources {
             if parts.len() >= 6 {
                 let namespace = parts[4];
                 let topic = parts[5..].join("/");
-                let topic_name = join_path(&["/", namespace, &topic]);
-                topics.push(topic_name);
+                let candidate = join_path(&["/", namespace, &topic]);
+                if is_partition_of(&candidate, topic_name) {
+                    topics.push(candidate);
+                }
             }
         }
 
         topics
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use danube_core::metadata::MemoryStore;
+
+    /// danube#262 review: the metadata store lists children by raw string prefix, so
+    /// `/default/orders` must not pick up `/default/orders-v2`'s partitions or
+    /// `/default/orders-dlq`.
+    #[tokio::test]
+    async fn partitions_are_matched_exactly() {
+        let ns =
+            NamespaceResources::new(MetadataStorage::InMemory(MemoryStore::new().await.unwrap()));
+        for t in [
+            "/default/orders-v2-part-0",
+            "/default/orders-v2-part-1",
+            "/default/orders-dlq",
+            "/default/orders-part-x",
+            "/default/orders-part-0",
+            "/default/orders-part-1",
+        ] {
+            ns.create_new_topic(t).await.unwrap();
+        }
+
+        let mut got = ns.get_topic_partitions("default", "/default/orders").await;
+        got.sort();
+        assert_eq!(
+            got,
+            vec!["/default/orders-part-0", "/default/orders-part-1"]
+        );
+        assert_eq!(
+            ns.get_topic_partitions("default", "/default/orders-v2")
+                .await
+                .len(),
+            2
+        );
+        assert!(ns
+            .get_topic_partitions("default", "/default/order")
+            .await
+            .is_empty());
+    }
+
+    #[test]
+    fn partition_names_need_a_numeric_suffix() {
+        assert_eq!(
+            partition_base("/default/orders-part-3"),
+            Some("/default/orders")
+        );
+        assert_eq!(partition_base("/default/spare-part-orders"), None);
+        assert_eq!(partition_base("/default/orders-part-"), None);
+        assert!(is_partition_of("/default/orders-part-0", "/default/orders"));
+        assert!(!is_partition_of(
+            "/default/orders-v2-part-0",
+            "/default/orders"
+        ));
     }
 }

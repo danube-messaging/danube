@@ -175,6 +175,25 @@ impl BrokerService {
             )));
         }
 
+        // A cluster delete removes the metadata at once, but the owning broker unloads
+        // the topic a moment later. A producer attached to it meanwhile would have its
+        // messages deleted with it, and a consumer would read a deleted topic. Refuse
+        // with Unavailable: clients retry, and once the delete is done the name can be
+        // created again.
+        if matches!(self.mode, BrokerMode::Cluster)
+            && self
+                .resources
+                .cluster
+                .get_deleting_marker(topic_name)
+                .await
+                .is_some()
+        {
+            return Err(Status::unavailable(format!(
+                "topic {} is being deleted, retry in a moment",
+                topic_name
+            )));
+        }
+
         // Fast path: topic is local — validate and return
         if self.topic_registry.contains_topic(topic_name) {
             return self
@@ -427,30 +446,53 @@ impl BrokerService {
     /// Schedules deletion of a topic in a mode-aware manner.
     ///
     /// - **Cluster**: triggers the cluster deletion pipeline (broker assignment + watch).
-    /// - **Standalone**: removes the topic locally and cleans up metadata directly.
-    /// - **Edge**: reserved for PR2.
+    /// - **Standalone** and **Edge**: this node owns every topic, so it deletes the topic
+    ///   right here: closes it, removes its stored messages, then its metadata. In edge
+    ///   mode the replicator stops tailing it first; the cluster side forgets it on the
+    ///   next RegisterEdge if it was removed from edge.yaml.
     pub(crate) async fn delete_topic(&self, topic_name: &str) -> Result<()> {
         match self.mode {
-            BrokerMode::Standalone => {
-                // Remove from local topic registry
-                self.topic_registry.remove_topic(topic_name);
-                // Clean up all metadata
-                self.topic_cluster.delete_topic_metadata(topic_name).await
-            }
             BrokerMode::Cluster => self.topic_cluster.post_delete_topic(topic_name).await,
-            BrokerMode::Edge => {
-                // Edge mode: local cleanup only. The topic will be removed from
-                // the cluster on next RegisterEdge if removed from edge.yaml.
-                if let Some(edge_rep) = self.edge_replicator.as_ref() {
-                    // Stop WAL tailing for this topic
-                    edge_rep.remove_topic(topic_name).await;
+            BrokerMode::Standalone | BrokerMode::Edge => {
+                let partitions = self.topic_cluster.partitions_to_delete(topic_name).await?;
+                let known = !partitions.is_empty()
+                    || self.topic_registry.contains_topic(topic_name)
+                    || self
+                        .topic_cluster
+                        .exists_topic_in_namespace(topic_name)
+                        .await;
+                if !known {
+                    return Err(anyhow!("Unable to find topic: {}", topic_name));
                 }
-
-                // Clean up locally (registry + Raft metadata)
-                self.topic_registry.remove_topic(topic_name);
-                self.topic_cluster.delete_topic_metadata(topic_name).await
+                let targets = if partitions.is_empty() {
+                    vec![topic_name.to_string()]
+                } else {
+                    partitions
+                };
+                for target in &targets {
+                    self.delete_topic_on_this_node(target).await?;
+                }
+                Ok(())
             }
         }
+    }
+
+    /// Standalone and edge delete of one topic or partition (danube#262). The order
+    /// matters: closing reads the topic's metadata, and the metadata goes last so a
+    /// failed storage delete leaves a topic that can be deleted again, never stored
+    /// messages without a topic (a topic recreated over them would continue their
+    /// offsets).
+    async fn delete_topic_on_this_node(&self, topic_name: &str) -> Result<()> {
+        if let Some(edge_rep) = self.edge_replicator.as_ref() {
+            edge_rep.remove_topic(topic_name).await;
+        }
+        if self.topic_registry.contains_topic(topic_name) {
+            // Disconnects producers and consumers without saving their progress.
+            self.topic_manager.delete_local(topic_name).await?;
+        }
+        // Also when the topic was not loaded: its WAL may still be on disk.
+        self.topic_manager.delete_storage_only(topic_name).await?;
+        self.topic_cluster.delete_topic_metadata(topic_name).await
     }
 
     // =====================================================================
