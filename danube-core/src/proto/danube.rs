@@ -191,6 +191,13 @@ pub struct StreamMessage {
     /// Carried through to consumers for application-level use.
     #[prost(string, optional, tag = "10")]
     pub routing_key: ::core::option::Option<::prost::alloc::string::String>,
+    /// How many times the broker has sent this message on this subscription,
+    /// this send included: 1 on the first delivery, 2 on the first redelivery.
+    /// Best effort: kept in broker memory, so it restarts at 1 after a broker
+    /// restart or a topic move. Always 1 on non-reliable topics. 0 means the
+    /// broker does not report it (older broker).
+    #[prost(uint32, tag = "11")]
+    pub delivery_count: u32,
 }
 /// Unique ID of the message
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

@@ -58,6 +58,7 @@ fn make_msg(req_id: u64, topic_off: u64, topic: &str) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 
@@ -303,10 +304,11 @@ async fn reliable_removed_consumer_messages_are_retried_now() {
     dispatcher.wake_dispatch().unwrap();
 
     // Whoever got offset 0 is removed without acking.
-    let (removed, mut other) = tokio::select! {
-        Some(_) = rx_a.recv() => (1, rx_b),
-        Some(_) = rx_b.recv() => (2, rx_a),
+    let (removed, mut other, first) = tokio::select! {
+        Some(m) = rx_a.recv() => (1, rx_b, m),
+        Some(m) = rx_b.recv() => (2, rx_a, m),
     };
+    assert_eq!(first.expect("ok").delivery_count, 1);
     dispatcher.remove_consumer(removed).await.unwrap();
 
     let got = timeout(Duration::from_secs(2), other.recv())
@@ -315,4 +317,6 @@ async fn reliable_removed_consumer_messages_are_retried_now() {
         .expect("some")
         .expect("ok");
     assert_eq!(got.msg_id.unwrap().topic_offset, 0);
+    // #264: the send to the removed consumer counts as an attempt.
+    assert_eq!(got.delivery_count, 2);
 }

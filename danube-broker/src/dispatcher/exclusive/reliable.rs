@@ -631,9 +631,9 @@ async fn handle_poll_and_dispatch(
                 }
                 continue;
             }
-            let mut delivery = PendingDelivery::new(msg.clone());
+            let mut delivery = PendingDelivery::new(msg);
 
-            match cons.send_message(msg).await {
+            match cons.send_message(delivery.message_for_delivery()).await {
                 Ok(()) => {
                     delivery.on_send_attempt(
                         cons.consumer_id,

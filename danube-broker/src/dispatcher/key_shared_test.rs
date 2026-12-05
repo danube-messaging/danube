@@ -34,6 +34,7 @@ fn keyed_msg(offset: u64, topic: &str, key: &str) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: Some(key.to_string()),
+        delivery_count: 0,
     }
 }
 
@@ -226,4 +227,57 @@ async fn evicted_consumer_messages_are_redelivered() {
     tokio::time::sleep(Duration::from_millis(3600)).await;
 
     assert_eq!(next_offset(&mut rx2).await, Some(0), "unacked message lost");
+}
+
+async fn next_counted(rx: &mut Rx) -> Option<(u64, u32)> {
+    match timeout(Duration::from_secs(3), rx.recv()).await {
+        Ok(Some(Ok(m))) => m.msg_id.map(|id| (id.topic_offset, m.delivery_count)),
+        _ => None,
+    }
+}
+
+/// #264: a message taken back from a removed consumer keeps its attempt count.
+/// Before, the requeue kept only the message, so it started over at 1 and a
+/// poison message could get more tries than `max_redelivery_count`.
+#[tokio::test]
+async fn requeued_message_keeps_its_delivery_count() {
+    let topic = "/default/key_shared_delivery_count";
+    let (ts, dispatcher) = reliable_key_shared(topic).await;
+
+    let (tx1, mut rx1) = mpsc::channel(8);
+    let c1 = Consumer::new_with_stream(1, "c1", 3, topic, "sub-ks", tx1);
+    dispatcher
+        .add_consumer_with_filters(c1, Vec::new())
+        .await
+        .unwrap();
+    ts.store_message(keyed_msg(0, topic, "k")).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(next_counted(&mut rx1).await, Some((0, 1)));
+
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let c2 = Consumer::new_with_stream(2, "c2", 3, topic, "sub-ks", tx2);
+    dispatcher
+        .add_consumer_with_filters(c2, Vec::new())
+        .await
+        .unwrap();
+    dispatcher.remove_consumer(1).await.unwrap();
+    assert_eq!(next_counted(&mut rx2).await, Some((0, 2)));
+
+    let msg_id = MessageID {
+        producer_id: 1,
+        topic_name: topic.to_string(),
+        broker_addr: "127.0.0.1:8080".to_string(),
+        topic_offset: 0,
+    };
+    dispatcher
+        .nack_message(crate::message::NackMessage {
+            request_id: 0,
+            msg_id,
+            subscription_name: "sub-ks".to_string(),
+            delay_ms: Some(0),
+            reason: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(next_counted(&mut rx2).await, Some((0, 3)));
 }

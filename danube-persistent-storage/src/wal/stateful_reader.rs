@@ -435,6 +435,7 @@ mod tests {
                 schema_id: None,
                 schema_version: None,
                 routing_key: None,
+                delivery_count: 0,
             };
             wal.append(&msg).await.expect("append");
         }
@@ -485,6 +486,7 @@ mod tests {
             schema_id: None,
             schema_version: None,
             routing_key: None,
+            delivery_count: 0,
         };
 
         // Append initial 50 messages and read them first so the reader enters live wait loop.

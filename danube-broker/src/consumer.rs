@@ -329,7 +329,11 @@ impl Consumer {
     /// - `Sent`: message was enqueued
     /// - `Full`: channel is saturated; caller can drop or try another consumer
     /// - `Closed`: receiver is gone; marks consumer inactive
-    pub(crate) fn try_send_message(&mut self, message: StreamMessage) -> ConsumerSendStatus {
+    ///
+    /// Non-reliable delivery keeps no attempt state, so every message reports
+    /// `delivery_count` 1.
+    pub(crate) fn try_send_message(&mut self, mut message: StreamMessage) -> ConsumerSendStatus {
+        message.delivery_count = 1;
         let payload_size = message.payload.len();
 
         let sender = {
@@ -515,6 +519,7 @@ mod tests {
             schema_id: None,
             schema_version: None,
             routing_key: None,
+            delivery_count: 0,
         }
     }
 

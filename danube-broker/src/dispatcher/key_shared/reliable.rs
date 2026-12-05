@@ -348,9 +348,10 @@ async fn dispatch_unblocked(
     let failure_policy = engine.failure_policy();
     let ack_timeout = Duration::from_millis(failure_policy.ack_timeout_ms);
 
-    while let Some(msg) = window.take_unblocked() {
+    while let Some(mut delivery) = window.take_unblocked() {
+        let msg = &delivery.message;
         let offset = msg.msg_id.topic_offset;
-        if engine.should_skip_message(&msg) {
+        if engine.should_skip_message(msg) {
             if let Some(safe) = window.on_skipped(offset) {
                 if let Err(e) = engine.advance_cursor_to(safe).await {
                     warn!(error = %e, "advance_cursor_to failed on cancelled skip");
@@ -377,15 +378,18 @@ async fn dispatch_unblocked(
         let consumer = state.get_consumer_mut(consumer_idx);
         if !consumer.get_status().await {
             // Consumer unhealthy: put it back first in line for its key
-            window.push_blocked_front(msg);
+            window.push_blocked_front(delivery);
             break;
         }
 
-        let mut delivery = PendingDelivery::new(msg.clone());
         let consumer_id = consumer.consumer_id;
+        let is_redelivery = delivery.delivery_attempt > 0;
 
-        match consumer.send_message(msg).await {
+        match consumer.send_message(delivery.message_for_delivery()).await {
             Ok(()) => {
+                if is_redelivery {
+                    counter!(SUBSCRIPTION_REDELIVERY_TOTAL.name).increment(1);
+                }
                 delivery.on_send_attempt(consumer_id, ack_timeout);
                 window.mark_dispatched(offset, key, consumer_id, delivery);
             }
@@ -397,7 +401,7 @@ async fn dispatch_unblocked(
                     "Failed to send unblocked message"
                 );
                 // Put back for retry on next heartbeat, first in line for its key
-                window.push_blocked_front(delivery.message);
+                window.push_blocked_front(delivery);
                 break;
             }
         }
@@ -498,9 +502,9 @@ async fn handle_poll_and_dispatch(
             continue;
         }
 
-        let mut delivery = PendingDelivery::new(msg.clone());
+        let mut delivery = PendingDelivery::new(msg);
 
-        match consumer.send_message(msg).await {
+        match consumer.send_message(delivery.message_for_delivery()).await {
             Ok(()) => {
                 delivery.on_send_attempt(consumer_id, ack_timeout);
                 window.mark_dispatched(offset, key, consumer_id, delivery);

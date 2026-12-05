@@ -30,6 +30,7 @@ fn make_msg_tagged(i: u64, topic: &str, tag: &str) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 
@@ -50,6 +51,7 @@ fn make_msg_bin(topic: &str, off: u64, payload: &[u8]) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 

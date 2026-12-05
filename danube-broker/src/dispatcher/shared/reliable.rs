@@ -608,6 +608,8 @@ async fn handle_poll_and_dispatch(
             continue;
         }
         let num_consumers = state.len();
+        let mut delivery = PendingDelivery::new(msg);
+        let to_send = delivery.message_for_delivery();
 
         let mut sent = false;
         let mut attempts = 0;
@@ -619,7 +621,7 @@ async fn handle_poll_and_dispatch(
                     attempts += 1;
                     continue;
                 }
-                match target.send_message(msg.clone()).await {
+                match target.send_message(to_send.clone()).await {
                     Ok(()) => {
                         target_consumer_id = target.consumer_id;
                         sent = true;
@@ -640,7 +642,6 @@ async fn handle_poll_and_dispatch(
             }
         }
 
-        let mut delivery = PendingDelivery::new(msg);
         if sent {
             delivery.on_send_attempt(
                 target_consumer_id,

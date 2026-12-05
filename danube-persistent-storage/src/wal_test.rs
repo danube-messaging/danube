@@ -27,7 +27,26 @@ mod tests {
             schema_id: None,
             schema_version: None,
             routing_key: None,
+            delivery_count: 0,
         }
+    }
+
+    /// `delivery_count` is set only on delivery: it is not part of the stored
+    /// format, so WAL files and segments written before it existed still decode,
+    /// and a stored message never carries a count.
+    #[test]
+    fn delivery_count_is_not_stored() {
+        let config = bincode::config::standard();
+        let stored = bincode::serde::encode_to_vec(make_message(1), config).unwrap();
+        let mut counted = make_message(1);
+        counted.delivery_count = 9;
+        let with_count = bincode::serde::encode_to_vec(&counted, config).unwrap();
+        assert_eq!(stored, with_count, "the stored bytes must not change");
+
+        let (decoded, _): (StreamMessage, usize) =
+            bincode::serde::decode_from_slice(&with_count, config).unwrap();
+        assert_eq!(decoded.delivery_count, 0);
+        assert_eq!(decoded.payload, counted.payload);
     }
 
     /// Test: reading from the current head delivers only messages appended after subscription

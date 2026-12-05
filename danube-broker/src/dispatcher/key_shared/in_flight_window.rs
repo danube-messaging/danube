@@ -24,8 +24,10 @@ pub(crate) struct InFlightWindow {
     /// Value: the WAL offset holding the lock.
     active_keys: HashMap<String, u64>,
 
-    /// Messages polled from WAL but blocked because their key is active.
-    pub(crate) blocked_queue: VecDeque<StreamMessage>,
+    /// Messages polled from WAL but blocked because their key is active, and
+    /// messages taken back from a departed consumer. Each keeps its delivery
+    /// state, so a requeued message keeps its attempt count.
+    pub(crate) blocked_queue: VecDeque<PendingDelivery>,
 
     /// Set of offsets that have been acked (used for contiguous cursor tracking).
     acked_offsets: BTreeSet<u64>,
@@ -163,8 +165,8 @@ impl InFlightWindow {
             .keys()
             .map(String::as_str)
             .collect();
-        for msg in &self.blocked_queue {
-            distinct.insert(msg.effective_routing_key());
+        for blocked in &self.blocked_queue {
+            distinct.insert(blocked.message.effective_routing_key());
         }
         distinct.insert(key);
         if distinct.len() < 2 {
@@ -195,18 +197,18 @@ impl InFlightWindow {
             && self
                 .blocked_queue
                 .iter()
-                .any(|msg| msg.effective_routing_key() == key)
+                .any(|blocked| blocked.message.effective_routing_key() == key)
     }
 
-    /// Put back a message taken with `take_unblocked` that could not be sent. It
+    /// Put back a delivery taken with `take_unblocked` that could not be sent. It
     /// goes to the front so it stays ahead of later messages with the same key.
-    pub(crate) fn push_blocked_front(&mut self, msg: StreamMessage) {
-        self.blocked_queue.push_front(msg);
+    pub(crate) fn push_blocked_front(&mut self, delivery: PendingDelivery) {
+        self.blocked_queue.push_front(delivery);
     }
 
-    /// Push a blocked message (key is currently in-flight).
+    /// Push a blocked message (key is currently in-flight). It has not been sent yet.
     pub(crate) fn push_blocked(&mut self, msg: StreamMessage) {
-        self.blocked_queue.push_back(msg);
+        self.blocked_queue.push_back(PendingDelivery::new(msg));
     }
 
     /// Record WAL offset just polled (for cursor initialization).
@@ -347,10 +349,10 @@ impl InFlightWindow {
         }
     }
 
-    /// Take the first blocked message whose key is now free.
-    pub(crate) fn take_unblocked(&mut self) -> Option<StreamMessage> {
-        let pos = self.blocked_queue.iter().position(|msg| {
-            let key = msg.effective_routing_key();
+    /// Take the first blocked delivery whose key is now free.
+    pub(crate) fn take_unblocked(&mut self) -> Option<PendingDelivery> {
+        let pos = self.blocked_queue.iter().position(|blocked| {
+            let key = blocked.message.effective_routing_key();
             !self.active_keys.contains_key(key)
         });
         pos.and_then(|i| self.blocked_queue.remove(i))
@@ -377,9 +379,9 @@ impl InFlightWindow {
         let mut drained = Vec::new();
         let mut i = 0;
         while i < self.blocked_queue.len() {
-            if self.blocked_queue[i].effective_routing_key() == key {
-                if let Some(msg) = self.blocked_queue.remove(i) {
-                    drained.push(msg);
+            if self.blocked_queue[i].message.effective_routing_key() == key {
+                if let Some(blocked) = self.blocked_queue.remove(i) {
+                    drained.push(blocked.message);
                 }
             } else {
                 i += 1;
@@ -422,7 +424,9 @@ impl InFlightWindow {
                     self.active_keys.remove(&entry.routing_key);
                 }
                 self.decrement_entry_tracking(&entry);
-                self.blocked_queue.push_front(entry.delivery.message);
+                // The whole delivery goes back: the next send continues its
+                // attempt count instead of starting over at 1.
+                self.blocked_queue.push_front(entry.delivery);
             }
         }
         self.per_consumer_in_flight.remove(&consumer_id);
@@ -458,6 +462,7 @@ mod tests {
             schema_id: None,
             schema_version: None,
             routing_key: Some(key.to_string()),
+            delivery_count: 0,
         }
     }
 
@@ -554,7 +559,7 @@ mod tests {
         // key-b is NOT active, so take_unblocked should return msg_b
         let unblocked = window.take_unblocked();
         assert!(unblocked.is_some());
-        assert_eq!(unblocked.unwrap().effective_routing_key(), "key-b");
+        assert_eq!(unblocked.unwrap().message.effective_routing_key(), "key-b");
     }
 
     #[test]

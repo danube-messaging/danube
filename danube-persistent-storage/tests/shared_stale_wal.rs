@@ -31,6 +31,7 @@ fn make_message(topic_name: &str, i: u64) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 

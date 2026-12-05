@@ -56,6 +56,18 @@ pub struct StreamMessage {
     pub schema_version: Option<u32>,
     // Routing key for Key-Shared dispatch and application-level keying
     pub routing_key: Option<String>,
+    /// How many times the broker has sent this message on this subscription,
+    /// this send included: 1 on the first delivery, 2 on the first redelivery.
+    ///
+    /// Best effort ("at least this many attempts"): the count lives in broker
+    /// memory and restarts at 1 after a broker restart or a topic move. A send to
+    /// a consumer that then disconnected counts as an attempt. Always 1 on
+    /// non-reliable topics; 0 when the broker does not report it.
+    ///
+    /// Set only on delivery: it is not stored with the message, so the WAL and
+    /// segment format do not change.
+    #[serde(skip)]
+    pub delivery_count: u32,
 }
 
 pub const ATTR_CORRELATION_ID: &str = "x-danube-correlation-id";
@@ -175,6 +187,7 @@ impl From<ProtoStreamMessage> for StreamMessage {
             schema_id: proto_stream_msg.schema_id,
             schema_version: proto_stream_msg.schema_version,
             routing_key: proto_stream_msg.routing_key,
+            delivery_count: proto_stream_msg.delivery_count,
         }
     }
 }
@@ -203,6 +216,38 @@ impl From<StreamMessage> for ProtoStreamMessage {
             schema_id: stream_msg.schema_id,
             schema_version: stream_msg.schema_version,
             routing_key: stream_msg.routing_key,
+            delivery_count: stream_msg.delivery_count,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delivery_count_crosses_the_wire() {
+        let msg = StreamMessage {
+            request_id: 1,
+            msg_id: MessageID {
+                producer_id: 1,
+                topic_name: "/default/t".to_string(),
+                broker_addr: "b".to_string(),
+                topic_offset: 4,
+            },
+            payload: Bytes::from_static(b"x"),
+            publish_time: 0,
+            producer_name: "p".to_string(),
+            subscription_name: Some("s".to_string()),
+            attributes: HashMap::new(),
+            schema_id: None,
+            schema_version: None,
+            routing_key: None,
+            delivery_count: 3,
+        };
+        let proto: ProtoStreamMessage = msg.into();
+        assert_eq!(proto.delivery_count, 3);
+        let back: StreamMessage = proto.into();
+        assert_eq!(back.delivery_count, 3);
     }
 }

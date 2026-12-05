@@ -349,6 +349,7 @@ mod tests {
             schema_id,
             schema_version,
             routing_key: None,
+            delivery_count: 0,
         }
     }
 
