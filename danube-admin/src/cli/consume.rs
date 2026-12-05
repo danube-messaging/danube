@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use danube_client::{SchemaInfo, SubType};
+use danube_client::{InitialPosition, SchemaInfo, SubType};
 use danube_core::message::StreamMessage;
 use serde_json::{from_slice, json, Value};
 use std::collections::HashMap;
@@ -13,10 +13,13 @@ use super::ClientArgs;
     about = "Subscribe and stream messages from a topic",
     long_about = "Subscribe to a topic and print messages as they arrive.\n\n\
 Runs until interrupted (Ctrl-C) unless --limit is set. Messages with a registered \
-schema are decoded and validated before printing.",
+schema are decoded and validated before printing.\n\n\
+A new subscription starts at the end of the topic. Use --initial-position earliest \
+to read what the topic already holds; an existing subscription keeps its position.",
     after_help = "Examples:
   danube consume /default/events
   danube consume /default/events -s analytics --type exclusive
+  danube consume /default/events -s replay --initial-position earliest
   danube consume /default/orders -s workers --type key-shared --key-filter 'customer-*'
   danube consume /default/events --limit 10 -o jsonl"
 )]
@@ -52,6 +55,17 @@ pub struct Consume {
     )]
     pub key_filters: Vec<String>,
 
+    /// Where a new subscription starts: latest (only new messages) or earliest (the
+    /// oldest message the topic retains; reliable topics only). Ignored if the
+    /// subscription already exists.
+    #[arg(
+        long = "initial-position",
+        value_enum,
+        default_value = "latest",
+        help_heading = "Subscription"
+    )]
+    pub initial_position: InitialPositionArg,
+
     /// Consumer name
     #[arg(
         short = 'n',
@@ -77,6 +91,21 @@ pub struct Consume {
 
     #[command(flatten)]
     pub client: ClientArgs,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
+pub enum InitialPositionArg {
+    Latest,
+    Earliest,
+}
+
+impl From<InitialPositionArg> for InitialPosition {
+    fn from(arg: InitialPositionArg) -> Self {
+        match arg {
+            InitialPositionArg::Latest => InitialPosition::Latest,
+            InitialPositionArg::Earliest => InitialPosition::Earliest,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum, PartialEq, Eq)]
@@ -113,7 +142,8 @@ pub async fn handle(consume: Consume) -> Result<()> {
         .with_topic(consume.topic.clone())
         .with_consumer_name(consume.consumer_name.clone())
         .with_subscription(consume.subscription.clone())
-        .with_subscription_type(consume.subscription_type.into());
+        .with_subscription_type(consume.subscription_type.into())
+        .with_initial_position(consume.initial_position.into());
 
     if !consume.key_filters.is_empty() {
         builder = builder.with_key_filters(consume.key_filters.clone());

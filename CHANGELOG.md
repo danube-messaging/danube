@@ -1,5 +1,26 @@
 ## Unreleased
 
+### ⏮️ A new subscription can start at the oldest message ([#263](https://github.com/danube-messaging/danube/issues/263))
+
+```rust
+let consumer = client
+    .new_consumer()
+    .with_topic("/default/orders")
+    .with_consumer_name("worker-1")
+    .with_subscription("orders-workers")
+    .with_initial_position(InitialPosition::Earliest)
+    .build()?;
+```
+
+```bash
+danube consume /default/orders -s orders-workers --initial-position earliest
+```
+
+* **Read what was published before the first consumer.** A new subscription starts at the end of the topic, so messages published between the topic's creation and the first `subscribe` were never delivered to it. With `InitialPosition::Earliest` (`--initial-position earliest`) a new subscription starts at the oldest message the topic still retains, in every storage tier and on every partition. Pre-creating subscriptions and seeking them with the admin API is no longer needed.
+* **Only when the subscription is created.** An existing subscription keeps its position: a consumer that joins it or reconnects never rewinds it. `Latest` stays the default.
+* **Reliable topics only.** A non-reliable topic keeps no history, so `Earliest` on it fails at once with `FailedPrecondition` instead of silently starting at the end.
+* New proto field `ConsumerRequest.initial_position` (7), `Latest = 0`. Older clients keep starting at the end.
+
 ### 🐛 Deleting a topic on a standalone node removes its messages ([#262](https://github.com/danube-messaging/danube/issues/262))
 
 ```bash
