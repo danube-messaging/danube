@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::resources::partition_base;
 use anyhow::{anyhow, Result};
 use tonic::Status;
 
@@ -136,24 +137,18 @@ impl TopicCluster {
         }
 
         // Validation: prevent creating both normal and partitioned topics with the same base name
-        // Check if this is a partitioned topic (contains "-part-")
-        if topic_name.contains("-part-") {
-            // Extract base name: /default/topic_name-part-0 -> /default/topic_name
-            if let Some(base_name) = topic_name.rsplit_once("-part-") {
-                let base_topic = base_name.0;
-
-                // Check if a non-partitioned topic with this base name exists
-                if self
-                    .resources
-                    .namespace
-                    .check_if_topic_exist(ns_name, base_topic)
-                    .await
-                {
-                    return Err(Status::already_exists(format!(
-                        "Cannot create partitioned topic '{}': a non-partitioned topic '{}' already exists. Delete the non-partitioned topic first.",
-                        topic_name, base_topic
-                    )));
-                }
+        // A partition name (`...-part-N`): no non-partitioned topic may use its base name
+        if let Some(base_topic) = partition_base(topic_name) {
+            if self
+                .resources
+                .namespace
+                .check_if_topic_exist(ns_name, base_topic)
+                .await
+            {
+                return Err(Status::already_exists(format!(
+                    "Cannot create partitioned topic '{}': a non-partitioned topic '{}' already exists. Delete the non-partitioned topic first.",
+                    topic_name, base_topic
+                )));
             }
         } else {
             // This is a normal (non-partitioned) topic
@@ -285,29 +280,7 @@ impl TopicCluster {
     /// 3. Schedule deletion at assigned broker (watch triggers cleanup there).
     /// 4. Remove topic from namespace topics list.
     pub(crate) async fn post_delete_topic(&self, topic_name: &str) -> Result<()> {
-        // Validation: prevent deleting individual partitions
-        // Users must delete the base topic, which will delete all partitions
-        if topic_name.contains("-part-") {
-            return Err(anyhow!(
-                "Cannot delete individual partition '{}'. Delete the base topic instead (e.g., if partition is '/default/mytopic-part-0', delete '/default/mytopic').",
-                topic_name
-            ));
-        }
-
-        let ns_name = get_nsname_from_topic(topic_name);
-
-        // Check if this is a partitioned topic (has partitions)
-        let all_topics = self
-            .resources
-            .namespace
-            .get_topic_partitions(ns_name, topic_name)
-            .await;
-
-        // Filter to get only actual partitions (exclude the base topic itself)
-        let partitions: Vec<String> = all_topics
-            .into_iter()
-            .filter(|t| t != topic_name && t.contains("-part-"))
-            .collect();
+        let partitions = self.partitions_to_delete(topic_name).await?;
 
         if !partitions.is_empty() {
             // This is a partitioned topic - delete all partitions
@@ -342,6 +315,27 @@ impl TopicCluster {
         self.delete_single_topic(topic_name).await?;
         tracing::info!(topic = %topic_name, "successfully deleted non-partitioned topic");
         Ok(())
+    }
+
+    /// The partitions of `topic_name` (empty for a non-partitioned topic). Refuses a
+    /// single partition: users delete the base topic, which deletes every partition.
+    pub(crate) async fn partitions_to_delete(&self, topic_name: &str) -> Result<Vec<String>> {
+        if partition_base(topic_name).is_some() {
+            return Err(anyhow!(
+                "Cannot delete individual partition '{}'. Delete the base topic instead (e.g., if partition is '/default/mytopic-part-0', delete '/default/mytopic').",
+                topic_name
+            ));
+        }
+
+        let ns_name = get_nsname_from_topic(topic_name);
+        let all_topics = self
+            .resources
+            .namespace
+            .get_topic_partitions(ns_name, topic_name)
+            .await;
+
+        // `get_topic_partitions` returns exact partitions only
+        Ok(all_topics)
     }
 
     /// Helper function to delete a single topic (either a normal topic or a partition).
@@ -411,6 +405,17 @@ impl TopicCluster {
         let _ = self.resources.topic.delete_topic_root(topic_name).await;
 
         Ok(())
+    }
+
+    /// True when `topic_name` is the base name of a partitioned topic.
+    pub(crate) async fn is_partitioned(&self, topic_name: &str) -> bool {
+        let ns = get_nsname_from_topic(topic_name);
+        !self
+            .resources
+            .namespace
+            .get_topic_partitions(ns, topic_name)
+            .await
+            .is_empty()
     }
 
     /// Returns true if the topic exists in the namespace topic list.
