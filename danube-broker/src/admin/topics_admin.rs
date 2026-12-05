@@ -565,7 +565,7 @@ impl TopicAdmin for DanubeAdminImpl {
 
         // Without this check an unknown or deleted name was described as an empty
         // NonReliable topic (danube#262).
-        self.ensure_topic_exists(&req.name).await?;
+        self.ensure_topic_exists(&req.name, true).await?;
 
         // Subscriptions
         let subscriptions = self
@@ -1921,27 +1921,55 @@ impl DanubeAdminImpl {
     }
 
     /// NotFound unless the topic is loaded here or exists in the cluster metadata.
-    async fn ensure_topic_exists(&self, topic_name: &str) -> Result<(), Status> {
+    /// NotFound unless the topic exists and is not being deleted. A partitioned topic's
+    /// base name counts only with `allow_partitioned_base`: it has no messages of its
+    /// own, its partitions do.
+    async fn ensure_topic_exists(
+        &self,
+        topic_name: &str,
+        allow_partitioned_base: bool,
+    ) -> Result<(), Status> {
         let normalized = format!("/{}", topic_name.trim_start_matches('/'));
+        let not_found = || Status::not_found(format!("topic {} does not exist", normalized));
+
+        // In cluster mode a delete removes the metadata at once, but the owning broker
+        // unloads the topic a moment later: until then it is still in that broker's
+        // registry, and its messages must not be readable.
+        if self
+            .resources
+            .cluster
+            .get_deleting_marker(&normalized)
+            .await
+            .is_some()
+        {
+            return Err(not_found());
+        }
+
         let registry = &self.broker_service.topic_registry;
+        let cluster = &self.broker_service.topic_cluster;
         if registry.contains_topic(&normalized)
             || registry.contains_topic(normalized.trim_start_matches('/'))
-            || self
-                .broker_service
-                .topic_cluster
-                .topic_exists(&normalized)
-                .await
+            || cluster.exists_topic_in_namespace(&normalized).await
         {
-            Ok(())
-        } else {
-            Err(Status::not_found(format!(
-                "topic {} does not exist",
-                normalized
-            )))
+            return Ok(());
         }
+        if cluster.is_partitioned(&normalized).await {
+            if allow_partitioned_base {
+                return Ok(());
+            }
+            return Err(Status::failed_precondition(format!(
+                "{normalized} is a partitioned topic: read one of its partitions, for example {normalized}-part-0"
+            )));
+        }
+        Err(not_found())
     }
 
     async fn resolve_topic_store(&self, topic_name: &str) -> Result<TopicStore, Status> {
+        // Before the registry: a topic being deleted may still be loaded (see
+        // `ensure_topic_exists`). Opening storage for a name creates it, so never do that
+        // for a topic that does not exist either (danube#262).
+        self.ensure_topic_exists(topic_name, false).await?;
+
         let trimmed = topic_name.trim_start_matches('/');
         if let Some(topic) = self
             .broker_service
@@ -1953,10 +1981,6 @@ impl DanubeAdminImpl {
                 return Ok(store.clone());
             }
         }
-
-        // Opening storage for a name creates it: never do that for a topic that does not
-        // exist, or a deleted topic's leftover messages could be read (danube#262).
-        self.ensure_topic_exists(topic_name).await?;
 
         let normalized = if topic_name.starts_with('/') {
             topic_name.to_string()
