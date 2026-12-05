@@ -49,6 +49,7 @@ async fn local_mode_append_read_seal_reload_continuity() {
 
     let topic = "/default/local-smoke";
     let storage = factory.for_topic(topic).await.expect("create storage");
+    assert_eq!(storage.earliest_offset(topic).await.expect("earliest"), 0);
 
     for offset in 0..3u64 {
         let assigned = storage
@@ -104,6 +105,11 @@ async fn local_mode_append_read_seal_reload_continuity() {
         .await
         .expect("append after reload");
     assert_eq!(assigned, 3);
+    assert_eq!(
+        storage.earliest_offset(topic).await.expect("earliest"),
+        0,
+        "after a reload the local WAL files still start at 0"
+    );
 
     let mut reader = storage
         .create_reader(topic, StartPosition::Offset(0))

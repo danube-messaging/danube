@@ -51,6 +51,32 @@ impl WalStorage {
         self.wal.earliest_cached_offset().await
     }
 
+    /// The oldest offset still readable from the local WAL: its files or its cache.
+    ///
+    /// - Files: the first offset of the oldest rotated file, else of the active file.
+    ///   Taken from the checkpoint's file list rather than its `start_offset`, which
+    ///   keeps its old value once retention has pruned every file.
+    /// - Cache: covers messages written before the first checkpoint.
+    /// - Nothing retained (fresh WAL, or every file pruned with nothing written since):
+    ///   the head, so a reader started there waits for the next message.
+    pub async fn earliest_local_offset(&self) -> u64 {
+        let head = self.wal.current_offset();
+        let files = self.wal.current_wal_checkpoint().await.and_then(|ckpt| {
+            ckpt.rotated_files
+                .iter()
+                .map(|(_, _, first)| *first)
+                .min()
+                .or(ckpt.active_file_first_offset)
+        });
+        let cache = self.wal.earliest_cached_offset().await;
+        files
+            .into_iter()
+            .chain(cache)
+            .min()
+            .unwrap_or(head)
+            .min(head)
+    }
+
     /// Create a reader for the local WAL.
     ///
     /// Returns a stateful reader: local WAL files, then cache, then live, with lag recovery.

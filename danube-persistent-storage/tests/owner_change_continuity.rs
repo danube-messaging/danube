@@ -124,6 +124,13 @@ async fn run_multi_owner_continuity(cloud_native: bool, topic: &str) {
         .for_topic(topic)
         .await
         .expect("create owner3 storage");
+    // danube#263: the third owner's local WAL is empty, the history is in segments
+    assert_eq!(storage_3.current_offset(), 4);
+    assert_eq!(
+        storage_3.earliest_offset(topic).await.expect("earliest"),
+        0,
+        "earliest must come from the exported segments of earlier owners"
+    );
     let mut reader = storage_3
         .create_reader(topic, StartPosition::Offset(0))
         .await

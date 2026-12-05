@@ -50,6 +50,20 @@ impl DurableHistoryReader {
         &self.topic_path
     }
 
+    /// The first offset held by durable segments, or `None` when there are none. A
+    /// segment whose `max_valid_offset` is below its start holds no readable message.
+    pub async fn first_offset(&self) -> Result<Option<u64>, PersistentStorageError> {
+        let descriptors = self
+            .metadata
+            .get_segment_descriptors(self.topic_path())
+            .await?;
+        Ok(descriptors
+            .iter()
+            .filter(|d| d.max_valid_offset.map_or(true, |m| m >= d.start_offset))
+            .map(|d| d.start_offset)
+            .min())
+    }
+
     /// Read messages in the inclusive range `[start, end_inclusive]` from durable segments.
     /// If `end_inclusive` is None, read all available segments starting at `start`.
     ///

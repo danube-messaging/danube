@@ -369,6 +369,9 @@ async fn test_stateful_reader_after_retention() {
     // Allow a bit of time for the deleter to run a cycle (size-based retention is 0MB)
     tokio::time::sleep(Duration::from_secs(2)).await;
 
+    // danube#263: local files may be pruned, the segments still start at 0
+    assert_eq!(storage.earliest_offset(topic).await.expect("earliest"), 0);
+
     // Reader from 0 should read all messages in order without gaps
     let mut reader0 = storage
         .create_reader(topic, StartPosition::Offset(0))

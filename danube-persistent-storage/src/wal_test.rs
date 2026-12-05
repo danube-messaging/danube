@@ -688,4 +688,99 @@ mod tests {
         );
         Ok(())
     }
+    /// danube#263: `earliest_local_offset` never points at data the WAL no longer has.
+    ///
+    /// - A fresh WAL: the head (0).
+    /// - Before the first checkpoint: the cache still holds offset 0.
+    /// - Every rotated file pruned with nothing written since: the checkpoint keeps its old
+    ///   `start_offset` (0), but the oldest readable message is the first one in the cache.
+    ///   A reader started there gets every later message, with no gap error.
+    #[tokio::test]
+    async fn earliest_local_offset_follows_what_is_retained(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::wal::LogCommand;
+        use crate::wal_storage::WalStorage;
+
+        // Before the first checkpoint
+        let tmp = TempDir::new()?;
+        let cfg = WalConfig {
+            dir: Some(tmp.path().to_path_buf()),
+            file_name: Some("wal.log".to_string()),
+            cache_capacity: Some(1024),
+            flush_interval_ms: Some(60_000),
+            flush_max_batch_bytes: Some(10 * 1024 * 1024),
+            ..Default::default()
+        };
+        let storage = WalStorage::from_wal(Wal::with_config(cfg).await?);
+        assert_eq!(storage.earliest_local_offset().await, 0, "fresh WAL");
+        for i in 0..3u64 {
+            storage.append_message("t", make_message(i)).await?;
+        }
+        assert_eq!(
+            storage.earliest_local_offset().await,
+            0,
+            "before checkpoint"
+        );
+
+        // Every rotated file pruned, cache keeps the last two messages
+        let tmp = TempDir::new()?;
+        let cfg = WalConfig {
+            dir: Some(tmp.path().to_path_buf()),
+            file_name: Some("wal.log".to_string()),
+            cache_capacity: Some(2),
+            flush_interval_ms: Some(1),
+            flush_max_batch_bytes: Some(1),
+            ..Default::default()
+        };
+        let wal = Wal::with_config(cfg).await?;
+        let storage = WalStorage::from_wal(wal.clone());
+        for i in 0..5u64 {
+            wal.append(&make_message(i)).await?;
+        }
+        wal.flush().await?;
+        wal.rotate().await?;
+        assert_eq!(
+            storage.earliest_local_offset().await,
+            0,
+            "rotated file kept"
+        );
+
+        let ckpt = wal.current_wal_checkpoint().await.expect("checkpoint");
+        assert_eq!(
+            ckpt.active_file_first_offset, None,
+            "nothing written since rotation"
+        );
+        for (_, path, _) in &ckpt.rotated_files {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        wal.writer_cmd_tx()
+            .send(LogCommand::PruneRotatedFiles {
+                pruned_seqs: ckpt.rotated_files.iter().map(|(seq, ..)| *seq).collect(),
+                // what the deleter computes with no file left: the old start_offset
+                new_start_offset: ckpt.start_offset,
+                reply_tx,
+            })
+            .await?;
+        let pruned: Result<(), String> = reply_rx.await?;
+        pruned?;
+        let ckpt = wal.current_wal_checkpoint().await.expect("checkpoint");
+        assert!(ckpt.rotated_files.is_empty());
+        assert_eq!(ckpt.start_offset, 0, "start_offset is stale after pruning");
+
+        let earliest = storage.earliest_local_offset().await;
+        assert_eq!(earliest, 3, "oldest message still in the cache");
+
+        let mut reader = wal.tail_reader(earliest).await?;
+        wal.append(&make_message(5)).await?;
+        let mut got = Vec::new();
+        while got.len() < 3 {
+            let msg = timeout(Duration::from_secs(5), reader.next())
+                .await?
+                .expect("stream open")?;
+            got.push(msg.msg_id.topic_offset);
+        }
+        assert_eq!(got, vec![3, 4, 5]);
+        Ok(())
+    }
 }

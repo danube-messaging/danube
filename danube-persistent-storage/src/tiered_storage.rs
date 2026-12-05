@@ -410,6 +410,23 @@ impl PersistentStorage for TieredStorage {
     fn current_offset(&self) -> u64 {
         self.hot.current_offset()
     }
+
+    /// The oldest offset across Cold (durable segments), Warm (Valkey) and Hot (local
+    /// WAL). Cold comes first, so a topic that moved to this broker (sealed recovery, a
+    /// fresh local WAL) still starts at its oldest exported segment. Never above the head.
+    async fn earliest_offset(&self, _topic_name: &str) -> Result<u64, PersistentStorageError> {
+        let head = self.hot.current_offset();
+        let cold = match &self.cold {
+            Some(cold) => cold.first_offset().await?,
+            None => None,
+        };
+        let warm = match &self.warm {
+            Some(warm) => warm.reader.first_offset().await,
+            None => None,
+        };
+        let hot = self.hot.earliest_local_offset().await;
+        Ok(cold.into_iter().chain(warm).fold(hot, u64::min).min(head))
+    }
 }
 
 /// Offset ranges each tier serves for a historical read from `start`.
