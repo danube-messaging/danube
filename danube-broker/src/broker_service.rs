@@ -175,6 +175,25 @@ impl BrokerService {
             )));
         }
 
+        // A cluster delete removes the metadata at once, but the owning broker unloads
+        // the topic a moment later. A producer attached to it meanwhile would have its
+        // messages deleted with it, and a consumer would read a deleted topic. Refuse
+        // with Unavailable: clients retry, and once the delete is done the name can be
+        // created again.
+        if matches!(self.mode, BrokerMode::Cluster)
+            && self
+                .resources
+                .cluster
+                .get_deleting_marker(topic_name)
+                .await
+                .is_some()
+        {
+            return Err(Status::unavailable(format!(
+                "topic {} is being deleted, retry in a moment",
+                topic_name
+            )));
+        }
+
         // Fast path: topic is local — validate and return
         if self.topic_registry.contains_topic(topic_name) {
             return self

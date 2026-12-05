@@ -58,14 +58,16 @@ fn deleted_topic_is_gone_and_recreated_topic_starts_empty() {
     );
 
     produce_until_accepted(&topic, r#"{"new":1}"#);
-    let recreated = String::from_utf8(peek(&topic).stdout).unwrap();
+    let out = peek(&topic);
+    let recreated = String::from_utf8_lossy(&out.stdout);
+    let err = String::from_utf8_lossy(&out.stderr);
     assert!(
         !recreated.contains(r#"{"old":1}"#),
         "deleted message came back: {recreated}"
     );
     assert!(
         recreated.contains(r#"[offset=0]"#) && recreated.contains(r#"{"new":1}"#),
-        "recreated topic must start at offset 0: {recreated}"
+        "recreated topic must start at offset 0: stdout: {recreated} stderr: {err}"
     );
 
     cli().args(["topic", "delete", &topic]).assert().success();

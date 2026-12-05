@@ -52,7 +52,8 @@ impl TopicCluster {
             .await
             .is_some()
         {
-            return Err(Status::failed_precondition(format!(
+            // Unavailable: clients retry it, and the delete takes a moment.
+            return Err(Status::unavailable(format!(
                 "topic {} is still being deleted, retry in a moment",
                 topic_name
             )));
