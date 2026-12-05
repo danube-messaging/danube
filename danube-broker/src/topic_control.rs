@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
@@ -15,7 +16,7 @@ use crate::{
     broker_metrics::BROKER_TOPICS_OWNED,
     consumer::Consumer,
     resources::Resources,
-    subscription::{SubscriptionOptions, SUBSCRIPTION_IDLE_GRACE},
+    subscription::{SubscriptionOptions, CONSUMER_EXPIRY, SUBSCRIPTION_IDLE_GRACE},
     topic::Topic,
     topic_registry::TopicRegistry,
 };
@@ -69,6 +70,74 @@ impl TopicManager {
             metrics_collector,
             replicator,
             default_max_unacked_messages,
+        }
+    }
+
+    /// Spawns a background task that removes consumers that are gone (#261): no
+    /// stream and no health check for `CONSUMER_EXPIRY`. A fail-over standby then
+    /// takes over, an exclusive subscription accepts a new consumer, and the consumer
+    /// limits and metrics stop counting them. Subscriptions and their progress stay.
+    pub(crate) fn start_consumer_expiry(&self) {
+        let topic_registry = Arc::clone(&self.topic_registry);
+        let consumer_registry = self.consumers.clone();
+        let metrics_collector = Arc::clone(&self.metrics_collector);
+        let interval = CONSUMER_EXPIRY_CHECK_INTERVAL;
+
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                for topic in topic_registry.all_topics() {
+                    let removed = topic.remove_expired_consumers(CONSUMER_EXPIRY).await;
+                    forget_consumers(&consumer_registry, &metrics_collector, &topic, &removed)
+                        .await;
+                }
+            }
+        });
+
+        info!(
+            expiry_secs = CONSUMER_EXPIRY.as_secs(),
+            interval_secs = interval.as_secs(),
+            "consumer expiry service started"
+        );
+    }
+
+    /// Remove one consumer at its client's request (`CloseConsumer`). Returns false
+    /// when the consumer is not registered here.
+    pub(crate) async fn close_consumer(&self, consumer_id: u64) -> Result<bool> {
+        let Some((topic_name, subscription_name)) = self.consumers.get(consumer_id) else {
+            return Ok(false);
+        };
+        let Some(topic) = self.topic_registry.get_topic(&topic_name) else {
+            self.consumers.remove(&consumer_id);
+            return Ok(false);
+        };
+        let removed = {
+            let mut subs = topic.subscriptions.write().await;
+            match subs.get_mut(&subscription_name) {
+                Some(sub) => sub.remove_consumer(consumer_id).await?,
+                None => false,
+            }
+        };
+        if removed {
+            forget_consumers(
+                &self.consumers,
+                &self.metrics_collector,
+                &topic,
+                &[consumer_id],
+            )
+            .await;
+        } else {
+            self.consumers.remove(&consumer_id);
+        }
+        Ok(removed)
+    }
+
+    /// Remove the expired consumers of one topic now, before a subscribe checks the
+    /// exclusive rule and the consumer limits.
+    pub(crate) async fn reap_expired_consumers(&self, topic_name: &str) {
+        if let Some(topic) = self.topic_registry.get_topic(topic_name) {
+            let removed = topic.remove_expired_consumers(CONSUMER_EXPIRY).await;
+            forget_consumers(&self.consumers, &self.metrics_collector, &topic, &removed).await;
         }
     }
 
@@ -668,6 +737,10 @@ impl TopicManager {
         topic_name: String,
         subscription_options: SubscriptionOptions,
     ) -> Result<u64> {
+        // Consumers that are gone must not block an exclusive subscription or fill
+        // the consumer limits.
+        self.reap_expired_consumers(&topic_name).await;
+
         let consumer_id = self
             .topic_registry
             .subscribe_async(topic_name.clone(), subscription_options.clone())
@@ -740,9 +813,16 @@ impl TopicManager {
         self.find_consumer_by_id(consumer_id).await
     }
 
-    /// Returns true if the consumer is healthy according to its subscription state.
+    /// Returns true if the consumer is still registered. A health check is a sign of
+    /// life that keeps the consumer from expiring.
     pub(crate) async fn health_consumer(&self, consumer_id: u64) -> bool {
-        self.find_consumer_by_id(consumer_id).await.is_some()
+        match self.find_consumer_by_id(consumer_id).await {
+            Some(consumer) => {
+                consumer.touch();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Returns the consumer_id if a consumer with the given name exists on the subscription.
@@ -1086,4 +1166,34 @@ impl ConsumerRegistry {
     pub(crate) fn get(&self, consumer_id: u64) -> Option<(String, String)> {
         self.0.get(&consumer_id).map(|e| e.value().clone())
     }
+}
+
+/// How often the consumer expiry service looks for consumers that are gone.
+const CONSUMER_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Keep the consumer registry, the topic gauge and the load report in step after
+/// consumers were removed from a topic.
+async fn forget_consumers(
+    registry: &ConsumerRegistry,
+    metrics_collector: &MetricsCollector,
+    topic: &Topic,
+    removed: &[u64],
+) {
+    if removed.is_empty() {
+        return;
+    }
+    for consumer_id in removed {
+        registry.remove(consumer_id);
+    }
+    gauge!(TOPIC_ACTIVE_CONSUMERS.name, "topic" => topic.topic_name.clone())
+        .decrement(removed.len() as f64);
+    let count = topic.get_consumer_count().await;
+    metrics_collector
+        .set_consumer_count(&topic.topic_name, count)
+        .await;
+    info!(
+        topic = %topic.topic_name,
+        removed = removed.len(),
+        "removed consumers that were gone"
+    );
 }

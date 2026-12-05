@@ -75,6 +75,11 @@ service ConsumerService {
 
     // Cancel all in-flight and queued tasks under a root_msg_id
     rpc CancelTaskTree(CancelTaskTreeRequest) returns (CancelTaskTreeResponse);
+
+    // Close a consumer: the broker forgets it right away, so a fail-over standby or
+    // a new exclusive consumer takes over without waiting for it to expire.
+    // The subscription and its progress stay. Closing an unknown consumer is OK.
+    rpc CloseConsumer(CloseConsumerRequest) returns (CloseConsumerResponse);
 }
 
 // Create Consumer request
@@ -101,6 +106,15 @@ message ConsumerResponse {
     uint64 request_id = 1;
     uint64 consumer_id = 2;
     string consumer_name = 3;
+}
+
+message CloseConsumerRequest {
+    uint64 request_id = 1;
+    uint64 consumer_id = 2;
+}
+
+message CloseConsumerResponse {
+    uint64 request_id = 1;
 }
 
 message ReceiveRequest {

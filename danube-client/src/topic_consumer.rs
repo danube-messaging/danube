@@ -1,5 +1,6 @@
 use crate::{
     errors::{DanubeError, Result},
+    health_check::HealthCheckHandle,
     retry_manager::{status_to_danube_error, RetryManager},
     ConsumerOptions, DanubeClient, SubType,
 };
@@ -9,9 +10,9 @@ use tracing::warn;
 use danube_core::message::MessageID;
 use danube_core::proto::{
     consumer_service_client::ConsumerServiceClient, health_check_request::ClientType, AckRequest,
-    AckResponse, CancelTaskTreeRequest, CancelTaskTreeResponse, ConsumerRequest,
-    ExtendVisibilityRequest, ExtendVisibilityResponse, NackRequest, NackResponse, ReceiveRequest,
-    ReportProgressRequest, ReportProgressResponse, StreamMessage,
+    AckResponse, CancelTaskTreeRequest, CancelTaskTreeResponse, CloseConsumerRequest,
+    ConsumerRequest, ExtendVisibilityRequest, ExtendVisibilityResponse, NackRequest, NackResponse,
+    ReceiveRequest, ReportProgressRequest, ReportProgressResponse, StreamMessage,
 };
 
 use std::sync::{
@@ -61,6 +62,8 @@ pub(crate) struct TopicConsumer {
     proxy: bool,
     // stop_signal received from broker, should close the consumer
     pub(crate) stop_signal: Arc<AtomicBool>,
+    // health-check task of the current registration; replaced on resubscribe
+    health_check: Option<HealthCheckHandle>,
     // unified reconnection manager
     retry_manager: RetryManager,
 }
@@ -100,13 +103,47 @@ impl TopicConsumer {
             connect_url,
             proxy: false,
             stop_signal: Arc::new(AtomicBool::new(false)),
+            health_check: None,
             retry_manager,
         }
     }
 
     /// Signal this consumer to stop background activities (e.g., health checks)
-    pub(crate) fn stop(&self) {
+    pub(crate) fn stop(&mut self) {
         self.stop_signal.store(true, Ordering::SeqCst);
+        self.health_check = None;
+    }
+
+    /// Tell the broker this consumer is closed, so it is removed right away instead
+    /// of expiring. Best effort, bounded by `timeout`: an older broker without the
+    /// RPC (`Unimplemented`) or an unreachable one is ignored, since the broker
+    /// removes the consumer on its own once it stops hearing from it.
+    pub(crate) async fn close_on_broker(&mut self, timeout: std::time::Duration) {
+        let (stream_client, consumer_id) = match &mut self.state {
+            ConsumerState::Ready {
+                stream_client,
+                consumer_id,
+            } => (stream_client, *consumer_id),
+            ConsumerState::Disconnected => return,
+        };
+        let mut request = tonic::Request::new(CloseConsumerRequest {
+            request_id: self.request_id.fetch_add(1, Ordering::SeqCst),
+            consumer_id,
+        });
+        if RetryManager::insert_auth_token(&self.client, &mut request, &self.connect_url)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        RetryManager::insert_proxy_header(&mut request, &self.broker_addr, self.proxy);
+        match tokio::time::timeout(timeout, stream_client.close_consumer(request)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(status)) if status.code() == tonic::Code::Unimplemented => {}
+            Ok(Err(status)) => warn!(error = %status, "close consumer request failed"),
+            Err(_) => warn!("close consumer request timed out"),
+        }
+        self.state = ConsumerState::Disconnected;
     }
     pub(crate) async fn subscribe(&mut self) -> Result<u64> {
         // Perform an initial topic lookup to discover the owning broker.
@@ -137,6 +174,8 @@ impl TopicConsumer {
 
     /// Attempt a single subscribe RPC call: connect, register, and start health check.
     async fn try_subscribe(&mut self) -> Result<u64> {
+        // Stop the previous registration's health checks before registering again.
+        self.health_check = None;
         let mut stream_client = self.connect().await?;
 
         let consumer_request = ConsumerRequest {
@@ -165,7 +204,7 @@ impl TopicConsumer {
 
         // Start health check
         let stop_signal = Arc::clone(&self.stop_signal);
-        let _ = self
+        self.health_check = self
             .client
             .health_check_service
             .start_health_check(
@@ -176,7 +215,8 @@ impl TopicConsumer {
                 response.consumer_id,
                 stop_signal,
             )
-            .await;
+            .await
+            .ok();
 
         // Transition to Ready state atomically
         self.state = ConsumerState::Ready {

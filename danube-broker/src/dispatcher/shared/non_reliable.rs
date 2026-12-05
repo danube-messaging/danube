@@ -83,7 +83,7 @@ async fn dispatch_round_robin(state: &mut SharedConsumerState, msg: StreamMessag
                 ConsumerSendStatus::Full => {
                     saw_full = true;
                 }
-                ConsumerSendStatus::Closed => {
+                ConsumerSendStatus::Closed(_) => {
                     target.set_status_inactive().await;
                 }
             }

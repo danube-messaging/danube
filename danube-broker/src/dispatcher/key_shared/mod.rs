@@ -13,3 +13,7 @@ pub(super) mod consumer_state;
 pub(super) mod in_flight_window;
 pub(super) mod non_reliable;
 pub(super) mod reliable;
+
+#[cfg(test)]
+#[path = "../key_shared_test.rs"]
+mod tests;

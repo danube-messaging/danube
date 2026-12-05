@@ -268,3 +268,51 @@ async fn non_reliable_shared_skips_full_consumer() {
         "full consumer should not receive extra message"
     );
 }
+
+/// A removed consumer's unacked message goes to another consumer right away, not
+/// after the ack timeout (danube-messaging/danube#261).
+#[tokio::test]
+async fn reliable_removed_consumer_messages_are_retried_now() {
+    let topic = "/default/shared_remove_retry";
+    let wal = Wal::with_config(WalConfig::default())
+        .await
+        .expect("create wal");
+    let storage: Arc<dyn PersistentStorage> = Arc::new(TieredStorage::new(
+        WalStorage::from_wal(wal),
+        None,
+        None,
+        topic.to_string(),
+    ));
+    let ts = TopicStore::new(topic.to_string(), storage);
+    let engine = SubscriptionEngine::new("sub-s".to_string(), Arc::new(ts.clone()));
+    let dispatcher = Dispatcher::reliable_shared(engine, None);
+
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    dispatcher
+        .add_consumer(Consumer::new_with_stream(1, "a", 1, topic, "sub-s", tx_a))
+        .await
+        .unwrap();
+    dispatcher
+        .add_consumer(Consumer::new_with_stream(2, "b", 1, topic, "sub-s", tx_b))
+        .await
+        .unwrap();
+    dispatcher.ready().await;
+
+    ts.store_message(make_msg(1, 0, topic)).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+
+    // Whoever got offset 0 is removed without acking.
+    let (removed, mut other) = tokio::select! {
+        Some(_) = rx_a.recv() => (1, rx_b),
+        Some(_) = rx_b.recv() => (2, rx_a),
+    };
+    dispatcher.remove_consumer(removed).await.unwrap();
+
+    let got = timeout(Duration::from_secs(2), other.recv())
+        .await
+        .expect("retried before the ack timeout")
+        .expect("some")
+        .expect("ok");
+    assert_eq!(got.msg_id.unwrap().topic_offset, 0);
+}

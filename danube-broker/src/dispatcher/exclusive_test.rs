@@ -38,6 +38,8 @@ use crate::dispatcher::Dispatcher;
 use crate::message::AckMessage;
 use crate::topic::TopicStore;
 
+use super::ExclusiveConsumerState;
+
 fn make_msg(req_id: u64, topic_off: u64, topic: &str) -> StreamMessage {
     StreamMessage {
         request_id: req_id,
@@ -224,4 +226,192 @@ async fn non_reliable_single_full_channel_drops_without_blocking() {
 
     let second = timeout(Duration::from_millis(50), rx.recv()).await;
     assert!(second.is_err(), "full-channel message should be dropped");
+}
+
+/// Reliable store + exclusive dispatcher for the fail-over tests (#261).
+async fn reliable_failover_setup(topic: &str) -> (TopicStore, Dispatcher) {
+    let wal = Wal::with_config(WalConfig::default())
+        .await
+        .expect("create wal");
+    let storage: Arc<dyn PersistentStorage> = Arc::new(TieredStorage::new(
+        WalStorage::from_wal(wal),
+        None,
+        None,
+        topic.to_string(),
+    ));
+    let ts = TopicStore::new(topic.to_string(), storage);
+    let engine = SubscriptionEngine::new("sub-fo".to_string(), Arc::new(ts.clone()));
+    let dispatcher = Dispatcher::reliable_exclusive(engine, None);
+    (ts, dispatcher)
+}
+
+async fn recv_offset(
+    rx: &mut mpsc::Receiver<Result<danube_core::proto::StreamMessage, tonic::Status>>,
+    within: Duration,
+) -> Option<u64> {
+    match timeout(within, rx.recv()).await {
+        Ok(Some(Ok(m))) => m.msg_id.map(|id| id.topic_offset),
+        _ => None,
+    }
+}
+
+/// The active consumer goes away: the connected standby takes over and gets the
+/// unacked message again (danube-messaging/danube#261).
+#[tokio::test]
+async fn reliable_failover_promotes_connected_standby() {
+    let topic = "/default/failover_promote";
+    let (ts, dispatcher) = reliable_failover_setup(topic).await;
+
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let a = Consumer::new_with_stream(1, "a", 2, topic, "sub-fo", tx_a);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    let b = Consumer::new_with_stream(2, "b", 2, topic, "sub-fo", tx_b);
+    dispatcher.add_consumer(a.clone()).await.unwrap();
+    dispatcher.add_consumer(b).await.unwrap();
+    dispatcher.ready().await;
+
+    ts.store_message(make_msg(1, 0, topic)).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(
+        recv_offset(&mut rx_a, Duration::from_secs(2)).await,
+        Some(0)
+    );
+    assert_eq!(
+        recv_offset(&mut rx_b, Duration::from_millis(200)).await,
+        None
+    );
+
+    // `a` disconnects without acking; the stream watcher detaches it and wakes
+    // the dispatcher with its id.
+    a.set_status_inactive().await;
+    drop(rx_a);
+    dispatcher.reset_pending(1).await.unwrap();
+
+    assert_eq!(
+        recv_offset(&mut rx_b, Duration::from_secs(2)).await,
+        Some(0),
+        "standby must take over the unacked message"
+    );
+}
+
+/// The heartbeat alone promotes the standby: no reconnect signal is needed.
+#[tokio::test]
+async fn reliable_failover_heartbeat_promotes_standby() {
+    let topic = "/default/failover_heartbeat";
+    let (ts, dispatcher) = reliable_failover_setup(topic).await;
+
+    let (tx_a, rx_a) = mpsc::channel(8);
+    let a = Consumer::new_with_stream(1, "a", 2, topic, "sub-fo", tx_a);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    let b = Consumer::new_with_stream(2, "b", 2, topic, "sub-fo", tx_b);
+    dispatcher.add_consumer(a.clone()).await.unwrap();
+    dispatcher.add_consumer(b).await.unwrap();
+    dispatcher.ready().await;
+
+    a.set_status_inactive().await;
+    drop(rx_a);
+    ts.store_message(make_msg(1, 0, topic)).await.unwrap();
+
+    assert_eq!(
+        recv_offset(&mut rx_b, Duration::from_secs(3)).await,
+        Some(0)
+    );
+}
+
+/// A standby attaching or detaching must not redeliver the active consumer's
+/// in-flight messages; a signal for the active consumer itself still does.
+#[tokio::test]
+async fn reliable_standby_churn_does_not_redeliver() {
+    let topic = "/default/failover_churn";
+    let (ts, dispatcher) = reliable_failover_setup(topic).await;
+
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let a = Consumer::new_with_stream(1, "a", 2, topic, "sub-fo", tx_a);
+    let (tx_b, _rx_b) = mpsc::channel(8);
+    let b = Consumer::new_with_stream(2, "b", 2, topic, "sub-fo", tx_b);
+    dispatcher.add_consumer(a).await.unwrap();
+    dispatcher.add_consumer(b).await.unwrap();
+    dispatcher.ready().await;
+
+    ts.store_message(make_msg(1, 0, topic)).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(
+        recv_offset(&mut rx_a, Duration::from_secs(2)).await,
+        Some(0)
+    );
+
+    dispatcher.reset_pending(2).await.unwrap();
+    assert_eq!(
+        recv_offset(&mut rx_a, Duration::from_millis(400)).await,
+        None,
+        "standby churn redelivered to the active consumer"
+    );
+
+    dispatcher.reset_pending(1).await.unwrap();
+    assert_eq!(
+        recv_offset(&mut rx_a, Duration::from_secs(2)).await,
+        Some(0)
+    );
+}
+
+/// Non-reliable fail-over: the active stream closed, the message goes to the
+/// connected standby instead of being dropped.
+#[tokio::test]
+async fn non_reliable_closed_active_hands_message_to_standby() {
+    let dispatcher = Dispatcher::non_reliable_exclusive();
+    let topic = "/default/failover_non_reliable";
+
+    let (tx_a, rx_a) = mpsc::channel(8);
+    let a = Consumer::new_with_stream(1, "a", 2, topic, "sub", tx_a);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    let b = Consumer::new_with_stream(2, "b", 2, topic, "sub", tx_b);
+    dispatcher.add_consumer(a).await.unwrap();
+    dispatcher.add_consumer(b).await.unwrap();
+
+    // The stream is gone but `a` is still marked connected.
+    drop(rx_a);
+    dispatcher
+        .dispatch_message(make_msg(7, 0, topic))
+        .await
+        .expect("delivered to the standby");
+    assert_eq!(
+        recv_offset(&mut rx_b, Duration::from_secs(1)).await,
+        Some(0)
+    );
+}
+
+#[tokio::test]
+async fn ensure_active_promotes_first_connected_in_arrival_order() {
+    let topic = "/default/ensure_active";
+    let (tx1, _rx1) = mpsc::channel(1);
+    let (tx2, _rx2) = mpsc::channel(1);
+    let (tx3, _rx3) = mpsc::channel(1);
+    let c1 = Consumer::new_with_stream(1, "c1", 2, topic, "sub", tx1);
+    let c2 = Consumer::new_with_stream(2, "c2", 2, topic, "sub", tx2);
+    let c3 = Consumer::new_with_stream(3, "c3", 2, topic, "sub", tx3);
+
+    let mut state = ExclusiveConsumerState::new();
+    state.add_consumer(c1.clone());
+    state.add_consumer(c2.clone());
+    state.add_consumer(c3.clone());
+
+    assert!(!state.ensure_active().await, "a connected active one stays");
+    assert_eq!(state.active_consumer_id(), Some(1));
+
+    c1.set_status_inactive().await;
+    assert!(state.ensure_active().await);
+    assert_eq!(state.active_consumer_id(), Some(2));
+
+    c2.set_status_inactive().await;
+    c3.set_status_inactive().await;
+    assert!(!state.ensure_active().await, "nobody connected: no switch");
+    assert_eq!(state.active_consumer_id(), Some(2));
+
+    state.remove_consumer(2);
+    assert!(!state.ensure_active().await);
+    assert_eq!(
+        state.active_consumer_id(),
+        Some(1),
+        "with no active consumer, the first registered one is kept"
+    );
 }

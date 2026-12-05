@@ -711,6 +711,29 @@ impl Topic {
         removed_consumers
     }
 
+    /// Remove the consumers that are gone: no stream and no sign of life within
+    /// `expiry` (#261). Returns their ids; the caller updates the consumer registry
+    /// and the topic-level metrics.
+    pub(crate) async fn remove_expired_consumers(&self, expiry: Duration) -> Vec<u64> {
+        let mut removed = Vec::new();
+        let mut subs = self.subscriptions.write().await;
+        for sub in subs.values_mut() {
+            for consumer_id in sub.expired_consumers(expiry) {
+                match sub.remove_consumer(consumer_id).await {
+                    Ok(true) => removed.push(consumer_id),
+                    Ok(false) => {}
+                    Err(e) => warn!(
+                        consumer_id = %consumer_id,
+                        topic = %self.topic_name,
+                        error = %e,
+                        "failed to remove an expired consumer"
+                    ),
+                }
+            }
+        }
+        removed
+    }
+
     pub(crate) async fn validate_consumer(
         &self,
         subscription_name: &str,

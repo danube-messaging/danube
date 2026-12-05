@@ -6,6 +6,8 @@
 use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
+use tracing::debug;
+
 use crate::consumer::Consumer;
 use crate::replicator::Replicator;
 
@@ -51,6 +53,52 @@ impl ExclusiveConsumerState {
     pub fn disconnect_all(&mut self) {
         self.consumers.clear();
         self.active_consumer = None;
+    }
+
+    /// Make sure the active consumer is a connected one (fail-over hand-over).
+    ///
+    /// - The active consumer is connected: keep it.
+    /// - Otherwise promote the first connected consumer, in order of arrival.
+    /// - Nobody connected: keep the current one, so a same-name reconnect resumes
+    ///   without a switch. With no active consumer at all, take the first one.
+    ///
+    /// Returns true when a connected consumer replaced the active one.
+    pub async fn ensure_active(&mut self) -> bool {
+        if let Some(active) = &self.active_consumer {
+            if active.get_status().await {
+                return false;
+            }
+        }
+        let mut connected = None;
+        for consumer in &self.consumers {
+            if consumer.get_status().await {
+                connected = Some(consumer.clone());
+                break;
+            }
+        }
+        match connected {
+            Some(next) => {
+                debug!(
+                    previous = ?self.active_consumer.as_ref().map(|c| c.consumer_id),
+                    consumer_id = %next.consumer_id,
+                    consumer_name = %next.consumer_name,
+                    subscription = %next.subscription_name,
+                    "promoting a connected consumer to active"
+                );
+                self.active_consumer = Some(next);
+                true
+            }
+            None => {
+                if self.active_consumer.is_none() {
+                    self.active_consumer = self.consumers.first().cloned();
+                }
+                false
+            }
+        }
+    }
+
+    pub fn active_consumer_id(&self) -> Option<u64> {
+        self.active_consumer.as_ref().map(|c| c.consumer_id)
     }
 
     pub fn active_consumer_mut(&mut self) -> Option<&mut Consumer> {

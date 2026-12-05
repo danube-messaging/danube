@@ -134,6 +134,18 @@ pub struct ConsumerResponse {
     pub consumer_name: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CloseConsumerRequest {
+    #[prost(uint64, tag = "1")]
+    pub request_id: u64,
+    #[prost(uint64, tag = "2")]
+    pub consumer_id: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CloseConsumerResponse {
+    #[prost(uint64, tag = "1")]
+    pub request_id: u64,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ReceiveRequest {
     #[prost(uint64, tag = "1")]
     pub request_id: u64,
@@ -1173,6 +1185,33 @@ pub mod consumer_service_client {
                 .insert(GrpcMethod::new("danube.ConsumerService", "CancelTaskTree"));
             self.inner.unary(req, path, codec).await
         }
+        /// Close a consumer: the broker forgets it right away, so a fail-over standby or
+        /// a new exclusive consumer takes over without waiting for it to expire.
+        /// The subscription and its progress stay. Closing an unknown consumer is OK.
+        pub async fn close_consumer(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CloseConsumerRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CloseConsumerResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube.ConsumerService/CloseConsumer",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("danube.ConsumerService", "CloseConsumer"));
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -1242,6 +1281,16 @@ pub mod consumer_service_server {
             request: tonic::Request<super::CancelTaskTreeRequest>,
         ) -> std::result::Result<
             tonic::Response<super::CancelTaskTreeResponse>,
+            tonic::Status,
+        >;
+        /// Close a consumer: the broker forgets it right away, so a fail-over standby or
+        /// a new exclusive consumer takes over without waiting for it to expire.
+        /// The subscription and its progress stay. Closing an unknown consumer is OK.
+        async fn close_consumer(
+            &self,
+            request: tonic::Request<super::CloseConsumerRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CloseConsumerResponse>,
             tonic::Status,
         >;
     }
@@ -1624,6 +1673,52 @@ pub mod consumer_service_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = CancelTaskTreeSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube.ConsumerService/CloseConsumer" => {
+                    #[allow(non_camel_case_types)]
+                    struct CloseConsumerSvc<T: ConsumerService>(pub Arc<T>);
+                    impl<
+                        T: ConsumerService,
+                    > tonic::server::UnaryService<super::CloseConsumerRequest>
+                    for CloseConsumerSvc<T> {
+                        type Response = super::CloseConsumerResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CloseConsumerRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ConsumerService>::close_consumer(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CloseConsumerSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

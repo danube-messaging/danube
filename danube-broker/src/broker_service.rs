@@ -112,6 +112,7 @@ impl BrokerService {
 
         // Start background loop that removes idle non-reliable subscriptions
         topic_manager.start_subscription_removal();
+        topic_manager.start_consumer_expiry();
 
         BrokerService {
             broker_id,
@@ -602,6 +603,16 @@ impl BrokerService {
     /// Returns true if the consumer with `consumer_id` is currently healthy.
     pub(crate) async fn health_consumer(&self, consumer_id: u64) -> bool {
         self.topic_manager.health_consumer(consumer_id).await
+    }
+
+    /// Remove a consumer at its client's request.
+    pub(crate) async fn close_consumer(&self, consumer_id: u64) -> Result<bool> {
+        self.topic_manager.close_consumer(consumer_id).await
+    }
+
+    /// Remove the expired consumers of a topic before a new consumer is admitted.
+    pub(crate) async fn reap_expired_consumers(&self, topic_name: &str) {
+        self.topic_manager.reap_expired_consumers(topic_name).await
     }
 
     /// Triggers the dispatcher to resume polling when a consumer reconnects (reliable mode).

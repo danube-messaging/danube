@@ -180,6 +180,14 @@ impl TopicRegistry {
         self.topics.contains_key(topic_name)
     }
 
+    /// Returns every topic in the registry.
+    pub fn all_topics(&self) -> Vec<Arc<Topic>> {
+        self.topics
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
     /// Returns all topics with NonReliable dispatch strategy in the registry.
     /// Used by the subscription removal to find topics that need idle cleanup.
     pub fn all_non_reliable_topics(&self) -> Vec<Arc<Topic>> {

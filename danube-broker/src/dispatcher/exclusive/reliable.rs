@@ -118,6 +118,9 @@ use super::super::pending_delivery::PendingDelivery;
 use super::super::poison_handler::{resolve_poisoned_delivery, PoisonResolution};
 use super::super::subscription_engine::SubscriptionEngine;
 
+/// Retry reason recorded when a standby takes over the in-flight messages.
+const FAILOVER_REASON: &str = "failover";
+
 /// Spawn the reliable exclusive dispatcher background task.
 pub(super) fn start(
     engine: SubscriptionEngine,
@@ -212,6 +215,10 @@ async fn handle_command(
         }
         DispatcherCommand::RemoveConsumer(id) => {
             state.remove_consumer(id);
+            if state.ensure_active().await {
+                window.force_retry_all(Some(FAILOVER_REASON.to_string()));
+            }
+            handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
         DispatcherCommand::DisconnectAllConsumers { persist } => {
             if !persist {
@@ -252,9 +259,18 @@ async fn handle_command(
             handle_nack(engine, &metric_context, nack_msg, window);
             handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
-        DispatcherCommand::RetryNow { reason, .. } => {
-            // Exclusive: always force_retry_all (only one consumer)
-            handle_retry_now(engine, reason, window);
+        DispatcherCommand::RetryNow {
+            reason,
+            consumer_id,
+        } => {
+            // Sent on every stream attach and detach. A new active consumer gets the
+            // in-flight messages again; a standby coming or going must not make the
+            // active consumer receive its messages twice.
+            if state.ensure_active().await {
+                window.force_retry_all(Some(FAILOVER_REASON.to_string()));
+            } else if consumer_id.is_none() || consumer_id == state.active_consumer_id() {
+                handle_retry_now(engine, reason, window);
+            }
             handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
         DispatcherCommand::PollAndDispatch => {
@@ -518,6 +534,9 @@ async fn handle_poll_and_dispatch(
 ) {
     let failure_policy = engine.failure_policy().clone();
     let metric_context = subscription_metric_context(engine, None);
+    if state.ensure_active().await {
+        window.force_retry_all(Some(FAILOVER_REASON.to_string()));
+    }
     if let Some(cons) = state.active_consumer_mut() {
         if !cons.get_status().await {
             update_window_metrics(&metric_context, &failure_policy, window);
@@ -653,19 +672,28 @@ async fn handle_heartbeat(
     replicator: Option<&Replicator>,
     window: &mut DispatchWindow,
 ) {
-    if !state.has_active_consumer() {
-        return;
-    }
-
     let lag_info = engine.get_lag_info();
 
-    // Report lag gauge
+    // Report lag gauge, also while no consumer is connected
     gauge!(
         SUBSCRIPTION_LAG_MESSAGES.name,
         "topic" => subscription_metric_topic(engine, None),
         "subscription" => engine._subscription_name.clone()
     )
     .set(lag_info.lag_messages as f64);
+
+    // Fail-over: a standby took over. Send it the in-flight messages now, even
+    // with a full window.
+    if state.ensure_active().await {
+        window.force_retry_all(Some(FAILOVER_REASON.to_string()));
+        counter!(DISPATCHER_HEARTBEAT_POLLS_TOTAL.name).increment(1);
+        handle_poll_and_dispatch(state, engine, replicator, window).await;
+        return;
+    }
+
+    if !state.has_active_consumer() {
+        return;
+    }
 
     let now = Instant::now();
 

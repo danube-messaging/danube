@@ -48,32 +48,54 @@ use super::super::exclusive::ExclusiveConsumerState;
 /// This path does not spawn a background task and does not use dispatcher commands.
 /// It performs best-effort delivery inline on the caller's async path.
 pub(super) async fn dispatch(state: &mut ExclusiveConsumerState, msg: StreamMessage) -> Result<()> {
-    dispatch_to_active_consumer(state.active_consumer_mut(), msg).await
+    state.ensure_active().await;
+    match dispatch_to_active_consumer(state.active_consumer_mut(), msg).await {
+        // The active stream closed under us: hand the message to a connected
+        // standby instead of dropping it.
+        Err(Undelivered::Closed(Some(msg))) if state.ensure_active().await => {
+            dispatch_to_active_consumer(state.active_consumer_mut(), msg)
+                .await
+                .map_err(Undelivered::into_error)
+        }
+        result => result.map_err(Undelivered::into_error),
+    }
+}
+
+/// Why a message did not reach the active consumer.
+enum Undelivered {
+    Closed(Option<StreamMessage>),
+    Other(anyhow::Error),
+}
+
+impl Undelivered {
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Undelivered::Closed(_) => anyhow!("Active consumer channel closed"),
+            Undelivered::Other(e) => e,
+        }
+    }
 }
 
 async fn dispatch_to_active_consumer(
     consumer: Option<&mut Consumer>,
     msg: StreamMessage,
-) -> Result<()> {
-    if let Some(cons) = consumer {
-        if !cons.get_status().await {
-            Err(anyhow!("Active consumer not healthy"))
-        } else {
-            match cons.try_send_message(msg) {
-                ConsumerSendStatus::Sent => {
-                    trace!(consumer_id = %cons.consumer_id, "Message dispatched to active consumer");
-                    Ok(())
-                }
-                ConsumerSendStatus::Full => Ok(()),
-                ConsumerSendStatus::Closed => {
-                    cons.set_status_inactive().await;
-                    let error = anyhow!("Active consumer channel closed");
-                    warn!(consumer_id = %cons.consumer_id, error = %error, "Failed to dispatch to active consumer");
-                    Err(error)
-                }
-            }
+) -> std::result::Result<(), Undelivered> {
+    let Some(cons) = consumer else {
+        return Err(Undelivered::Other(anyhow!("No active consumer available")));
+    };
+    if !cons.get_status().await {
+        return Err(Undelivered::Other(anyhow!("Active consumer not healthy")));
+    }
+    match cons.try_send_message(msg) {
+        ConsumerSendStatus::Sent => {
+            trace!(consumer_id = %cons.consumer_id, "Message dispatched to active consumer");
+            Ok(())
         }
-    } else {
-        Err(anyhow!("No active consumer available"))
+        ConsumerSendStatus::Full => Ok(()),
+        ConsumerSendStatus::Closed(msg) => {
+            cons.set_status_inactive().await;
+            warn!(consumer_id = %cons.consumer_id, "Failed to dispatch to active consumer: channel closed");
+            Err(Undelivered::Closed(msg))
+        }
     }
 }

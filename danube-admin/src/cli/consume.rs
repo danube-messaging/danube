@@ -131,7 +131,19 @@ pub async fn handle(consume: Consume) -> Result<()> {
         HashMap::new();
     let mut received_count: u64 = 0;
 
-    while let Some(stream_message) = message_stream.recv().await {
+    // Stop on Ctrl-C or SIGTERM too, so the consumer is closed on the broker: a
+    // fail-over standby or a new exclusive consumer then takes over right away.
+    let shutdown = shutdown_signal();
+    tokio::pin!(shutdown);
+
+    loop {
+        let stream_message = tokio::select! {
+            message = message_stream.recv() => match message {
+                Some(message) => message,
+                None => break,
+            },
+            _ = &mut shutdown => break,
+        };
         if let Some(schema_id) = stream_message.schema_id {
             if !schema_cache.contains_key(&schema_id) {
                 let schema_info = schema_client
@@ -170,7 +182,31 @@ pub async fn handle(consume: Consume) -> Result<()> {
         }
     }
 
+    consumer.close().await;
     Ok(())
+}
+
+/// Resolves on Ctrl-C, or on SIGTERM on Unix (sent by `timeout`, systemd, Docker).
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(term) => term,
+                Err(_) => {
+                    let _ = tokio::signal::ctrl_c().await;
+                    return;
+                }
+            };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 fn render_message(

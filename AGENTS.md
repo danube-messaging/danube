@@ -74,6 +74,7 @@ Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/
 ## Known pitfalls
 
 - A new subscription starts at the **end** of a reliable topic: start consumers before producers in tests and examples.
+- A consumer with no open stream and no health check for 30s (`CONSUMER_EXPIRY`) is removed from its subscription; `Consumer::close()` removes it at once. A fail-over standby takes over only while its stream is open, and the first consumer to open a stream is the active one, not the first to subscribe.
 - With local cluster storage, `topic unload`, `broker unload` and `broker rebalance` refuse to move reliable topics without `--force`. Tests that move topics need shared storage (`danube cluster storage shared-fs`) or `--force`.
 - Rankings live on the Raft leader. Send `broker balance` and `broker rebalance` to the leader; a follower can report stale numbers (CV 0, a broker missing).
 - `danube produce -r` only matters when the topic is auto-created. An existing topic's dispatch strategy wins; the broker only rejects a reliable producer on a non-reliable topic.
