@@ -57,6 +57,7 @@ fn make_msg(req_id: u64, topic_off: u64, topic: &str) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 
@@ -189,6 +190,7 @@ async fn non_reliable_single_immediate_dispatch() {
         .expect("some")
         .expect("ok");
     assert_eq!(got.request_id, 200);
+    assert_eq!(got.delivery_count, 1, "non-reliable delivery reports 1");
 }
 
 #[tokio::test]
@@ -413,5 +415,71 @@ async fn ensure_active_promotes_first_connected_in_arrival_order() {
         state.active_consumer_id(),
         Some(1),
         "with no active consumer, the first registered one is kept"
+    );
+}
+
+type ProtoRx = mpsc::Receiver<Result<danube_core::proto::StreamMessage, tonic::Status>>;
+
+/// Offset and delivery count of the next message.
+async fn recv_counted(rx: &mut ProtoRx, within: Duration) -> Option<(u64, u32)> {
+    match timeout(within, rx.recv()).await {
+        Ok(Some(Ok(m))) => m.msg_id.map(|id| (id.topic_offset, m.delivery_count)),
+        _ => None,
+    }
+}
+
+fn nack(topic: &str, sub: &str, offset: u64) -> crate::message::NackMessage {
+    crate::message::NackMessage {
+        request_id: offset,
+        msg_id: MessageID {
+            producer_id: 1,
+            topic_name: topic.to_string(),
+            broker_addr: "127.0.0.1:8080".to_string(),
+            topic_offset: offset,
+        },
+        subscription_name: sub.to_string(),
+        delay_ms: Some(0),
+        reason: Some("test".to_string()),
+    }
+}
+
+/// #264: each send counts: 1 on the first delivery, 2 after a nack, and the
+/// count carries over when a standby takes the message over.
+#[tokio::test]
+async fn reliable_delivery_count_counts_each_send() {
+    let topic = "/default/exclusive_delivery_count";
+    let (ts, dispatcher) = reliable_failover_setup(topic).await;
+
+    let (tx_a, mut rx_a) = mpsc::channel(8);
+    let a = Consumer::new_with_stream(1, "a", 2, topic, "sub-fo", tx_a);
+    let (tx_b, mut rx_b) = mpsc::channel(8);
+    let b = Consumer::new_with_stream(2, "b", 2, topic, "sub-fo", tx_b);
+    dispatcher.add_consumer(a.clone()).await.unwrap();
+    dispatcher.add_consumer(b).await.unwrap();
+    dispatcher.ready().await;
+
+    ts.store_message(make_msg(1, 0, topic)).await.unwrap();
+    dispatcher.wake_dispatch().unwrap();
+    assert_eq!(
+        recv_counted(&mut rx_a, Duration::from_secs(2)).await,
+        Some((0, 1))
+    );
+
+    dispatcher
+        .nack_message(nack(topic, "sub-fo", 0))
+        .await
+        .unwrap();
+    assert_eq!(
+        recv_counted(&mut rx_a, Duration::from_secs(3)).await,
+        Some((0, 2))
+    );
+
+    // `a` goes away without acking: the standby gets the third attempt.
+    a.set_status_inactive().await;
+    drop(rx_a);
+    dispatcher.reset_pending(1).await.unwrap();
+    assert_eq!(
+        recv_counted(&mut rx_b, Duration::from_secs(2)).await,
+        Some((0, 3))
     );
 }

@@ -144,6 +144,12 @@ message StreamMessage {
     // Routing key for Key-Shared dispatch. Set by producer via send_with_key().
     // Carried through to consumers for application-level use.
     optional string routing_key = 10;
+    // How many times the broker has sent this message on this subscription,
+    // this send included: 1 on the first delivery, 2 on the first redelivery.
+    // Best effort: kept in broker memory, so it restarts at 1 after a broker
+    // restart or a topic move. Always 1 on non-reliable topics. 0 means the
+    // broker does not report it (older broker).
+    uint32 delivery_count = 11;
 }
 
 // Unique ID of the message

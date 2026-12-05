@@ -247,6 +247,7 @@ fn render_message(
                 "publish_time": msg.publish_time,
                 "producer_name": msg.producer_name,
                 "routing_key": msg.routing_key,
+                "delivery_count": msg.delivery_count,
                 "attributes": msg.attributes,
                 "payload": payload_str,
             });
@@ -262,6 +263,9 @@ fn render_message(
             );
             if let Some(ref rk) = msg.routing_key {
                 println!("  routing_key: {}", rk);
+            }
+            if msg.delivery_count > 1 {
+                println!("  delivery_count: {}", msg.delivery_count);
             }
             if !msg.attributes.is_empty() {
                 println!("  attributes: {:?}", msg.attributes);

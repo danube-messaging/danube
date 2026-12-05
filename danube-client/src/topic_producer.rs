@@ -265,6 +265,7 @@ impl TopicProducer {
             schema_id: self.schema_id,
             schema_version: self.schema_version,
             routing_key: routing_key.map(|k| k.to_string()),
+            delivery_count: 0,
         };
 
         let req: ProtoStreamMessage = send_message.into();

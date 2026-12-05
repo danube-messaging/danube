@@ -184,6 +184,7 @@ pub fn build_stream_message(
         schema_id: None,
         schema_version: None,
         routing_key,
+        delivery_count: 0,
     }
 }
 

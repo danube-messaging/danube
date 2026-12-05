@@ -290,6 +290,9 @@ async fn reliable_exclusive_nack_redelivers_same_message() -> Result<()> {
         .expect("expected redelivery");
     assert_eq!(redelivered.payload, first.payload);
     assert_eq!(redelivered.msg_id.topic_offset, first.msg_id.topic_offset);
+    // #264: the broker reports each attempt.
+    assert_eq!(first.delivery_count, 1);
+    assert_eq!(redelivered.delivery_count, 2);
     consumer.ack(&redelivered).await?;
 
     Ok(())
@@ -339,6 +342,9 @@ async fn reliable_shared_nack_redelivers_same_message() -> Result<()> {
         .expect("expected redelivery");
     assert_eq!(redelivered.payload, first.payload);
     assert_eq!(redelivered.msg_id.topic_offset, first.msg_id.topic_offset);
+    // #264: the broker reports each attempt.
+    assert_eq!(first.delivery_count, 1);
+    assert_eq!(redelivered.delivery_count, 2);
     consumer.ack(&redelivered).await?;
 
     Ok(())
@@ -385,6 +391,9 @@ async fn reliable_exclusive_ack_timeout_redelivers_same_message() -> Result<()> 
         .expect("expected timeout-based redelivery");
     assert_eq!(redelivered.payload, first.payload);
     assert_eq!(redelivered.msg_id.topic_offset, first.msg_id.topic_offset);
+    // #264: the broker reports each attempt.
+    assert_eq!(first.delivery_count, 1);
+    assert_eq!(redelivered.delivery_count, 2);
     consumer.ack(&redelivered).await?;
 
     Ok(())

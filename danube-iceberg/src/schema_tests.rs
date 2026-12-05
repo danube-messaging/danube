@@ -33,6 +33,7 @@ fn test_decoded_message(offset: u64, payload: &[u8]) -> crate::segment_reader::D
             schema_id: Some(1),
             schema_version: Some(1),
             routing_key: Some(format!("key-{}", offset)),
+            delivery_count: 0,
         },
     }
 }

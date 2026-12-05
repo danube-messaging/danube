@@ -155,8 +155,11 @@ impl PendingDelivery {
             .or_else(|| self.message.checkpoint_b64().map(|s| s.to_string()))
     }
 
+    /// The message to send for the next attempt, with its checkpoint and its
+    /// `delivery_count` (this send included: 1 on the first delivery).
     pub(super) fn message_for_delivery(&self) -> StreamMessage {
         let mut msg = self.message.clone();
+        msg.delivery_count = self.delivery_attempt.saturating_add(1);
         if let Some(ref bytes) = self.checkpoint {
             msg.attributes
                 .insert(ATTR_CHECKPOINT_B64.to_string(), B64.encode(bytes));
@@ -286,6 +289,7 @@ mod tests {
             schema_id: None,
             schema_version: None,
             routing_key: None,
+            delivery_count: 0,
         }
     }
 
@@ -406,6 +410,16 @@ mod tests {
             delivered.checkpoint_b64(),
             pending.checkpoint_b64().as_deref()
         );
+    }
+
+    #[test]
+    fn message_for_delivery_counts_this_send() {
+        let mut pending = PendingDelivery::new(make_msg(1, 1, "/default/topic"));
+        assert_eq!(pending.message_for_delivery().delivery_count, 1);
+        pending.on_send_attempt(1, Duration::from_secs(30));
+        assert_eq!(pending.message_for_delivery().delivery_count, 2);
+        pending.on_send_attempt(1, Duration::from_secs(30));
+        assert_eq!(pending.message_for_delivery().delivery_count, 3);
     }
 
     #[test]

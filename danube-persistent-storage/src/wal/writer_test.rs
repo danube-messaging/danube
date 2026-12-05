@@ -27,6 +27,7 @@ mod tests {
             schema_id: None,
             schema_version: None,
             routing_key: None,
+            delivery_count: 0,
         }
     }
 

@@ -340,6 +340,7 @@ async fn policy_limit_max_message_size() -> AnyResult<()> {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     };
 
     let err = topic.publish_message_async(msg).await.unwrap_err();
@@ -364,6 +365,7 @@ fn make_msg(i: u64, topic: &str) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 

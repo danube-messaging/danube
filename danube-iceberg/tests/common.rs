@@ -70,6 +70,7 @@ pub fn make_test_message(offset: u64, payload: &[u8]) -> StreamMessage {
         schema_id: None,
         schema_version: None,
         routing_key: None,
+        delivery_count: 0,
     }
 }
 
