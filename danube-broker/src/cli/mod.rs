@@ -298,7 +298,37 @@ mod tests {
 
         let cli =
             Cli::try_parse_from(["danube", "consume", "/default/events", "-s", "sub1"]).unwrap();
-        assert!(matches!(cli.command, Some(Command::Consume(_))));
+        match cli.command {
+            Some(Command::Consume(c)) => assert_eq!(
+                c.initial_position,
+                admin::consume::InitialPositionArg::Latest,
+                "a new subscription starts at the end by default"
+            ),
+            _ => panic!("expected consume"),
+        }
+        let cli = Cli::try_parse_from([
+            "danube",
+            "consume",
+            "/default/events",
+            "--initial-position",
+            "earliest",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Consume(c)) => assert_eq!(
+                c.initial_position,
+                admin::consume::InitialPositionArg::Earliest
+            ),
+            _ => panic!("expected consume"),
+        }
+        assert!(Cli::try_parse_from([
+            "danube",
+            "consume",
+            "/default/events",
+            "--initial-position",
+            "offset"
+        ])
+        .is_err());
     }
 
     #[test]

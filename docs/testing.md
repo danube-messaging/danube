@@ -113,7 +113,7 @@ cargo test --release -p danube-broker --tests -- --test-threads=1
 ```
 
 - Broker logs are in `temp/broker_6650.log`, `temp/broker_6651.log` and `temp/broker_6652.log`. Read them when a test fails.
-- Consumers must start before producers in tests: a new subscription starts at the end of a reliable topic.
+- Consumers must start before producers in tests: a new subscription starts at the end of a reliable topic, unless it is created with `InitialPosition::Earliest`.
 - Other Makefile targets: `make broker-kill ID=0` and `make broker-start ID=0` stop and start one broker; `make brokers-stop` stops all but keeps Raft data, for restart testing.
 
 ## Tier 3: admin CLI and MCP tests on a single node

@@ -93,4 +93,9 @@ pub trait PersistentStorage: Send + Sync + std::fmt::Debug + 'static {
 
     /// Return the next offset that will be assigned to the next appended message.
     fn current_offset(&self) -> u64;
+
+    /// Return the oldest offset a reader can still start at, across every tier that holds
+    /// this topic's history. Returns `current_offset()` when nothing is retained, so a
+    /// reader started there waits for the next message instead of hitting a gap.
+    async fn earliest_offset(&self, topic_name: &str) -> Result<u64, PersistentStorageError>;
 }

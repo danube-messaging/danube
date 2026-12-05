@@ -16,7 +16,8 @@ mod stateful_reader;
 mod streaming_reader;
 mod writer;
 use cache::Cache;
-use writer::{LogCommand, WriterInit, WriterResume};
+pub(crate) use writer::LogCommand;
+use writer::{WriterInit, WriterResume};
 
 pub use writer::{RotationEvent, WalSyncMode};
 

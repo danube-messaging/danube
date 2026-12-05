@@ -159,6 +159,24 @@ let mut payments_consumer = client
 payments_consumer.subscribe().await?;
 ```
 
+### Start position of a new subscription
+
+A new subscription starts at the end of the topic. To also read the messages the topic already holds, create it with `InitialPosition::Earliest` (reliable topics only):
+
+```rust
+use danube_client::InitialPosition;
+
+let mut consumer = client
+    .new_consumer()
+    .with_topic("/default/orders")
+    .with_consumer_name("worker_1")
+    .with_subscription("orders_sub")
+    .with_initial_position(InitialPosition::Earliest)
+    .build()?;
+```
+
+The position is used only when the subscription is created. An existing subscription keeps its position.
+
 ## Advanced Features
 
 For detailed guides and examples on advanced capabilities:

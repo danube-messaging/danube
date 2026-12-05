@@ -15,7 +15,7 @@ pub use producer::{Producer, ProducerBuilder, ProducerOptions};
 mod topic_producer;
 
 mod consumer;
-pub use consumer::{Consumer, ConsumerBuilder, ConsumerOptions, SubType};
+pub use consumer::{Consumer, ConsumerBuilder, ConsumerOptions, InitialPosition, SubType};
 
 mod topic_consumer;
 

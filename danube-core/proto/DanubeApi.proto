@@ -90,6 +90,12 @@ message ConsumerRequest {
         Failover = 2; // Only one consumer (the active consumer) receives messages at any given time.
         KeyShared = 3; // Messages with same routing key always go to the same consumer, in order.
     }
+    // Where a new subscription starts reading. Used only when the subscription is
+    // created; an existing subscription keeps its position.
+    enum InitialPosition {
+        Latest = 0;   // Only messages published after the subscription is created.
+        Earliest = 1; // The oldest message the topic still retains (reliable topics only).
+    }
     uint64 request_id = 1;
     string topic_name = 2;
     string consumer_name = 3;
@@ -99,6 +105,8 @@ message ConsumerRequest {
     // Examples: "user-*", "eu-west-?", "orders-premium-*"
     // Empty = accept all keys from hash ring assignment.
     repeated string key_filters = 6;
+    // Start position for a new subscription (default Latest).
+    InitialPosition initial_position = 7;
 }
 
 // Create Consumer response

@@ -827,4 +827,17 @@ impl PersistentStorage for ReadOnlyDurableStorage {
     fn current_offset(&self) -> u64 {
         self.head_offset
     }
+
+    async fn earliest_offset(&self, _topic_name: &str) -> Result<u64, PersistentStorageError> {
+        let reader = DurableHistoryReader::new(
+            self.durable_store.clone(),
+            self.metadata.clone(),
+            self.topic_path.clone(),
+        );
+        Ok(reader
+            .first_offset()
+            .await?
+            .unwrap_or(self.head_offset)
+            .min(self.head_offset))
+    }
 }

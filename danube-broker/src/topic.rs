@@ -986,4 +986,9 @@ impl TopicStore {
     pub(crate) fn current_offset(&self) -> u64 {
         self.storage.current_offset()
     }
+
+    /// The oldest offset a reader can start at, across every storage tier.
+    pub(crate) async fn earliest_offset(&self) -> anyhow::Result<u64> {
+        Ok(self.storage.earliest_offset(&self.topic_name).await?)
+    }
 }

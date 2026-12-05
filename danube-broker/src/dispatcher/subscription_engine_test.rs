@@ -333,7 +333,7 @@ async fn new_subscription_at_head_has_nothing_unread() {
 
     let mut engine = SubscriptionEngine::new("sub".to_string(), topic_store);
     engine
-        .init_stream_from_progress_or_latest()
+        .init_stream_from_progress_or_initial_position()
         .await
         .expect("init");
 
@@ -357,7 +357,7 @@ async fn new_subscription_far_behind_reads_every_message() {
 
     let mut engine = SubscriptionEngine::new("sub".to_string(), topic_store.clone());
     engine
-        .init_stream_from_progress_or_latest()
+        .init_stream_from_progress_or_initial_position()
         .await
         .expect("init");
 
@@ -382,4 +382,36 @@ async fn new_subscription_far_behind_reads_every_message() {
         assert_eq!(msg.msg_id.topic_offset, expected, "no gap, in order");
     }
     assert!(!engine.has_unpolled_messages(Some(600)));
+}
+
+/// danube-messaging/danube#263: a new subscription with `Earliest` starts at the oldest
+/// retained offset and saves it, so messages published before it existed are read.
+#[tokio::test]
+async fn new_subscription_at_earliest_reads_older_messages() {
+    let topic_name = "test_new_at_earliest";
+    let topic_store = create_test_store(topic_name).await;
+    for offset in 0..3 {
+        topic_store
+            .store_message(make_test_message(topic_name, offset))
+            .await
+            .expect("Store failed");
+    }
+
+    let mut engine = SubscriptionEngine::new("sub".to_string(), topic_store)
+        .with_initial_position(crate::subscription::InitialPosition::Earliest);
+    engine
+        .init_stream_from_progress_or_initial_position()
+        .await
+        .expect("init");
+
+    assert_eq!(engine.start_offset, Some(0));
+    assert!(engine.has_unpolled_messages(None));
+    for expected in 0..3 {
+        let msg = tokio::time::timeout(std::time::Duration::from_secs(5), engine.poll_next())
+            .await
+            .expect("poll timed out")
+            .expect("poll")
+            .expect("message");
+        assert_eq!(msg.msg_id.topic_offset, expected);
+    }
 }

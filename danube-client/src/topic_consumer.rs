@@ -2,7 +2,7 @@ use crate::{
     errors::{DanubeError, Result},
     health_check::HealthCheckHandle,
     retry_manager::{status_to_danube_error, RetryManager},
-    ConsumerOptions, DanubeClient, SubType,
+    ConsumerOptions, DanubeClient, InitialPosition, SubType,
 };
 
 use tracing::warn;
@@ -48,6 +48,8 @@ pub(crate) struct TopicConsumer {
     subscription_type: SubType,
     // key filter patterns for KeyShared subscriptions
     key_filters: Vec<String>,
+    // where a new subscription starts reading
+    initial_position: InitialPosition,
     // other configurable options for the consumer
     consumer_options: ConsumerOptions,
     // unique identifier for every request sent by consumer
@@ -76,6 +78,7 @@ impl TopicConsumer {
         subscription: String,
         sub_type: Option<SubType>,
         key_filters: Vec<String>,
+        initial_position: InitialPosition,
         consumer_options: ConsumerOptions,
     ) -> Self {
         let subscription_type = sub_type.unwrap_or(SubType::Shared);
@@ -96,6 +99,7 @@ impl TopicConsumer {
             subscription,
             subscription_type,
             key_filters,
+            initial_position,
             consumer_options,
             request_id: AtomicU64::new(0),
             state: ConsumerState::Disconnected,
@@ -185,6 +189,7 @@ impl TopicConsumer {
             subscription: self.subscription.clone(),
             subscription_type: self.subscription_type.clone() as i32,
             key_filters: self.key_filters.clone(),
+            initial_position: self.initial_position.to_proto(),
         };
 
         let mut request = tonic::Request::new(consumer_request);

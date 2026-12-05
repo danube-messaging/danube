@@ -142,7 +142,7 @@ async fn run_reliable_loop(
 
     // Initialize stream
     {
-        if let Err(e) = engine.init_stream_from_progress_or_latest().await {
+        if let Err(e) = engine.init_stream_from_progress_or_initial_position().await {
             warn!(error = %e, "Reliable shared dispatcher failed to init stream");
         }
         let _ = ready_tx.send(true);
