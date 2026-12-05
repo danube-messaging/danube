@@ -83,3 +83,61 @@ fn describe_and_peek_of_unknown_topic_fail() {
 
     delete_ns(&ns);
 }
+
+fn topic_names(ns: &str) -> Vec<String> {
+    let out = cli()
+        .args(["topic", "list", "--namespace", ns, "--output", "json"])
+        .output()
+        .expect("run topic list");
+    let arr: Vec<serde_json::Value> =
+        serde_json::from_slice(&out.stdout).expect("valid JSON array");
+    arr.iter()
+        .filter_map(|v| v.get("name").and_then(|n| n.as_str()).map(String::from))
+        .collect()
+}
+
+/// Topic names that share a prefix stay separate: `orders` is not `orders-v2` or
+/// `orders-dlq`, and only `-part-<digits>` names are partitions.
+#[test]
+fn topics_sharing_a_prefix_stay_separate() {
+    let ns = unique_ns();
+    create_ns(&ns);
+    let orders = format!("/{ns}/orders");
+    let v2 = format!("/{ns}/orders-v2");
+    let dlq = format!("/{ns}/orders-dlq");
+
+    cli()
+        .args(["topic", "create", &v2, "--partitions", "2"])
+        .assert()
+        .success();
+    cli().args(["topic", "create", &dlq]).assert().success();
+
+    // `orders` does not exist: it must not be described, deleted, or blocked by them
+    cli()
+        .args(["topic", "describe", &orders])
+        .assert()
+        .failure();
+    cli().args(["topic", "delete", &orders]).assert().failure();
+    let names = topic_names(&ns);
+    assert!(
+        names.contains(&format!("{v2}-part-0")) && names.contains(&format!("{v2}-part-1")),
+        "deleting {orders} removed {v2}'s partitions: {names:?}"
+    );
+    cli().args(["topic", "create", &orders]).assert().success();
+
+    // A single partition can not be deleted, only the whole topic
+    cli()
+        .args(["topic", "delete", &format!("{v2}-part-0")])
+        .assert()
+        .failure();
+
+    // `-part-` without a number is an ordinary name
+    let spare = format!("/{ns}/spare-part-orders");
+    cli().args(["topic", "create", &spare]).assert().success();
+    cli().args(["topic", "delete", &spare]).assert().success();
+
+    for t in [&orders, &v2, &dlq] {
+        cli().args(["topic", "delete", t]).assert().success();
+    }
+    delete_ns(&ns);
+}

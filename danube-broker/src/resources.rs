@@ -8,7 +8,7 @@ mod security;
 mod topic;
 
 pub(crate) use cluster::ClusterResources;
-pub(crate) use namespace::NamespaceResources;
+pub(crate) use namespace::{partition_base, NamespaceResources};
 pub(crate) use security::SecurityResources;
 pub(crate) use topic::{TopicResources, TopicSchemaConfig};
 

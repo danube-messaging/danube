@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use crate::resources::partition_base;
 use anyhow::{anyhow, Result};
 use tonic::Status;
 
@@ -136,24 +137,18 @@ impl TopicCluster {
         }
 
         // Validation: prevent creating both normal and partitioned topics with the same base name
-        // Check if this is a partitioned topic (contains "-part-")
-        if topic_name.contains("-part-") {
-            // Extract base name: /default/topic_name-part-0 -> /default/topic_name
-            if let Some(base_name) = topic_name.rsplit_once("-part-") {
-                let base_topic = base_name.0;
-
-                // Check if a non-partitioned topic with this base name exists
-                if self
-                    .resources
-                    .namespace
-                    .check_if_topic_exist(ns_name, base_topic)
-                    .await
-                {
-                    return Err(Status::already_exists(format!(
-                        "Cannot create partitioned topic '{}': a non-partitioned topic '{}' already exists. Delete the non-partitioned topic first.",
-                        topic_name, base_topic
-                    )));
-                }
+        // A partition name (`...-part-N`): no non-partitioned topic may use its base name
+        if let Some(base_topic) = partition_base(topic_name) {
+            if self
+                .resources
+                .namespace
+                .check_if_topic_exist(ns_name, base_topic)
+                .await
+            {
+                return Err(Status::already_exists(format!(
+                    "Cannot create partitioned topic '{}': a non-partitioned topic '{}' already exists. Delete the non-partitioned topic first.",
+                    topic_name, base_topic
+                )));
             }
         } else {
             // This is a normal (non-partitioned) topic
@@ -325,7 +320,7 @@ impl TopicCluster {
     /// The partitions of `topic_name` (empty for a non-partitioned topic). Refuses a
     /// single partition: users delete the base topic, which deletes every partition.
     pub(crate) async fn partitions_to_delete(&self, topic_name: &str) -> Result<Vec<String>> {
-        if topic_name.contains("-part-") {
+        if partition_base(topic_name).is_some() {
             return Err(anyhow!(
                 "Cannot delete individual partition '{}'. Delete the base topic instead (e.g., if partition is '/default/mytopic-part-0', delete '/default/mytopic').",
                 topic_name
@@ -339,11 +334,8 @@ impl TopicCluster {
             .get_topic_partitions(ns_name, topic_name)
             .await;
 
-        // Only actual partitions, not the base topic itself
-        Ok(all_topics
-            .into_iter()
-            .filter(|t| t != topic_name && t.contains("-part-"))
-            .collect())
+        // `get_topic_partitions` returns exact partitions only
+        Ok(all_topics)
     }
 
     /// Helper function to delete a single topic (either a normal topic or a partition).
@@ -415,19 +407,15 @@ impl TopicCluster {
         Ok(())
     }
 
-    /// True when the topic exists: it is in its namespace's topic list, or it is a
-    /// partitioned topic whose partitions are. `topic_name` starts with `/`.
-    pub(crate) async fn topic_exists(&self, topic_name: &str) -> bool {
-        if self.exists_topic_in_namespace(topic_name).await {
-            return true;
-        }
+    /// True when `topic_name` is the base name of a partitioned topic.
+    pub(crate) async fn is_partitioned(&self, topic_name: &str) -> bool {
         let ns = get_nsname_from_topic(topic_name);
-        self.resources
+        !self
+            .resources
             .namespace
             .get_topic_partitions(ns, topic_name)
             .await
-            .iter()
-            .any(|t| t != topic_name && t.contains("-part-"))
+            .is_empty()
     }
 
     /// Returns true if the topic exists in the namespace topic list.
