@@ -124,6 +124,7 @@ fn sub_opts(sub: &str, consumer: &str, sub_type: i32) -> SubscriptionOptions {
         consumer_id: None,
         consumer_name: consumer.to_string(),
         key_filters: Vec::new(),
+        initial_position: Default::default(),
     }
 }
 

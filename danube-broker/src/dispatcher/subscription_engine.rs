@@ -9,7 +9,7 @@ use tokio::time::{Duration, Instant};
 
 use crate::rate_limiter::RateLimiter;
 use crate::resources::TopicResources;
-use crate::subscription::SubscriptionFailurePolicy;
+use crate::subscription::{InitialPosition, SubscriptionFailurePolicy};
 use crate::topic::TopicStore;
 
 use super::pending_delivery::{CancelledRootsCache, PendingDelivery};
@@ -64,7 +64,7 @@ use super::pending_delivery::{CancelledRootsCache, PendingDelivery};
 /// );
 ///
 /// // 2. Initialize stream (typically from persisted progress)
-/// engine.init_stream_from_progress_or_latest().await?;
+/// engine.init_stream_from_progress_or_initial_position().await?;
 ///
 /// // 3. Poll messages (dispatcher loop)
 /// if let Some(msg) = engine.poll_next().await? {
@@ -139,6 +139,9 @@ pub(crate) struct SubscriptionEngine {
 
     /// Checkpoints restored from metadata storage on stream initialization, keyed by offset.
     pub(crate) restored_checkpoints: HashMap<u64, String>,
+
+    /// Where to start when the subscription has no saved position (a new subscription).
+    pub(crate) initial_position: InitialPosition,
 }
 
 impl SubscriptionEngine {
@@ -167,7 +170,14 @@ impl SubscriptionEngine {
             max_unacked_messages: 10,
             cancelled_roots: Arc::new(CancelledRootsCache::new()),
             restored_checkpoints: HashMap::new(),
+            initial_position: InitialPosition::Latest,
         }
+    }
+
+    /// Where to start if the subscription has no saved position yet.
+    pub(crate) fn with_initial_position(mut self, initial_position: InitialPosition) -> Self {
+        self.initial_position = initial_position;
+        self
     }
 
     pub(crate) fn with_cancelled_roots(
@@ -252,20 +262,23 @@ impl SubscriptionEngine {
         s
     }
 
-    /// Initialize the message stream from **persisted cursor** or latest if none exists.
+    /// Initialize the message stream from the **persisted cursor**, or from the
+    /// subscription's initial position if none exists.
     ///
     /// This is the standard initialization for durable subscriptions:
     /// 1. Check metadata for persisted cursor (last acked offset)
     /// 2. If found, create stream starting at `cursor + 1`
-    /// 3. If not found, start at the WAL head: save it as the start position and read
-    ///    from that offset (never from the live channel, which drops messages on lag)
+    /// 3. If not found, it is a new subscription: start at the WAL head (`Latest`) or at
+    ///    the oldest retained offset (`Earliest`, danube#263). Save that as the start
+    ///    position and read from that offset (never from the live channel, which drops
+    ///    messages on lag)
     ///
     /// Ensures subscriptions survive broker restarts without message loss.
     ///
     /// # Returns
     ///
     /// `Ok(())` on successful stream creation, `Err` if TopicStore or metadata access fails.
-    pub(crate) async fn init_stream_from_progress_or_latest(&mut self) -> Result<()> {
+    pub(crate) async fn init_stream_from_progress_or_initial_position(&mut self) -> Result<()> {
         self.load_restored_checkpoints().await;
         if let (Some(topic), Some(res)) =
             (self.topic_name.as_deref(), self.progress_resources.as_ref())
@@ -283,15 +296,19 @@ impl SubscriptionEngine {
                 return Ok(());
             }
         }
-        // New subscription: start at the WAL head and persist that position right
-        // away. Otherwise a restart before the first flushed ack would find no
-        // cursor and start at the new head, skipping everything produced meanwhile.
-        let head = self.topic_store.current_offset();
+        // New subscription: start at the WAL head, or at the oldest retained offset, and
+        // persist that position right away. Otherwise a restart before the first flushed
+        // ack would find no cursor and start at the new head, skipping everything
+        // produced meanwhile.
+        let start = match self.initial_position {
+            InitialPosition::Latest => self.topic_store.current_offset(),
+            InitialPosition::Earliest => self.topic_store.earliest_offset().await?,
+        };
         if let (Some(topic), Some(res)) =
             (self.topic_name.as_deref(), self.progress_resources.as_ref())
         {
             if let Err(e) = res
-                .set_subscription_start(&self._subscription_name, topic, head)
+                .set_subscription_start(&self._subscription_name, topic, start)
                 .await
             {
                 tracing::warn!(
@@ -307,10 +324,10 @@ impl SubscriptionEngine {
         // (danube-messaging/danube#255).
         let stream = self
             .topic_store
-            .create_reader(StartPosition::Offset(head))
+            .create_reader(StartPosition::Offset(start))
             .await?;
         self.stream = Some(stream);
-        self.start_offset = Some(head);
+        self.start_offset = Some(start);
         Ok(())
     }
 

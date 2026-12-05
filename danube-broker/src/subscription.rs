@@ -117,6 +117,28 @@ pub(crate) struct Subscription {
 
 // ConsumerInfo removed - Consumer now contains all necessary state via ConsumerSession
 
+/// Where a new subscription starts reading (danube-messaging/danube#263). Used only
+/// when the subscription has no saved position yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum InitialPosition {
+    /// The head: only messages published from now on.
+    #[default]
+    Latest,
+    /// The oldest offset the topic still retains, across every storage tier.
+    Earliest,
+}
+
+impl InitialPosition {
+    /// From `ConsumerRequest.initial_position`; `None` for a value this broker does not know.
+    pub(crate) fn from_proto(value: i32) -> Option<Self> {
+        use danube_core::proto::consumer_request::InitialPosition as Proto;
+        match Proto::try_from(value).ok()? {
+            Proto::Latest => Some(Self::Latest),
+            Proto::Earliest => Some(Self::Earliest),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SubscriptionOptions {
     pub(crate) subscription_name: String,
@@ -127,6 +149,9 @@ pub(crate) struct SubscriptionOptions {
     /// Empty = accept all keys from hash ring assignment.
     #[serde(default)]
     pub(crate) key_filters: Vec<String>,
+    /// Where the subscription starts if it is new; ignored once it has a position.
+    #[serde(default)]
+    pub(crate) initial_position: InitialPosition,
 }
 
 impl Subscription {
@@ -290,6 +315,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
+                        engine = engine.with_initial_position(options.initial_position);
                         let dispatcher = Dispatcher::reliable_exclusive(engine, replicator.clone());
                         dispatcher.ready().await;
                         dispatcher
@@ -313,6 +339,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
+                        engine = engine.with_initial_position(options.initial_position);
                         let dispatcher = Dispatcher::reliable_shared(engine, replicator.clone());
                         dispatcher.ready().await;
                         dispatcher
@@ -336,6 +363,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
+                        engine = engine.with_initial_position(options.initial_position);
                         let dispatcher = Dispatcher::reliable_exclusive(engine, replicator.clone());
                         // Wait for the start offset, like the other types: a message
                         // published right after subscribe must not be skipped (#261).
@@ -361,6 +389,7 @@ impl Subscription {
                         if let Some(ref c) = cancelled_roots {
                             engine = engine.with_cancelled_roots(Arc::clone(c));
                         }
+                        engine = engine.with_initial_position(options.initial_position);
                         let dispatcher =
                             Dispatcher::reliable_key_shared(engine, replicator.clone());
                         dispatcher.ready().await;

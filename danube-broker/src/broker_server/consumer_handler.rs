@@ -1,6 +1,7 @@
 use crate::broker_server::DanubeServerImpl;
+use crate::dispatcher::DispatchStrategy;
 use crate::message::{AckMessage, NackMessage};
-use crate::subscription::SubscriptionOptions;
+use crate::subscription::{InitialPosition, SubscriptionOptions};
 use danube_core::proto::{
     consumer_service_server::ConsumerService, AckRequest, AckResponse, CancelTaskTreeRequest,
     CancelTaskTreeResponse, CloseConsumerRequest, CloseConsumerResponse, ConsumerRequest,
@@ -46,6 +47,14 @@ impl ConsumerService for DanubeServerImpl {
             "received consumer creation request"
         );
 
+        let initial_position =
+            InitialPosition::from_proto(req.initial_position).ok_or_else(|| {
+                Status::invalid_argument(format!(
+                    "unknown initial_position {}: use Latest or Earliest",
+                    req.initial_position
+                ))
+            })?;
+
         // TODO! check if the subscription is authorized to consume from the topic (isTopicOperationAllowed)
 
         let service = self.service.as_ref();
@@ -57,6 +66,23 @@ impl ConsumerService for DanubeServerImpl {
                 debug!(topic = %req.topic_name, error = %status.message(), "topic request failed");
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"subscribe", "result"=>"error").increment(1);
                 return Err(status);
+            }
+        }
+
+        // A non-reliable topic keeps no history: refuse Earliest instead of silently
+        // starting at the tail (danube#263). Checked here, not in `Topic::subscribe`,
+        // whose errors all become `PermissionDenied`. Clients do not retry
+        // `FailedPrecondition`, so the caller gets this error at once.
+        if initial_position == InitialPosition::Earliest {
+            if let Some(topic) = service.topic_registry.get_topic(&req.topic_name) {
+                if !matches!(topic.dispatch_strategy, DispatchStrategy::Reliable) {
+                    counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"subscribe", "result"=>"error").increment(1);
+                    return Err(Status::failed_precondition(format!(
+                        "topic {} is non-reliable and keeps no history: initial position \
+                         Earliest needs a reliable topic",
+                        &req.topic_name
+                    )));
+                }
             }
         }
 
@@ -125,6 +151,7 @@ impl ConsumerService for DanubeServerImpl {
             consumer_id: None,
             consumer_name: req.consumer_name.clone(),
             key_filters: req.key_filters,
+            initial_position,
         };
 
         let sub_name = subscription_options.subscription_name.clone();
