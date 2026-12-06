@@ -1,76 +1,44 @@
-## Unreleased
+<!-- v0.19.0 START -->
+## v0.19.0 - 2026-12-06
 
-### 🤖 MCP upgraded to `rmcp 3.12` and the `2026-07-28` specification
+**Stateless MCP `2026-07-28`, earliest subscription start, delivery attempt counts, and cleaner consumer fail-over and topic deletion.**
 
-* **Stateless discovery and HTTP.** `danube mcp` and the `/mcp` HTTP endpoint now run on `rmcp 3.12` with the `2026-07-28` stateless MCP standard (`server/discover` and per-request protocol metadata). The HTTP `/mcp` route uses `NeverSessionManager` with `legacy_session_mode` disabled and returns direct JSON responses, so `/mcp` no longer relies on in-memory sessions.
-* **Server identity and tool annotations.** `DanubeMcpServer` now advertises `name: "danube"` with server usage instructions and MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 71 tools so MCP hosts can distinguish read-only inspections from destructive operations.
-* **Modular tool routing.** `danube-admin/src/mcp/server/` splits the 71 tools into per-domain `#[tool_router]` modules (`cluster`, `topics`, `schemas`, `security`, `diagnostics`, `logs`, `metrics`).
+### 🤖 Stateless MCP `2026-07-28` (`rmcp 3.12`)
 
-### 🐛 Fixes found by the pre-0.19 agent benchmark
+* **Stateless discovery and sessionless HTTP `/mcp`.** `danube mcp` now implements MCP `2026-07-28` (`server/discover`), returning direct JSON over `/mcp` with no in-memory session state.
+* **Server identity and tool annotations.** Advertises `name: "danube"`, usage instructions, and `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`) on all 71 tools.
 
-* **`--auth auto-tls` no longer panics at startup.** Raft's mTLS client started before the `rustls` crypto provider was installed, and logged `Could not automatically determine the process-level CryptoProvider`. A multi-node cluster could fail to connect its Raft peers. The provider is now installed once when the process starts.
-* **`explain_consumer_stall` reports the live backlog.** After a short-lived consumer such as `danube consume --limit 10` drained a subscription, the stall check kept reporting the old backlog until the saved cursor caught up. It now reads the backlog from the subscription's dispatcher, and the cursor is saved as soon as the last consumer leaves.
-* **No off-by-one before the first ack.** A subscription that had not acked anything yet was counted as if offset 0 was acked, so topic lag, cursor snapshots and the stall check reported one message too few.
-* **`topic describe` shows the topic's schema.** A schema set with `configure_topic_schema` (`danube topic schema configure`) was missing from `topic describe` and the MCP `describe_topic`. Both now show the subject, version, type, compatibility, validation policy and payload validation. New optional proto fields `DescribeTopicResponse.validation_policy` (11) and `payload_validation` (12).
-* **Standalone and edge nodes show their broker ID** in `topic describe` and the topic list, instead of an empty value.
-* **Clearer MCP output on a single node.** `health_check` reports `Mode: standalone/edge` instead of `Leader: not_found`, and `analyze_consumer_lag` adds the subscription's status, consumers, backlog and diagnosis, and shows cluster balance as `N/A`. `list_brokers` prints `Role: none` and `Metrics: disabled`, `promote_cluster_node` prints its result once, and the metrics tools summarise Prometheus errors in one line before the built-in telemetry fallback.
-
-### ⏮️ A new subscription can start at the oldest message ([#263](https://github.com/danube-messaging/danube/issues/263))
-
-```rust
-let consumer = client
-    .new_consumer()
-    .with_topic("/default/orders")
-    .with_consumer_name("worker-1")
-    .with_subscription("orders-workers")
-    .with_initial_position(InitialPosition::Earliest)
-    .build()?;
-```
+### ⏮️ Earliest start position for new subscriptions ([#263](https://github.com/danube-messaging/danube/issues/263))
 
 ```bash
 danube consume /default/orders -s orders-workers --initial-position earliest
 ```
 
-* **Read what was published before the first consumer.** A new subscription starts at the end of the topic, so messages published between the topic's creation and the first `subscribe` were never delivered to it. With `InitialPosition::Earliest` (`--initial-position earliest`) a new subscription starts at the oldest message the topic still retains, in every storage tier and on every partition. Pre-creating subscriptions and seeking them with the admin API is no longer needed.
-* **Only when the subscription is created.** An existing subscription keeps its position: a consumer that joins it or reconnects never rewinds it. `Latest` stays the default.
-* **Reliable topics only.** A non-reliable topic keeps no history, so `Earliest` on it fails at once with `FailedPrecondition` instead of silently starting at the end.
-* New proto field `ConsumerRequest.initial_position` (7), `Latest = 0`. Older clients keep starting at the end.
+* **Read history from the oldest retained message.** Use `InitialPosition::Earliest` (`--initial-position earliest`) on reliable topics so new subscriptions receive messages published before they subscribed across all tiers and partitions.
+* **Creation-time only.** Existing subscriptions keep their cursor and `Latest` remains the default; non-reliable topics reject `Earliest` with `FailedPrecondition`.
 
-### 🐛 Deleting a topic on a standalone node removes its messages ([#262](https://github.com/danube-messaging/danube/issues/262))
+### 🔁 Per-message delivery counts ([#264](https://github.com/danube-messaging/danube/issues/264))
 
-```bash
-danube topic delete /default/orders-dlq
-danube topic peek /default/orders-dlq      # now: topic /default/orders-dlq does not exist
-```
+* **Retry visibility on `StreamMessage`.** `delivery_count` reports `1` on first delivery and increments on nacks, ack timeouts, or consumer disconnects (`danube consume -o jsonl` prints it too).
+* **Key-Shared count continuity.** Unacked messages reclaimed from a departing Key-Shared consumer preserve their delivery count against `max_redelivery_count`.
 
-* **Deleted messages are gone.** On `danube up standalone` (and edge nodes), `topic delete` removed the topic from the list but kept its stored messages: `peek` still showed them, and a topic recreated with the same name continued the old offsets with the old messages in front. The delete now closes the topic, disconnects its producers and consumers, and removes its stored messages, also for every partition of a partitioned topic. Cluster mode already did this.
-* **Unknown topics are reported as missing.** `topic describe` answered for any name, deleted or never created, as an empty `NonReliable` topic. `describe`, `peek`, the topic time range, sampling, schema inference, seek and DLQ replay now return "not found" for a topic that does not exist, and no longer create empty storage for it.
-* **No producer or consumer on a topic being deleted.** In cluster mode a producer that connected right after `topic delete` returned could attach to the topic before its broker unloaded it, and its messages, reported as sent, were deleted with the topic. Until the delete finishes, producers and consumers now get `Unavailable`, which clients retry, so a producer recreates the topic cleanly a moment later.
-* **Topics that share a name prefix stay separate.** Partitions were found by name prefix, so `/default/orders` matched `/default/orders-v2-part-0` and `/default/orders-dlq`. Deleting a missing `/default/orders` deleted `/default/orders-v2`'s partitions, and creating `/default/orders` was refused while `/default/orders-dlq` existed. Only `<topic>-part-<number>` names are partitions of `<topic>` now. A single partition still can not be deleted, only the whole topic.
+### 🛠️ Reliability, cleanup & diagnostics fixes
 
-### 🔁 Consumers see how many times a message was delivered ([#264](https://github.com/danube-messaging/danube/issues/264))
+* **Clean fail-over hand-over and immediate close ([#261](https://github.com/danube-messaging/danube/issues/261)).** Connected standbys take over immediately when an active fail-over consumer disconnects, `Consumer::close()` (`CloseConsumer` RPC) ends waits on `--limit`/SIGTERM, gone consumers expire after 30s, and Key-Shared/Shared consumers no longer drop unacked messages on leave.
+* **Complete standalone delete & strict topic lookups ([#262](https://github.com/danube-messaging/danube/issues/262)).** Deleting a topic on standalone/edge nodes now removes stored WAL/segment data across all partitions, admin reads return not found for missing topics, and partition lookup no longer collides on shared name prefixes.
+* **TLS startup & live backlog accuracy ([#270](https://github.com/danube-messaging/danube/pull/270)).** Fixed the `--auth auto-tls` startup panic in Raft mTLS, fixed `explain_consumer_stall` / `analyze_consumer_lag` showing stale backlog after short-lived consumers exit, and surfaced schema config in `topic describe` / MCP `describe_topic`.
 
-```rust
-if msg.delivery_count > 1 {
-    // a retry: resume from the checkpoint, check for a duplicate, log "attempt 3"
-}
-```
-
-* **New `delivery_count` on `StreamMessage`.** 1 on the first delivery, 2 on the first redelivery, and so on: after a nack, an ack timeout, or a consumer that left without acking. The broker keeps one count per message and subscription, so it survives a consumer restart and is the same for every consumer of a Shared subscription. `danube consume -o jsonl` prints it.
-* **Best effort.** Read it as "at least this many attempts". The count lives in broker memory, so it starts again at 1 after a broker restart or a topic move. A send to a consumer that then disconnected counts as an attempt. Non-reliable topics always report 1, and an older broker reports 0.
-* **Key-Shared keeps the count when a consumer leaves.** A message taken back from a departed Key-Shared consumer started over at attempt 1, so a failing message could get more tries than `max_redelivery_count`. It now continues its count.
-* New optional proto field `StreamMessage.delivery_count` (11). Older clients ignore it. The stored message format does not change.
-
-### 🐛 Fail-over and exclusive subscriptions no longer get stuck on a consumer that left ([#261](https://github.com/danube-messaging/danube/issues/261))
-
-* **Fail-over hands over.** When the active consumer of a fail-over subscription disconnects or closes, a connected standby now takes over and receives the unacked messages again, in order. Previously the first consumer stayed active for good and the standby received nothing.
-* **No skipped first message.** A fail-over subscription now waits for its start position before `subscribe` returns, like the other types, so a message published right after subscribing is no longer skipped.
-* **Consumers that are gone expire.** A consumer with no open stream and no health check for 30s is removed from its subscription. The subscription and its saved position stay. Exclusive subscriptions then accept a new consumer name, and dead consumers no longer count against consumer limits or in `danube_subscription_active_consumers` and `danube_topic_active_consumers`.
-* **Closing a consumer is immediate.** `Consumer::close()` in `danube-client` now tells the broker (new `CloseConsumer` RPC), so the hand-over happens at once instead of after 30s. `danube consume` closes its consumer on `--limit`, Ctrl-C and SIGTERM. Older clients still work and are removed by the 30s expiry.
-* **No duplicate deliveries from standby churn.** A fail-over standby connecting or disconnecting no longer makes the active consumer receive its in-flight messages again. When a Shared consumer is removed, its unacked messages go to the other consumers right away instead of after the ack timeout.
-* **Key-Shared no longer loses unacked messages of a consumer that leaves.** When a Key-Shared consumer closed, expired, or was dropped from the ring after about 3s without a connection, its unacked messages were counted as acked and never delivered again. They now go to the remaining consumers, in key order, or wait for the next consumer when none is left.
-* **Key-Shared keeps per-key order after a blocked message.** A message held back because its consumer had no open stream yet could be overtaken by a later message with the same key. It now goes out first.
-* **Client health checks survive a failed check.** A single failed health check no longer stops a client's health checks for good.
+### What's Changed
+* prepare release v0.19.0 by @danrusei in 764a2ad
+* Fix issues found by the pre-0.19 agent benchmark (#270) by @danrusei in 185b460
+* improved agent_bench tests and reports by @danrusei in c628a9b
+* Feat/upgrade rmcp 3 12 (#269) by @danrusei in ecfdb7a
+* Feat/263 initial position (#268) by @danrusei in 33460af
+* Fix/262 standalone topic delete (#267) by @danrusei in aaf350a
+* Feat/264 delivery count (#266) by @danrusei in 29a0aa3
+* Fix/261 failover stale consumers (#265) by @danrusei in 3e71e16
+* docs: make releasing and testing guides more agent-friendly by @danrusei in 1e73ede
+<!-- v0.19.0 END -->
 
 <!-- v0.18.0 START -->
 ## v0.18.0 - 2026-12-02
