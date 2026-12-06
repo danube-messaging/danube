@@ -5,6 +5,8 @@
 //! - Verifying Danube server identity, instructions, and capabilities
 //! - Verifying tools (including annotations), prompts, and resources are advertised and readable
 //! - Running an end-to-end tool invocation and error-handling check
+//! - Keeping older clients working: the `initialize` handshake of `2025-06-18` and
+//!   `2025-11-25`, which most MCP hosts still use
 //!
 //! This is NOT exhaustive testing - just enough to catch protocol-level breakage.
 
@@ -90,6 +92,28 @@ impl McpClient {
             params = json!({ "_meta": Self::request_meta() });
         }
 
+        self.send_request(method, params)
+    }
+
+    /// Send a request without per-request `_meta`, as a client that negotiated an
+    /// older version with `initialize` does.
+    fn legacy_request(&mut self, method: &str, params: Value) -> Value {
+        self.send_request(method, params)
+    }
+
+    /// Send a notification (no response is expected).
+    fn notify(&mut self, method: &str) {
+        self.write_line(&json!({ "jsonrpc": "2.0", "method": method }));
+    }
+
+    fn write_line(&mut self, message: &Value) {
+        let stdin = self.process.stdin.as_mut().expect("stdin not captured");
+        writeln!(stdin, "{}", serde_json::to_string(message).unwrap())
+            .expect("Failed to write to stdin");
+        stdin.flush().expect("Failed to flush stdin");
+    }
+
+    fn send_request(&mut self, method: &str, params: Value) -> Value {
         self.request_id += 1;
         let request = json!({
             "jsonrpc": "2.0",
@@ -97,12 +121,7 @@ impl McpClient {
             "method": method,
             "params": params
         });
-
-        let request_str = serde_json::to_string(&request).unwrap();
-        let stdin = self.process.stdin.as_mut().expect("stdin not captured");
-
-        writeln!(stdin, "{}", request_str).expect("Failed to write to stdin");
-        stdin.flush().expect("Failed to flush stdin");
+        self.write_line(&request);
 
         // Read response from stdout - read until we get valid JSON
         let stdout = self.process.stdout.as_mut().expect("stdout not captured");
@@ -185,6 +204,57 @@ impl Drop for McpClient {
         let _ = self.process.kill();
         let _ = self.process.wait();
     }
+}
+
+/// Older clients still connect: `initialize` with a pre-`2026-07-28` version, the
+/// `initialized` notification, then ordinary requests without per-request `_meta`.
+#[test]
+fn mcp_legacy_initialize_handshake_still_works() {
+    for version in ["2025-06-18", "2025-11-25"] {
+        let mut client = McpClient::spawn();
+
+        let response = client.legacy_request(
+            "initialize",
+            json!({
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": { "name": "mcp-smoke-legacy", "version": "1.0.0" }
+            }),
+        );
+        let result = response
+            .get("result")
+            .unwrap_or_else(|| panic!("{version}: initialize failed: {response}"));
+        assert_eq!(
+            result["protocolVersion"], version,
+            "{version}: negotiated version"
+        );
+        assert_eq!(result["serverInfo"]["name"], "danube");
+        assert!(result["capabilities"]["tools"].is_object());
+        client.notify("notifications/initialized");
+
+        let tools = client.legacy_request("tools/list", json!({}));
+        let tools = tools["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{version}: tools/list failed: {tools}"));
+        assert_eq!(tools.len(), 71, "{version}: tool count");
+        assert!(
+            tools.iter().all(|t| t["annotations"].is_object()),
+            "{version}: every tool carries annotations"
+        );
+
+        let call = client.legacy_request(
+            "tools/call",
+            json!({ "name": "list_brokers", "arguments": {} }),
+        );
+        assert_eq!(
+            call["result"]["isError"], false,
+            "{version}: list_brokers failed: {call}"
+        );
+        assert!(call["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("broker")));
+    }
+    println!("✅ Older clients (initialize handshake) still work");
 }
 
 #[test]

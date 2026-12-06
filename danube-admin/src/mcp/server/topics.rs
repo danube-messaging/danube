@@ -291,7 +291,7 @@ impl DanubeMcpServer {
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,
-        idempotent_hint = false,
+        idempotent_hint = true,
         open_world_hint = false
     ))]
     async fn seek_subscription(
@@ -305,7 +305,7 @@ impl DanubeMcpServer {
     /// Replay messages from a dead-letter topic back to its source topic (requires confirm_destructive=true).
     #[tool(annotations(
         read_only_hint = false,
-        destructive_hint = false,
+        destructive_hint = true,
         idempotent_hint = false,
         open_world_hint = false
     ))]

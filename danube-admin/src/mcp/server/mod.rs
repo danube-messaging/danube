@@ -204,6 +204,58 @@ mod tests {
         assert_eq!(configure_schema_ann.idempotent_hint, Some(true));
     }
 
+    /// A tool that can ask for `confirm_destructive=true` must say so in its hints:
+    /// hosts use `destructiveHint` to decide when to ask the user. Hints describe the
+    /// tool, not one call, so a guard on any argument path (`prune`, `dry_run=false`)
+    /// makes the tool destructive.
+    #[test]
+    fn tools_that_require_confirmation_are_annotated_destructive() {
+        let sources = [
+            include_str!("../tools/cluster.rs"),
+            include_str!("../tools/topics.rs"),
+            include_str!("../tools/schemas.rs"),
+            include_str!("../tools/security.rs"),
+        ];
+        let mut guarded = Vec::new();
+        for src in sources {
+            for (i, _) in src.match_indices("require_destructive_confirmation(") {
+                let call = &src[i..src[i..].find(')').map_or(src.len(), |e| i + e)];
+                // the label may carry a note: "apply_desired_state (prune=true)"
+                if let Some(name) = call
+                    .split('"')
+                    .nth(1)
+                    .and_then(|label| label.split_whitespace().next())
+                {
+                    guarded.push(name.to_string());
+                }
+            }
+        }
+        assert!(
+            guarded.len() >= 10,
+            "guard scan found too few tools: {guarded:?}"
+        );
+
+        let router = combined_router();
+        for name in &guarded {
+            let tool = router
+                .get(name)
+                .unwrap_or_else(|| panic!("guarded tool {name} is not registered"));
+            let ann = tool.annotations.as_ref().expect("annotations");
+            assert_eq!(
+                ann.destructive_hint,
+                Some(true),
+                "{name} requires confirm_destructive but is not annotated destructive"
+            );
+            assert_eq!(ann.read_only_hint, Some(false), "{name}");
+        }
+
+        // Moving topics between brokers: both tools are destructive, not just one.
+        for name in ["trigger_rebalance", "unload_broker"] {
+            let ann = router.get(name).unwrap().annotations.clone().unwrap();
+            assert_eq!(ann.destructive_hint, Some(true), "{name}");
+        }
+    }
+
     #[tokio::test]
     async fn server_config_exposes_danube_identity_capabilities_and_instructions() {
         let client = crate::core::AdminGrpcClient::connect_lazy("http://127.0.0.1:6650");

@@ -76,7 +76,7 @@ impl DanubeMcpServer {
     /// or before maintenance windows.
     #[tool(annotations(
         read_only_hint = false,
-        destructive_hint = false,
+        destructive_hint = true,
         idempotent_hint = false,
         open_world_hint = false
     ))]
@@ -269,7 +269,7 @@ impl DanubeMcpServer {
     /// activate_broker to allow topic assignment.
     #[tool(annotations(
         read_only_hint = false,
-        destructive_hint = false,
+        destructive_hint = true,
         idempotent_hint = true,
         open_world_hint = false
     ))]
@@ -326,7 +326,7 @@ impl DanubeMcpServer {
     /// prune only with prune=true).
     #[tool(annotations(
         read_only_hint = false,
-        destructive_hint = false,
+        destructive_hint = true,
         idempotent_hint = true,
         open_world_hint = false
     ))]
