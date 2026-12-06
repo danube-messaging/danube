@@ -4,8 +4,7 @@
 //! for redistributing topics with dry-run validation.
 
 use rmcp::model::{
-    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage,
-    PromptMessageRole,
+    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage, Role,
 };
 
 /// Get cluster operational prompt definitions
@@ -34,7 +33,7 @@ pub fn get_prompt(params: &GetPromptRequestParams) -> Option<GetPromptResult> {
 
             Some(
                 GetPromptResult::new(vec![PromptMessage::new_text(
-                    PromptMessageRole::User,
+                    Role::User,
                     build_rebalance_prompt(max_moves),
                 )])
                 .with_description("Prepare and execute cluster rebalance"),

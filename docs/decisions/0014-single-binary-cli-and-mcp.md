@@ -8,7 +8,7 @@
 - The CLI is one clap 4 derive tree (`danube-broker/src/cli`), grouped Server / Messaging / Resources / Cluster operations / Utilities. Bare `danube` prints an overview and never starts a server. `danube up <mode>` has per-mode required flags.
 - Client commands share `ClientArgs` (`--endpoint`, `--context`, `--token`, `--tls*`), resolved as flag > env > saved context > default (`danube-admin/src/cli/connection.rs`).
 - Port 6650 multiplexes client gRPC, schema registry and admin gRPC unless `--admin-listen` is set.
-- MCP exposes the admin API as tools (about 70, in `danube-admin/src/mcp/server.rs`), plus prompts and a `danube://metrics` resource. Destructive tools require confirmation or default to dry run. Payload access needs `ReadPayload`.
+- MCP exposes the admin API as tools (71 tools across domain modules in `danube-admin/src/mcp/server/`), plus prompts and a `danube://metrics` resource, using `rmcp 3.12` (MCP `2026-07-28` stateless discovery and HTTP via `NeverSessionManager`, plus `ToolAnnotations` hints). Destructive tools require confirmation or default to dry run. Payload access needs `ReadPayload`.
 
 ## Why
 

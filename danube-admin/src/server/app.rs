@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
 };
 use rmcp::transport::streamable_http_server::{
-    session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    session::never::NeverSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use tokio::sync::Mutex;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
@@ -170,8 +170,10 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
                 mcp_state.metrics.clone(),
             ))
         },
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        Arc::new(NeverSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_legacy_session_mode(false)
+            .with_json_response(true),
     );
 
     Router::new()
@@ -309,5 +311,116 @@ mod tests {
             "/ui/v1/cluster",
             &headers
         ));
+    }
+
+    #[tokio::test]
+    async fn mcp_http_supports_stateless_2026_07_28_discover_and_tools_list() {
+        use super::{build_router, AppState};
+        use crate::core::AdminGrpcClient;
+        use crate::mcp::McpConfig;
+        use crate::metrics::{MetricsClient, MetricsConfig};
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Mutex;
+        use tower::ServiceExt;
+
+        let state = Arc::new(AppState {
+            client: AdminGrpcClient::connect_lazy("http://127.0.0.1:6650"),
+            ttl: Duration::from_secs(3),
+            metrics: MetricsClient::new(MetricsConfig::default()).unwrap(),
+            mcp_config: McpConfig::minimal("http://127.0.0.1:6650".to_string()),
+            cors_allow_origin: None,
+            auth_token: None,
+            require_auth: false,
+            cluster_page_cache: Mutex::new(None),
+            broker_page_cache: Mutex::new(HashMap::new()),
+            topic_page_cache: Mutex::new(HashMap::new()),
+            topics_cache: Mutex::new(None),
+            namespaces_cache: Mutex::new(None),
+            schemas_cache: Mutex::new(None),
+            schema_detail_cache: Mutex::new(HashMap::new()),
+        });
+        let router = build_router(state);
+
+        let discover_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .header("Mcp-Method", "server/discover")
+                    .body(Body::from(discover_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("mcp-session-id").is_none());
+
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let result = &json["result"];
+        assert_eq!(result["resultType"], "complete");
+        assert!(result["supportedVersions"]
+            .as_array()
+            .is_some_and(|v| v.iter().any(|s| s == "2026-07-28")));
+        assert_eq!(
+            result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "danube"
+        );
+        assert!(result["capabilities"]["tools"].is_object());
+        assert!(result["capabilities"]["prompts"].is_object());
+        assert!(result["capabilities"]["resources"].is_object());
+
+        let tools_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
+        });
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header(header::HOST, "localhost")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::ACCEPT, "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2026-07-28")
+                    .header("Mcp-Method", "tools/list")
+                    .body(Body::from(tools_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(resp.headers().get("mcp-session-id").is_none());
+
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 71);
     }
 }

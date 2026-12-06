@@ -22,11 +22,7 @@ pub fn list_prompts() -> ListPromptsResult {
     prompts.extend(schema_operations::prompts());
     prompts.extend(security_operations::prompts());
 
-    ListPromptsResult {
-        prompts,
-        next_cursor: None,
-        meta: None,
-    }
+    ListPromptsResult::with_all_items(prompts)
 }
 
 /// Get a specific prompt by name, routing to the appropriate submodule

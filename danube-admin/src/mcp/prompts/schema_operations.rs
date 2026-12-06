@@ -5,8 +5,7 @@
 //! distinction between subject-level compatibility and topic-level enforcement.
 
 use rmcp::model::{
-    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage,
-    PromptMessageRole,
+    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage, Role,
 };
 
 /// Get schema operational prompt definitions
@@ -42,7 +41,7 @@ pub fn get_prompt(params: &GetPromptRequestParams) -> Option<GetPromptResult> {
 
             Some(
                 GetPromptResult::new(vec![PromptMessage::new_text(
-                    PromptMessageRole::User,
+                    Role::User,
                     build_schema_evolution_prompt(subject, schema_type),
                 )])
                 .with_description(format!("Manage schema evolution for {}", subject)),

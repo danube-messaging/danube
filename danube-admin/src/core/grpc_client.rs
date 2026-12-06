@@ -78,6 +78,23 @@ impl AdminGrpcClient {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn connect_lazy(endpoint: &str) -> Self {
+        let config = GrpcClientConfig {
+            endpoint: endpoint.to_string(),
+            ..Default::default()
+        };
+        let channel = Endpoint::from_shared(endpoint.to_string())
+            .expect("valid test endpoint")
+            .connect_lazy();
+        Self {
+            channel,
+            timeout: Duration::from_millis(config.request_timeout_ms),
+            token: None,
+            config,
+        }
+    }
+
     pub fn token(&self) -> Option<String> {
         self.token.clone()
     }
