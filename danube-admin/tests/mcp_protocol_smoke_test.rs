@@ -1,9 +1,10 @@
 //! MCP Protocol Smoke Test
 //!
-//! Ensures the MCP server is functional at the protocol level by:
-//! - Testing server initialization
-//! - Verifying tools, prompts, and resources are advertised
-//! - Running one end-to-end tool invocation
+//! Ensures the MCP server is functional at the MCP 2026-07-28 protocol level by:
+//! - Testing stateless `server/discover` and per-request `_meta` lifecycle
+//! - Verifying Danube server identity, instructions, and capabilities
+//! - Verifying tools (including annotations), prompts, and resources are advertised and readable
+//! - Running an end-to-end tool invocation and error-handling check
 //!
 //! This is NOT exhaustive testing - just enough to catch protocol-level breakage.
 
@@ -11,6 +12,8 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
+
+const PROTOCOL_VERSION: &str = "2026-07-28";
 
 /// Helper struct to manage MCP server process and communicate via stdio
 struct McpClient {
@@ -50,8 +53,8 @@ impl McpClient {
         });
 
         let process = cmd
-            .env("DANUBE_ENDPOINT", endpoint)
-            .env("DANUBE_BROKER_ENDPOINT", "http://127.0.0.1:6650")
+            .env("DANUBE_ENDPOINT", &endpoint)
+            .env("DANUBE_BROKER_ENDPOINT", &endpoint)
             .env("RUST_LOG", "error") // Reduce noise in test output
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -68,8 +71,25 @@ impl McpClient {
         }
     }
 
-    /// Send JSON-RPC request and read response
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    fn request_meta() -> Value {
+        json!({
+            "io.modelcontextprotocol/protocolVersion": PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientInfo": {
+                "name": "mcp-smoke-test",
+                "version": "1.0.0"
+            },
+            "io.modelcontextprotocol/clientCapabilities": {}
+        })
+    }
+
+    /// Send a 2026-07-28 JSON-RPC request with inline `_meta` and read the response
+    fn request(&mut self, method: &str, mut params: Value) -> Value {
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("_meta".to_string(), Self::request_meta());
+        } else {
+            params = json!({ "_meta": Self::request_meta() });
+        }
+
         self.request_id += 1;
         let request = json!({
             "jsonrpc": "2.0",
@@ -118,46 +138,9 @@ impl McpClient {
         panic!("Failed to read valid JSON-RPC response after 10 attempts")
     }
 
-    /// Initialize the MCP server
-    fn initialize(&mut self) -> Value {
-        let response = self.request(
-            "initialize",
-            json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "roots": {
-                        "listChanged": false
-                    }
-                },
-                "clientInfo": {
-                    "name": "mcp-smoke-test",
-                    "version": "1.0.0"
-                }
-            }),
-        );
-
-        // Send initialized notification (required by MCP protocol)
-        self.send_notification("notifications/initialized", json!({}));
-
-        response
-    }
-
-    /// Send a notification (no response expected)
-    fn send_notification(&mut self, method: &str, params: Value) {
-        let notification = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params
-        });
-
-        let notification_str = serde_json::to_string(&notification).unwrap();
-        let stdin = self.process.stdin.as_mut().expect("stdin not captured");
-
-        writeln!(stdin, "{}", notification_str).expect("Failed to write notification");
-        stdin.flush().expect("Failed to flush stdin");
-
-        // Give server a moment to process notification
-        std::thread::sleep(Duration::from_millis(100));
+    /// Discover server capabilities and supported protocol versions (stateless 2026-07-28)
+    fn discover(&mut self) -> Value {
+        self.request("server/discover", json!({}))
     }
 
     /// List available tools
@@ -170,9 +153,19 @@ impl McpClient {
         self.request("prompts/list", json!({}))
     }
 
+    /// Get a prompt by name
+    fn get_prompt(&mut self, name: &str) -> Value {
+        self.request("prompts/get", json!({ "name": name }))
+    }
+
     /// List available resources
     fn list_resources(&mut self) -> Value {
         self.request("resources/list", json!({}))
+    }
+
+    /// Read a resource by URI
+    fn read_resource(&mut self, uri: &str) -> Value {
+        self.request("resources/read", json!({ "uri": uri }))
     }
 
     /// Call a tool
@@ -195,30 +188,37 @@ impl Drop for McpClient {
 }
 
 #[test]
-fn mcp_server_initialization_and_capabilities() {
+fn mcp_server_discovery_and_capabilities() {
     let mut client = McpClient::spawn();
 
-    // Test initialization
-    let response = client.initialize();
+    let response = client.discover();
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in server/discover response: {response}"));
 
-    // Verify response structure
+    assert_eq!(result["resultType"], "complete");
+
+    let supported = result["supportedVersions"]
+        .as_array()
+        .expect("supportedVersions should be an array");
     assert!(
-        response.get("result").is_some(),
-        "Missing result in initialize response"
+        supported.iter().any(|v| v == PROTOCOL_VERSION),
+        "Expected {PROTOCOL_VERSION} in supportedVersions: {supported:?}"
     );
-    let result = &response["result"];
 
-    // Verify server info
-    assert!(result.get("serverInfo").is_some(), "Missing serverInfo");
-    let server_info = &result["serverInfo"];
-    // Server name comes from rmcp library, just verify it exists
-    assert!(server_info.get("name").is_some(), "Missing server name");
+    let server_info = &result["_meta"]["io.modelcontextprotocol/serverInfo"];
+    assert_eq!(server_info["name"], "danube");
+    assert_eq!(server_info["version"], env!("CARGO_PKG_VERSION"));
+    assert!(
+        result["instructions"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "Missing server instructions"
+    );
 
-    // Verify capabilities
-    assert!(result.get("capabilities").is_some(), "Missing capabilities");
-    let capabilities = &result["capabilities"];
-
-    // Verify tools, prompts, and resources are advertised
+    let capabilities = result
+        .get("capabilities")
+        .expect("Missing capabilities in server/discover response");
     assert!(
         capabilities.get("tools").is_some(),
         "Tools capability not advertised"
@@ -232,35 +232,30 @@ fn mcp_server_initialization_and_capabilities() {
         "Resources capability not advertised"
     );
 
-    println!("✅ Server initialized successfully with all capabilities");
+    println!("✅ Server discovered successfully via 2026-07-28 with all capabilities");
 }
 
 #[test]
 fn mcp_tools_discovery() {
     let mut client = McpClient::spawn();
-    client.initialize();
+    client.discover();
 
-    // List tools
     let response = client.list_tools();
-    assert!(
-        response.get("result").is_some(),
-        "Missing result in list_tools response"
-    );
-
-    let result = &response["result"];
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in tools/list response: {response}"));
     let tools = result["tools"]
         .as_array()
         .expect("tools should be an array");
 
-    // Verify we have a substantial number of tools (at least 20)
-    assert!(
-        tools.len() >= 20,
-        "Expected at least 20 tools, found {}. Full list: {:?}",
+    assert_eq!(
+        tools.len(),
+        71,
+        "Expected 71 tools, found {}. Full list: {:?}",
         tools.len(),
         tools.iter().map(|t| t["name"].as_str()).collect::<Vec<_>>()
     );
 
-    // Verify each tool has required fields
     for tool in tools {
         assert!(tool.get("name").is_some(), "Tool missing name: {:?}", tool);
         assert!(
@@ -273,35 +268,58 @@ fn mcp_tools_discovery() {
             "Tool missing inputSchema: {:?}",
             tool
         );
+        assert!(
+            tool.get("annotations").is_some(),
+            "Tool missing annotations: {:?}",
+            tool
+        );
     }
 
-    println!("✅ Discovered {} tools", tools.len());
+    let find_tool = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t["name"].as_str() == Some(name))
+            .unwrap_or_else(|| panic!("Tool '{name}' not found"))
+    };
+
+    assert_eq!(
+        find_tool("list_brokers")["annotations"]["readOnlyHint"],
+        true
+    );
+    assert_eq!(
+        find_tool("list_brokers")["annotations"]["destructiveHint"],
+        false
+    );
+    assert_eq!(
+        find_tool("delete_topic")["annotations"]["readOnlyHint"],
+        false
+    );
+    assert_eq!(
+        find_tool("delete_topic")["annotations"]["destructiveHint"],
+        true
+    );
+
+    println!("✅ Discovered {} tools with annotations", tools.len());
 }
 
 #[test]
-fn mcp_prompts_discovery() {
+fn mcp_prompts_discovery_and_read() {
     let mut client = McpClient::spawn();
-    client.initialize();
+    client.discover();
 
-    // List prompts
     let response = client.list_prompts();
-    assert!(
-        response.get("result").is_some(),
-        "Missing result in list_prompts response"
-    );
-
-    let result = &response["result"];
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in prompts/list response: {response}"));
     let prompts = result["prompts"]
         .as_array()
         .expect("prompts should be an array");
 
-    // Verify we have at least some prompts
     assert!(
         !prompts.is_empty(),
         "Expected at least one prompt to be available"
     );
 
-    // Verify each prompt has required fields
     for prompt in prompts {
         assert!(
             prompt.get("name").is_some(),
@@ -315,33 +333,39 @@ fn mcp_prompts_discovery() {
         );
     }
 
-    println!("✅ Discovered {} prompts", prompts.len());
+    let prompt_resp = client.get_prompt("cluster_health_check");
+    let prompt_result = prompt_resp
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in prompts/get response: {prompt_resp}"));
+    assert_eq!(prompt_result["resultType"], "complete");
+    assert!(
+        prompt_result["messages"]
+            .as_array()
+            .is_some_and(|m| !m.is_empty()),
+        "Expected messages in prompt result"
+    );
+
+    println!("✅ Discovered and fetched {} prompts", prompts.len());
 }
 
 #[test]
-fn mcp_resources_discovery() {
+fn mcp_resources_discovery_and_read() {
     let mut client = McpClient::spawn();
-    client.initialize();
+    client.discover();
 
-    // List resources
     let response = client.list_resources();
-    assert!(
-        response.get("result").is_some(),
-        "Missing result in list_resources response"
-    );
-
-    let result = &response["result"];
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in resources/list response: {response}"));
     let resources = result["resources"]
         .as_array()
         .expect("resources should be an array");
 
-    // Verify we have at least some resources
     assert!(
         !resources.is_empty(),
         "Expected at least one resource to be available"
     );
 
-    // Verify each resource has required fields
     for resource in resources {
         assert!(
             resource.get("uri").is_some(),
@@ -355,35 +379,38 @@ fn mcp_resources_discovery() {
         );
     }
 
-    println!("✅ Discovered {} resources", resources.len());
+    let read_resp = client.read_resource("danube://metrics");
+    let read_result = read_resp
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in resources/read response: {read_resp}"));
+    assert_eq!(read_result["resultType"], "complete");
+    assert!(
+        read_result["contents"]
+            .as_array()
+            .is_some_and(|c| !c.is_empty()),
+        "Expected contents in resource result"
+    );
+
+    println!("✅ Discovered and read {} resources", resources.len());
 }
 
 #[test]
 fn mcp_tool_invocation_end_to_end() {
     let mut client = McpClient::spawn();
-    client.initialize();
+    client.discover();
 
-    // Call a simple tool that doesn't require complex setup (list_brokers)
     let response = client.call_tool("list_brokers", json!({}));
 
-    // Verify response structure
-    assert!(
-        response.get("result").is_some(),
-        "Missing result in tool call response"
-    );
-    let result = &response["result"];
+    let result = response
+        .get("result")
+        .unwrap_or_else(|| panic!("Missing result in tools/call response: {response}"));
+    assert_eq!(result["resultType"], "complete");
 
-    // Verify content is returned
-    assert!(
-        result.get("content").is_some(),
-        "Missing content in tool response"
-    );
     let content = result["content"]
         .as_array()
         .expect("content should be an array");
     assert!(!content.is_empty(), "Tool returned empty content");
 
-    // Verify content has text type
     let first_content = &content[0];
     assert_eq!(first_content["type"], "text", "Expected text content type");
     assert!(
@@ -401,20 +428,18 @@ fn mcp_tool_invocation_end_to_end() {
 #[test]
 fn mcp_tool_descriptions_from_doc_comments() {
     let mut client = McpClient::spawn();
-    client.initialize();
+    client.discover();
 
-    // List tools and verify specific descriptions are properly extracted from /// comments
     let response = client.list_tools();
     let tools = response["result"]["tools"]
         .as_array()
         .expect("tools should be an array");
 
-    // Helper to find tool by name
     let find_tool = |name: &str| {
         tools
             .iter()
             .find(|t| t["name"].as_str() == Some(name))
-            .expect(&format!("Tool '{}' not found", name))
+            .unwrap_or_else(|| panic!("Tool '{}' not found", name))
     };
 
     // Test 1: Verify list_brokers has comprehensive description
@@ -474,12 +499,10 @@ fn mcp_tool_descriptions_from_doc_comments() {
 #[test]
 fn mcp_error_handling() {
     let mut client = McpClient::spawn();
-    client.initialize();
+    client.discover();
 
-    // Try to call a non-existent tool
     let response = client.call_tool("nonexistent_tool", json!({}));
 
-    // Verify error response
     assert!(
         response.get("error").is_some(),
         "Expected error for non-existent tool, got: {:?}",

@@ -3,43 +3,30 @@
 //! Provides the Prometheus metrics catalog that AI assistants can read
 //! to understand available metrics for custom PromQL queries.
 
-use rmcp::model::{RawResource, ReadResourceResult, Resource, ResourceContents};
+use rmcp::model::{ReadResourceResult, Resource, ResourceContents};
 
 /// URI for the metrics catalog resource
 pub const METRICS_CATALOG_URI: &str = "danube://metrics";
 
 /// Get the metrics resource definition
 pub fn resource() -> Resource {
-    Resource {
-        raw: RawResource {
-            uri: METRICS_CATALOG_URI.to_string(),
-            name: "danube-metrics".to_string(),
-            title: Some("Danube Prometheus Metrics Catalog".to_string()),
-            description: Some(
-                "Complete list of Danube Prometheus metrics with descriptions and labels. \
-                 Use this to construct custom PromQL queries."
-                    .to_string(),
-            ),
-            mime_type: Some("text/plain".to_string()),
-            size: None,
-            icons: None,
-            meta: None,
-        },
-        annotations: None,
-    }
+    Resource::new(METRICS_CATALOG_URI, "danube-metrics")
+        .with_title("Danube Prometheus Metrics Catalog")
+        .with_description(
+            "Complete list of Danube Prometheus metrics with descriptions and labels. \
+             Use this to construct custom PromQL queries.",
+        )
+        .with_mime_type("text/plain")
 }
 
 /// Read the metrics catalog content
 pub fn read(uri: &str) -> Option<ReadResourceResult> {
     if uri == METRICS_CATALOG_URI {
-        Some(ReadResourceResult::new(vec![
-            ResourceContents::TextResourceContents {
-                uri: METRICS_CATALOG_URI.to_string(),
-                mime_type: Some("text/plain".to_string()),
-                text: get_metrics_catalog(),
-                meta: None,
-            },
-        ]))
+        Some(ReadResourceResult::new(vec![ResourceContents::text(
+            get_metrics_catalog(),
+            METRICS_CATALOG_URI,
+        )
+        .with_mime_type("text/plain")]))
     } else {
         None
     }

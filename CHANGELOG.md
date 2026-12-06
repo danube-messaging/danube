@@ -1,5 +1,11 @@
 ## Unreleased
 
+### 🤖 MCP upgraded to `rmcp 3.12` and the `2026-07-28` specification
+
+* **Stateless discovery and HTTP.** `danube mcp` and the `/mcp` HTTP endpoint now run on `rmcp 3.12` with the `2026-07-28` stateless MCP standard (`server/discover` and per-request protocol metadata). The HTTP `/mcp` route uses `NeverSessionManager` with `legacy_session_mode` disabled and returns direct JSON responses, so `/mcp` no longer relies on in-memory sessions.
+* **Server identity and tool annotations.** `DanubeMcpServer` now advertises `name: "danube"` with server usage instructions and MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 71 tools so MCP hosts can distinguish read-only inspections from destructive operations.
+* **Modular tool routing.** `danube-admin/src/mcp/server/` splits the 71 tools into per-domain `#[tool_router]` modules (`cluster`, `topics`, `schemas`, `security`, `diagnostics`, `logs`, `metrics`).
+
 ### ⏮️ A new subscription can start at the oldest message ([#263](https://github.com/danube-messaging/danube/issues/263))
 
 ```rust

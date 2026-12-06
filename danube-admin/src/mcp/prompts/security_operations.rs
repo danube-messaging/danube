@@ -5,8 +5,7 @@
 //! and bindings from scratch. Derived from the securing-a-cluster docs.
 
 use rmcp::model::{
-    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage,
-    PromptMessageRole,
+    GetPromptRequestParams, GetPromptResult, Prompt, PromptArgument, PromptMessage, Role,
 };
 
 /// Get security operational prompt definitions
@@ -36,7 +35,7 @@ pub fn get_prompt(params: &GetPromptRequestParams) -> Option<GetPromptResult> {
 
             Some(
                 GetPromptResult::new(vec![PromptMessage::new_text(
-                    PromptMessageRole::User,
+                    Role::User,
                     build_secure_cluster_prompt(environment),
                 )])
                 .with_description("Secure cluster setup workflow"),

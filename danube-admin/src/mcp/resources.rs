@@ -18,11 +18,7 @@ pub fn list_resources() -> ListResourcesResult {
     // resources.push(config::resource());
     // resources.push(schemas::resource());
 
-    ListResourcesResult {
-        resources,
-        next_cursor: None,
-        meta: None,
-    }
+    ListResourcesResult::with_all_items(resources)
 }
 
 /// Read a specific resource by URI, routing to the appropriate submodule

@@ -19,7 +19,6 @@ pub use server::DanubeMcpServer;
 
 pub async fn run_mcp_server(client: Arc<AdminGrpcClient>, config: McpConfig) -> anyhow::Result<()> {
     use rmcp::ServiceExt;
-    use tokio::io::{stdin, stdout};
 
     tracing::info!("Starting Danube MCP server with stdio transport");
 
@@ -41,8 +40,7 @@ pub async fn run_mcp_server(client: Arc<AdminGrpcClient>, config: McpConfig) -> 
     tracing::info!("Metrics client configured for {}", config.prometheus_url);
 
     let server = DanubeMcpServer::new(client, config, metrics);
-    let transport = (stdin(), stdout());
-    let service = server.serve(transport).await?;
+    let service = server.serve(rmcp::transport::stdio()).await?;
 
     tracing::info!("MCP server running, waiting for requests...");
     service.waiting().await?;

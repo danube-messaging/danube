@@ -4,9 +4,7 @@
 //! multi-step assessment workflow encoding Raft, load-balancing,
 //! and security domain knowledge.
 
-use rmcp::model::{
-    GetPromptRequestParams, GetPromptResult, Prompt, PromptMessage, PromptMessageRole,
-};
+use rmcp::model::{GetPromptRequestParams, GetPromptResult, Prompt, PromptMessage, Role};
 
 /// Get all troubleshooting prompt definitions
 pub fn prompts() -> Vec<Prompt> {
@@ -25,7 +23,7 @@ pub fn get_prompt(params: &GetPromptRequestParams) -> Option<GetPromptResult> {
     match params.name.as_str() {
         "cluster_health_check" => Some(
             GetPromptResult::new(vec![PromptMessage::new_text(
-                PromptMessageRole::User,
+                Role::User,
                 build_cluster_health_prompt(),
             )])
             .with_description("Comprehensive cluster health check"),
