@@ -76,7 +76,16 @@ impl TopicAdmin for DanubeAdminImpl {
                 .cluster
                 .get_broker_for_topic(&normalized)
                 .await
-                .unwrap_or_default();
+                .unwrap_or_else(|| {
+                    if matches!(
+                        self.broker_service.mode,
+                        crate::cli::up::BrokerMode::Standalone | crate::cli::up::BrokerMode::Edge
+                    ) {
+                        self.broker_service.broker_id.to_string()
+                    } else {
+                        String::new()
+                    }
+                });
             let lookup = normalized.trim_start_matches('/');
             let delivery = match self.resources.topic.get_dispatch_strategy(lookup).await {
                 Some(ConfigDispatchStrategy::Reliable) => "Reliable".to_string(),
@@ -576,11 +585,20 @@ impl TopicAdmin for DanubeAdminImpl {
 
         let service = self.broker_service.as_ref();
 
-        // Identify serving broker id for this topic if known
+        // Identify serving broker id for this topic if known (standalone/edge own all local topics)
         let broker_id = service
             .get_topic_broker_id(&req.name)
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                if matches!(
+                    service.mode,
+                    crate::cli::up::BrokerMode::Standalone | crate::cli::up::BrokerMode::Edge
+                ) {
+                    service.broker_id.to_string()
+                } else {
+                    String::new()
+                }
+            });
 
         // Delivery
         let lookup = req.name.trim_start_matches('/');
@@ -599,6 +617,14 @@ impl TopicAdmin for DanubeAdminImpl {
         // Get schema registry information if topic has a schema
         let (schema_subject, schema_id, schema_version, schema_type, compatibility_mode) =
             self.get_topic_schema_info(&req.name).await;
+        let (validation_policy, payload_validation) =
+            match self.resources.topic.get_schema_config(&req.name).await {
+                Ok(Some(cfg)) if !cfg.subject.is_empty() => (
+                    Some(format!("{:?}", cfg.validation_policy).to_lowercase()),
+                    Some(cfg.enable_payload_validation),
+                ),
+                _ => (None, None),
+            };
 
         let response = DescribeTopicResponse {
             name: req.name,
@@ -611,6 +637,8 @@ impl TopicAdmin for DanubeAdminImpl {
             schema_type,
             compatibility_mode,
             intent,
+            validation_policy,
+            payload_validation,
         };
         Ok(tonic::Response::new(response))
     }
@@ -1092,6 +1120,11 @@ impl TopicAdmin for DanubeAdminImpl {
                     .get_topic(req.topic.trim_start_matches('/'))
             });
 
+        let live = match topic_opt.as_ref() {
+            Some(topic) => topic.subscription_window_status(&req.subscription).await,
+            None => None,
+        };
+
         let (consumer_count, max_unacked, wal_head, runtime_policy) = if let Some(ref topic) =
             topic_opt
         {
@@ -1114,7 +1147,9 @@ impl TopicAdmin for DanubeAdminImpl {
             (0, 1000, store_head, policy.clone())
         };
 
-        let backlog = if wal_head == 0 {
+        let backlog = if let Some(w) = live {
+            w.lag_messages
+        } else if wal_head == 0 {
             0
         } else {
             match cursor {
@@ -1143,10 +1178,6 @@ impl TopicAdmin for DanubeAdminImpl {
         } else {
             // Read the dispatcher's real window. It does not answer when it is stuck,
             // which is itself the diagnosis.
-            let live = match topic_opt.as_ref() {
-                Some(topic) => topic.subscription_window_status(&req.subscription).await,
-                None => None,
-            };
             if topic_opt.is_some() && live.is_none() {
                 suggestions.push(
                     "The subscription's dispatcher did not report its window within 1s: it may be stuck. Reconnecting does not help; seek the subscription or restart the broker, and report it."
@@ -1880,11 +1911,12 @@ impl DanubeAdminImpl {
         Option<String>,
         Option<String>,
     ) {
-        // Get topic's schema subject from metadata
-        let schema_subject = match self.resources.topic.get_schema_subject(topic_name).await {
-            Some(subject) => subject,
-            None => return (None, None, None, None, None),
-        };
+        // Prefer schema_config (set by configure_topic_schema), falling back to legacy schema_subject.
+        let schema_subject =
+            match resolve_schema_subject_for_topic(&self.resources.topic, topic_name).await {
+                Some(subject) => subject,
+                None => return (None, None, None, None, None),
+            };
 
         // Get schema details from schema registry
         let resources = self.resources.clone();
@@ -2037,6 +2069,58 @@ mod tests {
         // score and meta only appeared in 1 of 2 samples -> must not be required
         assert!(!req_keys.contains(&"score"));
         assert!(!req_keys.contains(&"meta"));
+    }
+
+    #[tokio::test]
+    async fn resolve_schema_subject_prefers_schema_config_over_legacy_subject() {
+        use super::resolve_schema_subject_for_topic;
+        use crate::metadata_storage::MetadataStorage;
+        use crate::resources::{TopicResources, TopicSchemaConfig};
+        use danube_core::metadata::MemoryStore;
+        use danube_schema::ValidationPolicy;
+
+        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
+        let topic_resources = TopicResources::new(store);
+
+        assert_eq!(
+            resolve_schema_subject_for_topic(&topic_resources, "/ns/orders").await,
+            None
+        );
+
+        topic_resources
+            .store_schema_config(
+                "/ns/orders",
+                &TopicSchemaConfig {
+                    subject: "orders-value".to_string(),
+                    validation_policy: ValidationPolicy::Enforce,
+                    enable_payload_validation: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_schema_subject_for_topic(&topic_resources, "/ns/orders").await,
+            Some("orders-value".to_string())
+        );
+
+        topic_resources
+            .add_topic_schema_subject("/ns/legacy", "legacy-value")
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_schema_subject_for_topic(&topic_resources, "/ns/legacy").await,
+            Some("legacy-value".to_string())
+        );
+    }
+}
+
+async fn resolve_schema_subject_for_topic(
+    topic_resources: &crate::resources::TopicResources,
+    topic_name: &str,
+) -> Option<String> {
+    match topic_resources.get_schema_config(topic_name).await {
+        Ok(Some(cfg)) if !cfg.subject.is_empty() => Some(cfg.subject),
+        _ => topic_resources.get_schema_subject(topic_name).await,
     }
 }
 

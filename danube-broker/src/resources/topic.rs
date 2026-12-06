@@ -346,7 +346,7 @@ impl TopicResources {
                 return Ok(Some(off));
             }
             if let Some(next) = val.get("next_offset").and_then(|v| v.as_u64()) {
-                return Ok(Some(next.saturating_sub(1)));
+                return Ok(if next == 0 { None } else { Some(next - 1) });
             }
         }
         Ok(None)
@@ -632,4 +632,52 @@ pub struct TopicSchemaConfig {
     pub validation_policy: ValidationPolicy,
     /// Enable deep payload validation - topic-level
     pub enable_payload_validation: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use danube_core::metadata::MemoryStore;
+
+    #[tokio::test]
+    async fn get_subscription_cursor_handles_next_offset_and_numeric() {
+        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
+        let resources = TopicResources::new(store);
+
+        resources
+            .set_subscription_start("sub-earliest", "/ns/t1", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            resources
+                .get_subscription_cursor("sub-earliest", "/ns/t1")
+                .await
+                .unwrap(),
+            None
+        );
+
+        resources
+            .set_subscription_start("sub-mid", "/ns/t1", 3)
+            .await
+            .unwrap();
+        assert_eq!(
+            resources
+                .get_subscription_cursor("sub-mid", "/ns/t1")
+                .await
+                .unwrap(),
+            Some(2)
+        );
+
+        resources
+            .set_subscription_cursor("sub-acked", "/ns/t1", 5)
+            .await
+            .unwrap();
+        assert_eq!(
+            resources
+                .get_subscription_cursor("sub-acked", "/ns/t1")
+                .await
+                .unwrap(),
+            Some(5)
+        );
+    }
 }

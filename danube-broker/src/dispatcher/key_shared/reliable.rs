@@ -151,6 +151,11 @@ async fn handle_command(
             // Its unacked messages go back for redelivery to the other consumers.
             let requeued = window.requeue_consumer_entries(id);
             state.remove_consumer(id);
+            if state.is_empty() {
+                if let Err(e) = engine.flush_progress_if_dirty().await {
+                    warn!(error = %e, "RemoveConsumer: flush progress failed");
+                }
+            }
             if requeued > 0 {
                 trace!(consumer_id = %id, requeued, "requeued in-flight messages of removed consumer");
                 dispatch_unblocked(state, engine, window).await;
@@ -205,12 +210,14 @@ async fn handle_command(
         }
         DispatcherCommand::WindowStatus(reply) => {
             let now = Instant::now();
+            let lag_messages = engine.get_lag_info().lag_messages;
             let _ = reply.send(super::super::commands::WindowStatus {
                 in_flight: window.in_flight.len(),
                 ack_timeout_pending: window
                     .in_flight
                     .values()
                     .any(|e| e.delivery.ack_timed_out(now)),
+                lag_messages,
             });
         }
         DispatcherCommand::ExtendVisibility {

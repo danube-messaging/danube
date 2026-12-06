@@ -212,6 +212,11 @@ async fn handle_command(
             // Its in-flight messages go to the remaining consumers now, not after
             // the ack timeout.
             window.force_retry_for_consumer(id, Some("consumer_removed".to_string()));
+            if state.is_empty() {
+                if let Err(e) = engine.flush_progress_if_dirty().await {
+                    warn!(error = %e, "RemoveConsumer: flush progress failed");
+                }
+            }
             handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
         DispatcherCommand::DisconnectAllConsumers { persist } => {
@@ -280,9 +285,11 @@ async fn handle_command(
             }
         }
         DispatcherCommand::WindowStatus(reply) => {
+            let lag_messages = engine.get_lag_info().lag_messages;
             let _ = reply.send(super::super::commands::WindowStatus {
                 in_flight: window.in_flight_count(),
                 ack_timeout_pending: window.find_ack_timed_out(Instant::now()).is_some(),
+                lag_messages,
             });
         }
         DispatcherCommand::ExtendVisibility {

@@ -664,6 +664,8 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     "schema_version": topic_info.schema_version,
                     "schema_type": topic_info.schema_type,
                     "compatibility_mode": topic_info.compatibility_mode,
+                    "validation_policy": topic_info.validation_policy,
+                    "payload_validation": topic_info.payload_validation,
                     "subscriptions": topic_info.subscriptions,
                 });
                 println!("{}", serde_json::to_string_pretty(&out)?);
@@ -694,6 +696,15 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     }
                     if let Some(mode) = topic_info.compatibility_mode {
                         println!("  Compatibility: {}", mode);
+                    }
+                    if let Some(policy) = topic_info.validation_policy {
+                        println!("  Validation: {}", policy);
+                    }
+                    if let Some(payload) = topic_info.payload_validation {
+                        println!(
+                            "  Payload validation: {}",
+                            if payload { "on" } else { "off" }
+                        );
                     }
                 } else {
                     println!("\n📋 Schema: None");

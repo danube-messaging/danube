@@ -218,6 +218,11 @@ async fn handle_command(
             if state.ensure_active().await {
                 window.force_retry_all(Some(FAILOVER_REASON.to_string()));
             }
+            if !state.has_active_consumer() {
+                if let Err(e) = engine.flush_progress_if_dirty().await {
+                    warn!(error = %e, "RemoveConsumer: flush progress failed");
+                }
+            }
             handle_poll_and_dispatch(state, engine, replicator, window).await;
         }
         DispatcherCommand::DisconnectAllConsumers { persist } => {
@@ -293,9 +298,11 @@ async fn handle_command(
             }
         }
         DispatcherCommand::WindowStatus(reply) => {
+            let lag_messages = engine.get_lag_info().lag_messages;
             let _ = reply.send(super::super::commands::WindowStatus {
                 in_flight: window.in_flight_count(),
                 ack_timeout_pending: window.find_ack_timed_out(Instant::now()).is_some(),
+                lag_messages,
             });
         }
         DispatcherCommand::ExtendVisibility {

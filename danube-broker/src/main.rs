@@ -111,6 +111,7 @@ fn init_logging(profile: LogProfile) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let cli = cli::parse();
     let Some(command) = cli.command else {
         cli::print_overview();

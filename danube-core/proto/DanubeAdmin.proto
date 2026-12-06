@@ -391,6 +391,8 @@ message DescribeTopicResponse {
   optional string schema_type = 8;         // "json_schema", "avro", "protobuf", "string", "bytes"
   optional string compatibility_mode = 9;  // "NONE", "BACKWARD", "FORWARD", "FULL"
   optional string intent = 10;             // Resolved StreamIntent summary (if created with --intent)
+  optional string validation_policy = 11;  // "none", "warn", "enforce" (set when the topic has a schema config)
+  optional bool payload_validation = 12;   // Deep payload validation on publish
 }
 
 // Broker Unload

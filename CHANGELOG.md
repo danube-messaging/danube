@@ -6,6 +6,15 @@
 * **Server identity and tool annotations.** `DanubeMcpServer` now advertises `name: "danube"` with server usage instructions and MCP `ToolAnnotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 71 tools so MCP hosts can distinguish read-only inspections from destructive operations.
 * **Modular tool routing.** `danube-admin/src/mcp/server/` splits the 71 tools into per-domain `#[tool_router]` modules (`cluster`, `topics`, `schemas`, `security`, `diagnostics`, `logs`, `metrics`).
 
+### 🐛 Fixes found by the pre-0.19 agent benchmark
+
+* **`--auth auto-tls` no longer panics at startup.** Raft's mTLS client started before the `rustls` crypto provider was installed, and logged `Could not automatically determine the process-level CryptoProvider`. A multi-node cluster could fail to connect its Raft peers. The provider is now installed once when the process starts.
+* **`explain_consumer_stall` reports the live backlog.** After a short-lived consumer such as `danube consume --limit 10` drained a subscription, the stall check kept reporting the old backlog until the saved cursor caught up. It now reads the backlog from the subscription's dispatcher, and the cursor is saved as soon as the last consumer leaves.
+* **No off-by-one before the first ack.** A subscription that had not acked anything yet was counted as if offset 0 was acked, so topic lag, cursor snapshots and the stall check reported one message too few.
+* **`topic describe` shows the topic's schema.** A schema set with `configure_topic_schema` (`danube topic schema configure`) was missing from `topic describe` and the MCP `describe_topic`. Both now show the subject, version, type, compatibility, validation policy and payload validation. New optional proto fields `DescribeTopicResponse.validation_policy` (11) and `payload_validation` (12).
+* **Standalone and edge nodes show their broker ID** in `topic describe` and the topic list, instead of an empty value.
+* **Clearer MCP output on a single node.** `health_check` reports `Mode: standalone/edge` instead of `Leader: not_found`, and `analyze_consumer_lag` adds the subscription's status, consumers, backlog and diagnosis, and shows cluster balance as `N/A`. `list_brokers` prints `Role: none` and `Metrics: disabled`, `promote_cluster_node` prints its result once, and the metrics tools summarise Prometheus errors in one line before the built-in telemetry fallback.
+
 ### ⏮️ A new subscription can start at the oldest message ([#263](https://github.com/danube-messaging/danube/issues/263))
 
 ```rust

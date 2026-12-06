@@ -364,6 +364,12 @@ pub struct DescribeTopicResponse {
     /// Resolved StreamIntent summary (if created with --intent)
     #[prost(string, optional, tag = "10")]
     pub intent: ::core::option::Option<::prost::alloc::string::String>,
+    /// "none", "warn", "enforce" (set when the topic has a schema config)
+    #[prost(string, optional, tag = "11")]
+    pub validation_policy: ::core::option::Option<::prost::alloc::string::String>,
+    /// Deep payload validation on publish
+    #[prost(bool, optional, tag = "12")]
+    pub payload_validation: ::core::option::Option<bool>,
 }
 /// Broker Unload
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
