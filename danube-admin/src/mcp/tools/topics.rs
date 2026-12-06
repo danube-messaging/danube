@@ -87,7 +87,12 @@ pub async fn describe_topic(client: &Arc<AdminGrpcClient>, params: DescribeTopic
     match client.describe_topic(req).await {
         Ok(response) => {
             let mut output = format!("Topic: {}\n\n", response.name);
-            output.push_str(&format!("Broker ID: {}\n", response.broker_id));
+            let broker_display = if response.broker_id.is_empty() {
+                "unassigned"
+            } else {
+                &response.broker_id
+            };
+            output.push_str(&format!("Broker ID: {}\n", broker_display));
             output.push_str(&format!("Delivery: {}\n", response.delivery));
             if let Some(intent) = response.intent {
                 output.push_str(&format!("Intent: {}\n", intent));
@@ -107,6 +112,15 @@ pub async fn describe_topic(client: &Arc<AdminGrpcClient>, params: DescribeTopic
                 }
                 if let Some(compat) = response.compatibility_mode {
                     output.push_str(&format!("  Compatibility: {}\n", compat));
+                }
+                if let Some(policy) = response.validation_policy {
+                    output.push_str(&format!("  Validation: {}\n", policy));
+                }
+                if let Some(payload) = response.payload_validation {
+                    output.push_str(&format!(
+                        "  Payload validation: {}\n",
+                        if payload { "on" } else { "off" }
+                    ));
                 }
             }
 

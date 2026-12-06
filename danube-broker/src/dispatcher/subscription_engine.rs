@@ -533,6 +533,14 @@ impl SubscriptionEngine {
         }
     }
 
+    pub(crate) async fn flush_progress_if_dirty(&mut self) -> Result<()> {
+        if self.dirty {
+            self.flush_progress_now().await
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) async fn flush_progress_now(&mut self) -> Result<()> {
         if let (Some(off), Some(res), Some(topic)) = (
             self.last_acked,
@@ -841,6 +849,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, Some(5));
+    }
+
+    #[tokio::test]
+    async fn flush_progress_if_dirty_flushes_only_when_dirty() {
+        let mem = MemoryStore::new().await.expect("init memory store");
+        let store = MetadataStorage::InMemory(mem);
+        let topic_resources = TopicResources::new(store);
+        let reader = topic_resources.clone();
+
+        let wal = Wal::with_config(WalConfig::default())
+            .await
+            .expect("init wal");
+        let wal_storage: Arc<dyn PersistentStorage> = Arc::new(TieredStorage::new(
+            WalStorage::from_wal(wal),
+            None,
+            None,
+            "/ns/topic-dirty".to_string(),
+        ));
+        let ts = TopicStore::new("/ns/topic-dirty".to_string(), wal_storage);
+        let mut engine = SubscriptionEngine::new_with_progress(
+            "sub-dirty".to_string(),
+            "/ns/topic-dirty".to_string(),
+            Arc::new(ts),
+            topic_resources,
+            Duration::from_secs(60),
+            None,
+            SubscriptionFailurePolicy::default(),
+            10,
+        );
+
+        // Clean engine should no-op without writing a cursor.
+        engine.flush_progress_if_dirty().await.unwrap();
+        assert_eq!(
+            reader
+                .get_subscription_cursor("sub-dirty", "/ns/topic-dirty")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Advance cursor (within debounce window so dirty=true, not yet flushed).
+        engine.advance_cursor_to(7).await.unwrap();
+        assert_eq!(
+            reader
+                .get_subscription_cursor("sub-dirty", "/ns/topic-dirty")
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Explicit flush_progress_if_dirty persists immediately and clears dirty.
+        engine.flush_progress_if_dirty().await.unwrap();
+        assert!(!engine.dirty);
+        assert_eq!(
+            reader
+                .get_subscription_cursor("sub-dirty", "/ns/topic-dirty")
+                .await
+                .unwrap(),
+            Some(7)
+        );
     }
 }
 

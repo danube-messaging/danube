@@ -37,12 +37,17 @@ pub async fn analyze_consumer_lag(
 
     match client.describe_topic(topic_req).await {
         Ok(topic_info) => {
+            let broker_display = if topic_info.broker_id.is_empty() {
+                "unassigned"
+            } else {
+                &topic_info.broker_id
+            };
             output.push_str(&format!(
                 "Topic Info:\n\
                  - Broker: {}\n\
                  - Delivery: {}\n\
                  - Subscriptions: {}\n\n",
-                topic_info.broker_id,
+                broker_display,
                 topic_info.delivery,
                 topic_info.subscriptions.len()
             ));
@@ -58,7 +63,39 @@ pub async fn analyze_consumer_lag(
         }
     }
 
-    // 2. Check cluster balance (affects consumer performance)
+    // 2. Check live lag and stall diagnostics for the subscription
+    let stall_req = danube_core::admin_proto::ExplainConsumerStallRequest {
+        topic: params.topic.clone(),
+        subscription: params.subscription.clone(),
+    };
+    match client.explain_consumer_stall(stall_req).await {
+        Ok(stall) => {
+            output.push_str(&format!(
+                "Subscription Lag & Stall Diagnostics:\n\
+                 - Status: {}\n\
+                 - Active Consumers: {}\n\
+                 - Backlog: {}\n\
+                 - Est In-Flight: {}\n\
+                 - Ack Timeout Pending: {}\n\
+                 - Diagnosis: {}\n",
+                stall.status,
+                stall.consumer_count,
+                stall.backlog,
+                stall.in_flight_count,
+                stall.ack_timeout_pending,
+                stall.diagnosis
+            ));
+            for suggestion in stall.suggestions {
+                output.push_str(&format!("- Suggestion: {}\n", suggestion));
+            }
+            output.push('\n');
+        }
+        Err(e) => {
+            output.push_str(&format!("✗ Error inspecting subscription lag: {}\n\n", e));
+        }
+    }
+
+    // 3. Check cluster balance (affects consumer performance in cluster mode)
     let balance_req = danube_core::admin_proto::ClusterBalanceRequest {};
     match client.get_cluster_balance(balance_req).await {
         Ok(balance) => {
@@ -80,11 +117,25 @@ pub async fn analyze_consumer_lag(
             output.push_str(&format!("- Status: {}\n\n", balance_status));
         }
         Err(e) => {
-            output.push_str(&format!("✗ Error checking cluster balance: {}\n\n", e));
+            if is_standalone_unsupported(&e) {
+                output.push_str("Cluster Balance:\n- Status: N/A (standalone/edge mode)\n\n");
+            } else {
+                output.push_str(&format!("✗ Error checking cluster balance: {}\n\n", e));
+            }
         }
     }
 
     output
+}
+
+fn is_standalone_unsupported(err: &anyhow::Error) -> bool {
+    is_standalone_unsupported_msg(&err.to_string())
+}
+
+fn is_standalone_unsupported_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not available in standalone/edge mode")
+        || lower.contains("operation is not implemented or not supported")
 }
 
 pub async fn health_check(client: &Arc<AdminGrpcClient>) -> String {
@@ -118,46 +169,64 @@ pub async fn health_check(client: &Arc<AdminGrpcClient>) -> String {
         }
     }
 
-    // 2. Check leader
-    match client.get_leader().await {
-        Ok(leader) => {
-            output.push_str(&format!("✓ Leader: {}\n", leader.leader));
-        }
-        Err(_) => {
-            output.push_str("✗ Leader: UNKNOWN\n");
-            issues.push("No leader elected - cluster may be in election".to_string());
-        }
-    }
-
-    // 3. Check cluster balance
-    match client
+    // 2 & 3. Check leader and cluster balance together so standalone/edge mode is labelled cleanly.
+    let leader_res = client.get_leader().await;
+    let balance_res = client
         .get_cluster_balance(danube_core::admin_proto::ClusterBalanceRequest {})
-        .await
-    {
-        Ok(balance) => {
-            let status = if balance.coefficient_of_variation < 0.2 {
-                "✓ Well Balanced"
-            } else if balance.coefficient_of_variation < 0.3 {
-                "✓ Balanced"
-            } else if balance.coefficient_of_variation < 0.4 {
-                "⚠ Imbalanced"
-            } else {
-                "✗ Severely Imbalanced"
-            };
+        .await;
+    let is_standalone = balance_res.as_ref().is_err_and(is_standalone_unsupported);
 
-            output.push_str(&format!(
-                "{} (CoV: {:.4})\n",
-                status, balance.coefficient_of_variation
-            ));
-
-            if balance.coefficient_of_variation > 0.4 {
-                issues.push("Cluster is severely imbalanced - rebalancing recommended".to_string());
-            } else if balance.coefficient_of_variation > 0.3 {
-                issues.push("Cluster is imbalanced - consider rebalancing".to_string());
+    if is_standalone {
+        output.push_str("✓ Mode: standalone/edge (single-node)\n");
+        output.push_str("✓ Balance: N/A (single-node mode)\n");
+    } else {
+        match leader_res {
+            Ok(leader) if !leader.leader.is_empty() && leader.leader != "not_found" => {
+                output.push_str(&format!("✓ Leader: {}\n", leader.leader));
+            }
+            Ok(leader) => {
+                let label = if leader.leader.is_empty() {
+                    "UNKNOWN"
+                } else {
+                    &leader.leader
+                };
+                output.push_str(&format!("✗ Leader: {}\n", label));
+                issues.push("No leader elected - cluster may be in election".to_string());
+            }
+            Err(_) => {
+                output.push_str("✗ Leader: UNKNOWN\n");
+                issues.push("No leader elected - cluster may be in election".to_string());
             }
         }
-        Err(e) => {
-            output.push_str(&format!("⚠ Balance: Unable to check - {}\n", e));
+
+        match balance_res {
+            Ok(balance) => {
+                let status = if balance.coefficient_of_variation < 0.2 {
+                    "✓ Well Balanced"
+                } else if balance.coefficient_of_variation < 0.3 {
+                    "✓ Balanced"
+                } else if balance.coefficient_of_variation < 0.4 {
+                    "⚠ Imbalanced"
+                } else {
+                    "✗ Severely Imbalanced"
+                };
+
+                output.push_str(&format!(
+                    "{} (CoV: {:.4})\n",
+                    status, balance.coefficient_of_variation
+                ));
+
+                if balance.coefficient_of_variation > 0.4 {
+                    issues.push(
+                        "Cluster is severely imbalanced - rebalancing recommended".to_string(),
+                    );
+                } else if balance.coefficient_of_variation > 0.3 {
+                    issues.push("Cluster is imbalanced - consider rebalancing".to_string());
+                }
+            }
+            Err(e) => {
+                output.push_str(&format!("⚠ Balance: Unable to check - {}\n", e));
+            }
         }
     }
 
@@ -266,4 +335,19 @@ pub async fn get_recommendations(client: &Arc<AdminGrpcClient>) -> String {
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_standalone_unsupported_msg;
+
+    #[test]
+    fn standalone_unsupported_matches_grpc_errors() {
+        assert!(is_standalone_unsupported_msg(
+            "gRPC error: code: 'Operation is not implemented or not supported', message: \"cluster balance not available in standalone/edge mode\""
+        ));
+        assert!(!is_standalone_unsupported_msg(
+            "transport error: connection refused"
+        ));
+    }
 }

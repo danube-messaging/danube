@@ -87,4 +87,6 @@ pub(crate) struct WindowStatus {
     pub(crate) in_flight: usize,
     /// At least one in-flight message is past its ack deadline.
     pub(crate) ack_timeout_pending: bool,
+    /// Live unacknowledged backlog computed by the dispatcher engine.
+    pub(crate) lag_messages: u64,
 }

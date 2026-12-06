@@ -15,6 +15,17 @@ pub async fn list_brokers(client: &Arc<AdminGrpcClient>) -> String {
             let mut output = format!("Found {} broker(s):\n\n", response.brokers.len());
 
             for broker in &response.brokers {
+                let role_display = if broker.broker_role.is_empty() || broker.broker_role == "None"
+                {
+                    "none"
+                } else {
+                    &broker.broker_role
+                };
+                let metrics_display = if broker.metrics_addr.is_empty() {
+                    "disabled"
+                } else {
+                    &broker.metrics_addr
+                };
                 output.push_str(&format!(
                     "Broker ID: {}\n\
                      Status: {}\n\
@@ -24,10 +35,10 @@ pub async fn list_brokers(client: &Arc<AdminGrpcClient>) -> String {
                      Metrics: {}\n\n",
                     broker.broker_id,
                     broker.broker_status,
-                    broker.broker_role,
+                    role_display,
                     broker.broker_addr,
                     broker.admin_addr,
-                    broker.metrics_addr,
+                    metrics_display,
                 ));
             }
 
@@ -544,17 +555,21 @@ pub async fn promote_cluster_node(
     };
 
     match client.promote_node(req).await {
-        Ok(response) => {
-            if response.success {
-                format!(
-                    "✓ Node {} promoted to voter\n\n{}",
-                    params.node_id, response.message
-                )
-            } else {
-                format!("✗ Failed to promote node: {}", response.message)
-            }
-        }
+        Ok(response) => format_promote_result(params.node_id, response.success, &response.message),
         Err(e) => format!("Error promoting node: {}", e),
+    }
+}
+
+fn format_promote_result(node_id: u64, success: bool, message: &str) -> String {
+    if success {
+        let detail = if message.trim().is_empty() {
+            format!("Node {} promoted to voter", node_id)
+        } else {
+            message.trim().to_string()
+        };
+        format!("✓ {}", detail)
+    } else {
+        format!("✗ Failed to promote node: {}", message)
     }
 }
 
@@ -894,5 +909,23 @@ pub async fn export_cluster_config(
     match client.export_cluster_config(req).await {
         Ok(resp) => resp.content,
         Err(e) => format!("Error exporting cluster config: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_promote_result;
+
+    #[test]
+    fn promote_result_does_not_duplicate_message() {
+        let out = format_promote_result(42, true, "Node 42 promoted to voter");
+        assert_eq!(out, "✓ Node 42 promoted to voter");
+        assert_eq!(out.matches("promoted to voter").count(), 1);
+    }
+
+    #[test]
+    fn promote_result_falls_back_when_message_empty() {
+        let out = format_promote_result(42, true, "");
+        assert_eq!(out, "✓ Node 42 promoted to voter");
     }
 }

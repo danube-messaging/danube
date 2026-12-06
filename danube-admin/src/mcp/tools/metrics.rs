@@ -38,6 +38,17 @@ pub struct RawQueryParams {
     pub query: String,
 }
 
+fn format_prom_errors_summary(prom_errors: &[String]) -> String {
+    if let Some(first) = prom_errors.first() {
+        format!(
+            "Note: Prometheus unreachable ({first}; {} query check(s) fell back to broker gRPC telemetry).\n",
+            prom_errors.len()
+        )
+    } else {
+        String::new()
+    }
+}
+
 async fn format_grpc_snapshot_fallback(
     grpc: &AdminGrpcClient,
     title: &str,
@@ -45,10 +56,7 @@ async fn format_grpc_snapshot_fallback(
     prom_errors: &[String],
 ) -> String {
     let mut output = format!("=== {} (gRPC Telemetry Snapshot Fallback) ===\n", title);
-    output.push_str("Prometheus was unreachable or returned errors:\n");
-    for e in prom_errors {
-        output.push_str(&format!("  - {}\n", e));
-    }
+    output.push_str(&format_prom_errors_summary(prom_errors));
 
     match grpc
         .get_metrics_snapshot(GetMetricsSnapshotRequest {
@@ -227,5 +235,23 @@ pub async fn query_prometheus(client: &MetricsClient, params: RawQueryParams) ->
     match queries::query_raw(client, &params.query).await {
         Ok(output) => output,
         Err(e) => format!("Query failed: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_prom_errors_summary;
+
+    #[test]
+    fn prom_errors_summary_collapses_repeated_errors_to_one_line() {
+        let errs = vec![
+            "HTTP 403 Forbidden".to_string(),
+            "HTTP 403 Forbidden".to_string(),
+            "HTTP 403 Forbidden".to_string(),
+        ];
+        let summary = format_prom_errors_summary(&errs);
+        assert_eq!(summary.lines().count(), 1);
+        assert!(summary.contains("3 query check(s)"));
+        assert!(summary.contains("HTTP 403 Forbidden"));
     }
 }
