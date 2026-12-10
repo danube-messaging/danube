@@ -320,10 +320,7 @@ pub async fn broker_series(
             let from_ms = from * 1000;
             let to_ms = to * 1000;
             let by_name = |metric: &str| -> Vec<&MetricSeries> {
-                resp.series
-                    .iter()
-                    .filter(|s| s.name == metric)
-                    .collect()
+                resp.series.iter().filter(|s| s.name == metric).collect()
             };
 
             let series = vec![

@@ -267,7 +267,8 @@ async fn http_auth_middleware(
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthDto> {
-    let (leader_res, prom_res) = tokio::join!(state.client.get_leader(), state.metrics.health_check());
+    let (leader_res, prom_res) =
+        tokio::join!(state.client.get_leader(), state.metrics.health_check());
     let leader_reachable = leader_res.is_ok();
     let prometheus_reachable = prom_res.unwrap_or(false);
     let telemetry_source = if prometheus_reachable {

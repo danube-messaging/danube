@@ -60,11 +60,14 @@ pub async fn fetch_broker_telemetry(
     broker_addr: &str,
     topic_names: &HashSet<String>,
 ) -> BrokerTelemetry {
-    if let Some(prom) = try_prometheus_broker_telemetry(&state.metrics, broker_id, topic_names).await {
+    if let Some(prom) =
+        try_prometheus_broker_telemetry(&state.metrics, broker_id, topic_names).await
+    {
         return prom;
     }
 
-    if let Some(grpc) = try_grpc_broker_telemetry(state, admin_addr, broker_addr, topic_names).await {
+    if let Some(grpc) = try_grpc_broker_telemetry(state, admin_addr, broker_addr, topic_names).await
+    {
         return grpc;
     }
 
@@ -100,7 +103,10 @@ async fn try_prometheus_broker_telemetry(
         "sum(rate(danube_consumer_messages_out_total{{broker=\"{}\"}}[1m]))",
         broker_id
     );
-    let q_bytes_in = format!("sum(danube_topic_bytes_in_total{{broker=\"{}\"}})", broker_id);
+    let q_bytes_in = format!(
+        "sum(danube_topic_bytes_in_total{{broker=\"{}\"}})",
+        broker_id
+    );
     let q_bytes_in_rate = format!(
         "sum(rate(danube_topic_bytes_in_total{{broker=\"{}\"}}[1m]))",
         broker_id
@@ -166,10 +172,8 @@ async fn try_prometheus_broker_telemetry(
     let bytes_out_total = parse_sum_u64(&r_bytes_out);
     let bytes_out_rate = parse_sum_f64(&r_bytes_out_rate);
 
-    let normalized_filter: HashSet<String> = topic_names
-        .iter()
-        .map(|t| normalize_topic_key(t))
-        .collect();
+    let normalized_filter: HashSet<String> =
+        topic_names.iter().map(|t| normalize_topic_key(t)).collect();
     let apply_filter = !normalized_filter.is_empty();
 
     let mut per_topic_active: HashMap<String, (u64, u64, u64)> = HashMap::new();
@@ -259,10 +263,8 @@ async fn try_grpc_broker_telemetry(
         .await
         .ok()?;
 
-    let normalized_filter: HashSet<String> = topic_names
-        .iter()
-        .map(|t| normalize_topic_key(t))
-        .collect();
+    let normalized_filter: HashSet<String> =
+        topic_names.iter().map(|t| normalize_topic_key(t)).collect();
     let apply_filter = !normalized_filter.is_empty();
 
     let mut out = BrokerTelemetry {
@@ -298,7 +300,10 @@ async fn try_grpc_broker_telemetry(
                 if let Some(topic) = s.labels.get("topic") {
                     let key = normalize_topic_key(topic);
                     let cnt = val as u64;
-                    out.per_topic_active.entry(key.clone()).or_insert((0, 0, 0)).0 += cnt;
+                    out.per_topic_active
+                        .entry(key.clone())
+                        .or_insert((0, 0, 0))
+                        .0 += cnt;
                     if !apply_filter || normalized_filter.contains(&key) {
                         out.producers += cnt;
                     }
@@ -308,7 +313,10 @@ async fn try_grpc_broker_telemetry(
                 if let Some(topic) = s.labels.get("topic") {
                     let key = normalize_topic_key(topic);
                     let cnt = val as u64;
-                    out.per_topic_active.entry(key.clone()).or_insert((0, 0, 0)).1 += cnt;
+                    out.per_topic_active
+                        .entry(key.clone())
+                        .or_insert((0, 0, 0))
+                        .1 += cnt;
                     if !apply_filter || normalized_filter.contains(&key) {
                         out.consumers += cnt;
                     }
@@ -318,7 +326,10 @@ async fn try_grpc_broker_telemetry(
                 if let Some(topic) = s.labels.get("topic") {
                     let key = normalize_topic_key(topic);
                     let cnt = val as u64;
-                    out.per_topic_active.entry(key.clone()).or_insert((0, 0, 0)).2 += cnt;
+                    out.per_topic_active
+                        .entry(key.clone())
+                        .or_insert((0, 0, 0))
+                        .2 += cnt;
                     if !apply_filter || normalized_filter.contains(&key) {
                         out.subscriptions += cnt;
                     }

@@ -14,8 +14,8 @@ pub struct TopicActionRequest {
     pub namespace: Option<String>, // optional when topic includes namespace
     pub partitions: Option<u32>,   // for create
 
-    pub schema_subject: Option<String>,    // Schema subject from Schema Registry
-    pub intent: Option<String>,            // Optional StreamIntent profile
+    pub schema_subject: Option<String>, // Schema subject from Schema Registry
+    pub intent: Option<String>,         // Optional StreamIntent profile
     pub dispatch_strategy: Option<String>, // non_reliable | reliable
 
     // Legacy optional fields retained for older UI clients
