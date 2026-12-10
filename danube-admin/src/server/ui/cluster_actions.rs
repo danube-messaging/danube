@@ -4,6 +4,7 @@ use axum::{extract::State, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 
 use crate::server::app::AppState;
+use crate::server::ui::shared::invalidate_all_caches;
 use tracing::info;
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +100,9 @@ pub async fn cluster_actions(
 
     match res {
         Ok((ok, msg)) => {
+            if ok {
+                invalidate_all_caches(&state).await;
+            }
             let out = ClusterActionResponse {
                 success: ok,
                 message: msg,

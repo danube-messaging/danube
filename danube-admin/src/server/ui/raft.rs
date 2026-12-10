@@ -4,6 +4,7 @@ use std::sync::Arc;
 use tracing::info;
 
 use crate::server::app::AppState;
+use crate::server::ui::shared::invalidate_all_caches;
 
 #[derive(Clone, Serialize)]
 pub struct RaftStatusDto {
@@ -93,6 +94,9 @@ pub async fn raft_actions(
 
     match res {
         Ok((ok, msg)) => {
+            if ok {
+                invalidate_all_caches(&state).await;
+            }
             let out = RaftActionResponse {
                 success: ok,
                 message: msg,
