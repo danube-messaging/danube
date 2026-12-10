@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use super::ui::{
-    broker::{broker_page, BrokerPage},
+    broker::{broker_logs, broker_page, broker_series, BrokerPage},
     cluster::{cluster_balance, cluster_page, cluster_rebalance, ClusterPage},
     cluster_actions::cluster_actions,
     namespaces::{list_namespaces_with_policies, NamespacesResponse},
@@ -48,6 +48,7 @@ pub struct CacheEntry<T> {
 
 pub struct AppState {
     pub client: AdminGrpcClient,
+    pub broker_endpoint: String,
     pub ttl: Duration,
     pub metrics: MetricsClient,
     pub mcp_config: McpConfig,
@@ -68,6 +69,9 @@ pub struct AppState {
 struct HealthDto {
     status: &'static str,
     leader_reachable: bool,
+    prometheus_reachable: bool,
+    telemetry_source: &'static str,
+    broker_endpoint: String,
 }
 
 pub async fn create_app_state(args: ServerArgs) -> Result<Arc<AppState>> {
@@ -75,6 +79,7 @@ pub async fn create_app_state(args: ServerArgs) -> Result<Arc<AppState>> {
 
     let configured_token = args.http_token.clone();
     let require_auth = args.require_auth;
+    let broker_endpoint = args.broker_endpoint.clone();
 
     let mcp_config = if let Some(ref config_path) = args.config {
         McpConfig::from_file(config_path)?
@@ -97,6 +102,7 @@ pub async fn create_app_state(args: ServerArgs) -> Result<Arc<AppState>> {
 
     Ok(Arc::new(AppState {
         client,
+        broker_endpoint,
         ttl,
         metrics,
         mcp_config,
@@ -187,6 +193,8 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/ui/v1/topics", get(cluster_topics))
         .route("/ui/v1/namespaces", get(list_namespaces_with_policies))
         .route("/ui/v1/brokers/{broker_id}", get(broker_page))
+        .route("/ui/v1/brokers/{broker_id}/series", get(broker_series))
+        .route("/ui/v1/brokers/{broker_id}/logs", get(broker_logs))
         .route("/ui/v1/topics/{topic}", get(topic_page))
         .route("/ui/v1/topics/{topic}/series", get(topic_series))
         .route("/ui/v1/topics/actions", post(topic_actions))
@@ -259,10 +267,20 @@ async fn http_auth_middleware(
 }
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<HealthDto> {
-    let reachable = state.client.get_leader().await.is_ok();
+    let (leader_res, prom_res) = tokio::join!(state.client.get_leader(), state.metrics.health_check());
+    let leader_reachable = leader_res.is_ok();
+    let prometheus_reachable = prom_res.unwrap_or(false);
+    let telemetry_source = if prometheus_reachable {
+        "prometheus"
+    } else {
+        "grpc"
+    };
     Json(HealthDto {
         status: "ok",
-        leader_reachable: reachable,
+        leader_reachable,
+        prometheus_reachable,
+        telemetry_source,
+        broker_endpoint: state.broker_endpoint.clone(),
     })
 }
 
@@ -329,6 +347,7 @@ mod tests {
 
         let state = Arc::new(AppState {
             client: AdminGrpcClient::connect_lazy("http://127.0.0.1:6650"),
+            broker_endpoint: "http://127.0.0.1:6650".to_string(),
             ttl: Duration::from_secs(3),
             metrics: MetricsClient::new(MetricsConfig::default()).unwrap(),
             mcp_config: McpConfig::minimal("http://127.0.0.1:6650".to_string()),

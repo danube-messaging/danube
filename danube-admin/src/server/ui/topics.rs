@@ -1,14 +1,16 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{extract::State, response::IntoResponse, Json};
+use danube_core::admin_proto::TopicInfo;
 use serde::Serialize;
+use tokio::task::JoinSet;
 
-use crate::metrics::queries::fetch_topics_by_broker;
 use crate::server::app::{AppState, CacheEntry};
 use crate::server::ui::broker::{BrokerIdentity, BrokerTopicMini};
-use crate::server::ui::shared::fetch_brokers;
-use danube_core::admin_proto::TopicInfo;
+use crate::server::ui::shared::{fetch_brokers, normalize_topic_key};
+use crate::server::ui::telemetry::fetch_broker_telemetry;
 
 #[derive(Clone, Serialize)]
 pub struct BrokerWithTopics {
@@ -33,9 +35,7 @@ pub async fn cluster_topics(State(state): State<Arc<AppState>>) -> impl IntoResp
         }
         drop(cache);
     }
-    let mut errors: Vec<String> = Vec::new();
 
-    // Fetch cluster brokers
     let brokers = match fetch_brokers(&state).await {
         Ok(b) => b,
         Err(e) => {
@@ -44,32 +44,90 @@ pub async fn cluster_topics(State(state): State<Arc<AppState>>) -> impl IntoResp
         }
     };
 
-    // For each broker, fetch topics assigned to that broker using per-broker metrics
-    let mut brokers_with_topics: Vec<BrokerWithTopics> = Vec::new();
-    for b in brokers.brokers.iter() {
-        let ident = BrokerIdentity {
-            broker_id: b.broker_id.clone(),
-            broker_addr: b.broker_addr.clone(),
-            broker_role: b.broker_role.clone(),
-            broker_status: b.broker_status.clone(),
-        };
-        match fetch_topics_for_broker(&state, &b.broker_id).await {
-            Ok(v) => brokers_with_topics.push(BrokerWithTopics {
-                broker: ident,
-                topics: v,
-            }),
-            Err(e) => {
-                errors.push(format!(
-                    "topics fetch failed for broker {}: {}",
-                    b.broker_id, e
-                ));
-                brokers_with_topics.push(BrokerWithTopics {
+    let mut join_set = JoinSet::new();
+    for b in brokers.brokers.into_iter() {
+        let st = Arc::clone(&state);
+        join_set.spawn(async move {
+            let ident = BrokerIdentity {
+                broker_id: b.broker_id.clone(),
+                broker_addr: b.broker_addr.clone(),
+                broker_role: b.broker_role,
+                broker_status: b.broker_status,
+                admin_addr: b.admin_addr.clone(),
+                metrics_addr: b.metrics_addr,
+            };
+
+            let req = danube_core::admin_proto::BrokerRequest {
+                broker_id: b.broker_id.clone(),
+            };
+            let mut local_errors = Vec::new();
+            let mut infos: Vec<TopicInfo> = match st.client.list_broker_topics(req).await {
+                Ok(list) => list.topics,
+                Err(e) => {
+                    local_errors.push(format!(
+                        "topics fetch failed for broker {}: {}",
+                        b.broker_id, e
+                    ));
+                    Vec::new()
+                }
+            };
+            infos.sort_by(|a, b| a.name.cmp(&b.name));
+
+            let topic_names: HashSet<String> = infos.iter().map(|t| t.name.clone()).collect();
+            let telemetry = fetch_broker_telemetry(
+                &st,
+                &b.broker_id,
+                &b.admin_addr,
+                &b.broker_addr,
+                &topic_names,
+            )
+            .await;
+
+            let topics = infos
+                .into_iter()
+                .map(|info| {
+                    let key = normalize_topic_key(&info.name);
+                    let (p, c, s) = telemetry
+                        .per_topic_active
+                        .get(&key)
+                        .copied()
+                        .unwrap_or((0, 0, 0));
+                    BrokerTopicMini {
+                        name: info.name,
+                        delivery: info.delivery,
+                        producers_connected: p,
+                        consumers_connected: c,
+                        subscriptions: s,
+                    }
+                })
+                .collect();
+
+            (
+                BrokerWithTopics {
                     broker: ident,
-                    topics: Vec::new(),
-                });
+                    topics,
+                },
+                local_errors,
+            )
+        });
+    }
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut brokers_with_topics: Vec<BrokerWithTopics> = Vec::new();
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((entry, mut errs)) => {
+                errors.append(&mut errs);
+                brokers_with_topics.push(entry);
+            }
+            Err(e) => {
+                errors.push(format!("topics worker failed: {}", e));
             }
         }
     }
+
+    brokers_with_topics.sort_by(|a, b| a.broker.broker_id.cmp(&b.broker.broker_id));
 
     let dto = TopicsResponse {
         timestamp: chrono::Utc::now().to_rfc3339(),
@@ -84,38 +142,4 @@ pub async fn cluster_topics(State(state): State<Arc<AppState>>) -> impl IntoResp
     });
 
     Json(dto).into_response()
-}
-
-async fn fetch_topics_for_broker(
-    state: &AppState,
-    broker_id: &str,
-) -> anyhow::Result<Vec<BrokerTopicMini>> {
-    // Use shared query to fetch per-topic metrics by broker
-    let (topics_map, errors) = fetch_topics_by_broker(&state.metrics, broker_id).await;
-    if !errors.is_empty() {
-        return Err(anyhow::anyhow!(errors.join("; ")));
-    }
-
-    // Fetch authoritative topic list via gRPC and enrich with metric counts
-    let req = danube_core::admin_proto::BrokerRequest {
-        broker_id: broker_id.to_string(),
-    };
-    let list = state.client.list_broker_topics(req).await?;
-    let mut infos: Vec<TopicInfo> = list.topics;
-    infos.sort_by(|a, b| a.name.cmp(&b.name));
-
-    let out: Vec<BrokerTopicMini> = infos
-        .into_iter()
-        .map(|info| {
-            let (p, c, s) = topics_map.get(&info.name).copied().unwrap_or((0, 0, 0));
-            BrokerTopicMini {
-                name: info.name,
-                delivery: info.delivery,
-                producers_connected: p,
-                consumers_connected: c,
-                subscriptions: s,
-            }
-        })
-        .collect();
-    Ok(out)
 }

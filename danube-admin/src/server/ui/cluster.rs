@@ -1,16 +1,19 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::{extract::State, response::IntoResponse, Json};
 use serde::{Deserialize, Serialize};
+use tokio::task::JoinSet;
 
-use crate::metrics::queries::fetch_broker_connections;
 use crate::server::app::{AppState, CacheEntry};
-use crate::server::ui::shared::fetch_brokers;
+use crate::server::ui::shared::{fetch_brokers, invalidate_all_caches};
+use crate::server::ui::telemetry::fetch_broker_telemetry;
 
 #[derive(Clone, Serialize)]
 pub struct ClusterPage {
     pub timestamp: String,
+    pub telemetry_source: String,
     pub brokers: Vec<ClusterBroker>,
     pub totals: ClusterTotals,
     pub errors: Vec<String>,
@@ -20,8 +23,16 @@ pub struct ClusterPage {
 pub struct ClusterBrokerStats {
     pub topics_owned: u64,
     pub rpc_total: u64,
+    pub rpc_rate_1m: f64,
     pub active_connections: u64,
-    pub errors_5xx_total: u64,
+    pub producers: u64,
+    pub consumers: u64,
+    pub messages_in_rate: f64,
+    pub messages_out_rate: f64,
+    pub bytes_in_rate: f64,
+    pub bytes_out_rate: f64,
+    pub bytes_in_total: u64,
+    pub bytes_out_total: u64,
 }
 
 #[derive(Clone, Serialize)]
@@ -31,6 +42,7 @@ pub struct ClusterBroker {
     pub broker_role: String,
     pub broker_status: String,
     pub admin_addr: String,
+    pub metrics_addr: String,
     pub stats: ClusterBrokerStats,
 }
 
@@ -40,6 +52,12 @@ pub struct ClusterTotals {
     pub topics_total: u64,
     pub rpc_total: u64,
     pub active_connections: u64,
+    pub producers_total: u64,
+    pub consumers_total: u64,
+    pub messages_in_rate: f64,
+    pub messages_out_rate: f64,
+    pub bytes_in_rate: f64,
+    pub bytes_out_rate: f64,
 }
 
 pub async fn cluster_page(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -53,12 +71,6 @@ pub async fn cluster_page(State(state): State<Arc<AppState>>) -> impl IntoRespon
         drop(cache);
     }
 
-    let mut errors: Vec<String> = Vec::new();
-    let mut brokers_out: Vec<ClusterBroker> = Vec::new();
-    let mut totals_topics = 0u64;
-    let mut totals_rpc = 0u64;
-    let mut totals_conns = 0u64;
-
     let brokers = match fetch_brokers(&state).await {
         Ok(b) => b,
         Err(e) => {
@@ -67,65 +79,118 @@ pub async fn cluster_page(State(state): State<Arc<AppState>>) -> impl IntoRespon
         }
     };
 
-    for br in brokers.brokers.iter() {
-        // Get authoritative topic list via gRPC
-        let req = danube_core::admin_proto::BrokerRequest {
-            broker_id: br.broker_id.clone(),
-        };
-        let (topics_owned, topic_names_set) = match state.client.list_broker_topics(req).await {
-            Ok(list) => {
-                let names: std::collections::HashSet<String> =
-                    list.topics.into_iter().map(|t| t.name).collect();
-                (names.len() as u64, names)
-            }
-            Err(e) => {
-                errors.push(format!(
-                    "list_broker_topics failed for {}: {}",
-                    br.broker_id, e
-                ));
-                (0u64, std::collections::HashSet::new())
-            }
-        };
-
-        let (rpc_total, active_connections) =
-            match query_broker_metrics(&state, &br.broker_id, &topic_names_set).await {
-                Ok(vals) => vals,
+    let mut join_set = JoinSet::new();
+    for br in brokers.brokers.into_iter() {
+        let st = Arc::clone(&state);
+        join_set.spawn(async move {
+            let mut local_errors = Vec::new();
+            let req = danube_core::admin_proto::BrokerRequest {
+                broker_id: br.broker_id.clone(),
+            };
+            let (topics_owned, topic_names_set) = match st.client.list_broker_topics(req).await {
+                Ok(list) => {
+                    let names: HashSet<String> = list.topics.into_iter().map(|t| t.name).collect();
+                    (names.len() as u64, names)
+                }
                 Err(e) => {
-                    errors.push(format!("metrics scrape failed for {}: {}", br.broker_id, e));
-                    (0, 0)
+                    local_errors.push(format!(
+                        "list_broker_topics failed for {}: {}",
+                        br.broker_id, e
+                    ));
+                    (0u64, HashSet::new())
                 }
             };
 
-        let stats = ClusterBrokerStats {
-            topics_owned,
-            rpc_total,
-            active_connections,
-            errors_5xx_total: 0,
-        };
-        totals_topics += stats.topics_owned;
-        totals_rpc += stats.rpc_total;
-        totals_conns += stats.active_connections;
-        brokers_out.push(ClusterBroker {
-            broker_id: br.broker_id.clone(),
-            broker_addr: br.broker_addr.clone(),
-            broker_role: br.broker_role.clone(),
-            broker_status: br.broker_status.clone(),
-            admin_addr: br.admin_addr.clone(),
-            stats,
+            let telemetry = fetch_broker_telemetry(
+                &st,
+                &br.broker_id,
+                &br.admin_addr,
+                &br.broker_addr,
+                &topic_names_set,
+            )
+            .await;
+
+            let stats = ClusterBrokerStats {
+                topics_owned,
+                rpc_total: telemetry.rpc_total,
+                rpc_rate_1m: telemetry.rpc_rate_1m,
+                active_connections: telemetry.producers + telemetry.consumers,
+                producers: telemetry.producers,
+                consumers: telemetry.consumers,
+                messages_in_rate: telemetry.messages_in_rate,
+                messages_out_rate: telemetry.messages_out_rate,
+                bytes_in_rate: telemetry.bytes_in_rate,
+                bytes_out_rate: telemetry.bytes_out_rate,
+                bytes_in_total: telemetry.bytes_in_total,
+                bytes_out_total: telemetry.bytes_out_total,
+            };
+
+            let dto = ClusterBroker {
+                broker_id: br.broker_id,
+                broker_addr: br.broker_addr,
+                broker_role: br.broker_role,
+                broker_status: br.broker_status,
+                admin_addr: br.admin_addr,
+                metrics_addr: br.metrics_addr,
+                stats,
+            };
+            (dto, telemetry.source, local_errors)
         });
     }
 
-    let broker_count = brokers_out.len() as u64;
+    let mut errors: Vec<String> = Vec::new();
+    let mut brokers_out: Vec<ClusterBroker> = Vec::new();
+    let mut telemetry_source = "none";
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok((broker_dto, src, mut errs)) => {
+                if telemetry_source == "none" && src != "none" {
+                    telemetry_source = src;
+                } else if src == "prometheus" {
+                    telemetry_source = "prometheus";
+                }
+                errors.append(&mut errs);
+                brokers_out.push(broker_dto);
+            }
+            Err(e) => {
+                errors.push(format!("broker task failed: {}", e));
+            }
+        }
+    }
+
+    brokers_out.sort_by(|a, b| a.broker_id.cmp(&b.broker_id));
+
+    let mut totals = ClusterTotals {
+        broker_count: brokers_out.len() as u64,
+        topics_total: 0,
+        rpc_total: 0,
+        active_connections: 0,
+        producers_total: 0,
+        consumers_total: 0,
+        messages_in_rate: 0.0,
+        messages_out_rate: 0.0,
+        bytes_in_rate: 0.0,
+        bytes_out_rate: 0.0,
+    };
+
+    for b in &brokers_out {
+        totals.topics_total += b.stats.topics_owned;
+        totals.rpc_total += b.stats.rpc_total;
+        totals.active_connections += b.stats.active_connections;
+        totals.producers_total += b.stats.producers;
+        totals.consumers_total += b.stats.consumers;
+        totals.messages_in_rate += b.stats.messages_in_rate;
+        totals.messages_out_rate += b.stats.messages_out_rate;
+        totals.bytes_in_rate += b.stats.bytes_in_rate;
+        totals.bytes_out_rate += b.stats.bytes_out_rate;
+    }
 
     let dto = ClusterPage {
         timestamp: chrono::Utc::now().to_rfc3339(),
+        telemetry_source: telemetry_source.to_string(),
         brokers: brokers_out,
-        totals: ClusterTotals {
-            broker_count,
-            topics_total: totals_topics,
-            rpc_total: totals_rpc,
-            active_connections: totals_conns,
-        },
+        totals,
         errors,
     };
 
@@ -136,19 +201,6 @@ pub async fn cluster_page(State(state): State<Arc<AppState>>) -> impl IntoRespon
     });
 
     Json(dto).into_response()
-}
-
-async fn query_broker_metrics(
-    state: &AppState,
-    broker_id: &str,
-    topic_names: &std::collections::HashSet<String>,
-) -> anyhow::Result<(u64, u64)> {
-    // Use shared query to fetch broker connections
-    let (data, errors) = fetch_broker_connections(&state.metrics, broker_id, topic_names).await;
-    if !errors.is_empty() {
-        return Err(anyhow::anyhow!(errors.join("; ")));
-    }
-    Ok((data.rpc_total, data.active_connections))
 }
 
 #[derive(Serialize)]
@@ -238,13 +290,17 @@ pub async fn cluster_rebalance(
     Json(req): Json<RebalanceRequestDto>,
 ) -> impl IntoResponse {
     let leader_client = get_leader_client(&state).await;
+    let dry_run = req.dry_run.unwrap_or(false);
     let request = danube_core::admin_proto::RebalanceRequest {
-        dry_run: req.dry_run.unwrap_or(false),
+        dry_run,
         max_moves: req.max_moves,
         ..Default::default()
     };
     match leader_client.trigger_rebalance(request).await {
         Ok(res) => {
+            if !dry_run && res.success {
+                invalidate_all_caches(&state).await;
+            }
             let proposed_moves = res
                 .proposed_moves
                 .into_iter()
@@ -278,7 +334,6 @@ pub async fn cluster_rebalance(
 }
 
 async fn get_leader_client(state: &AppState) -> crate::core::AdminGrpcClient {
-    // 1. Attempt to resolve from cache first to avoid any extra network calls
     let cached_leader = {
         let cache = state.cluster_page_cache.lock().await;
         cache.as_ref().and_then(|entry| {
@@ -291,43 +346,22 @@ async fn get_leader_client(state: &AppState) -> crate::core::AdminGrpcClient {
         })
     };
 
-    if let Some(mut endpoint) = cached_leader {
-        if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-            endpoint = format!("http://{}", endpoint);
-        }
-        let endpoint = endpoint.replace("0.0.0.0", "127.0.0.1");
-
-        let config = crate::core::GrpcClientConfig {
-            request_timeout_ms: 10000,
-            ..state.client.config_for_endpoint(endpoint)
-        };
-
-        if let Ok(client) = crate::core::AdminGrpcClient::connect(config).await {
-            return client;
-        }
+    if let Some(endpoint) = cached_leader {
+        return crate::server::ui::shared::connect_broker_client(state, &endpoint, "").await;
     }
 
-    // 2. Fallback to querying dynamic broker list if cache is empty or connection fails
     if let Ok(list) = state.client.list_brokers().await {
         if let Some(leader_broker) = list
             .brokers
             .iter()
             .find(|b| b.broker_role == "Cluster_Leader")
         {
-            let mut endpoint = leader_broker.admin_addr.clone();
-            if !endpoint.starts_with("http://") && !endpoint.starts_with("https://") {
-                endpoint = format!("http://{}", endpoint);
-            }
-            let endpoint = endpoint.replace("0.0.0.0", "127.0.0.1");
-
-            let config = crate::core::GrpcClientConfig {
-                request_timeout_ms: 10000,
-                ..state.client.config_for_endpoint(endpoint)
-            };
-
-            if let Ok(client) = crate::core::AdminGrpcClient::connect(config).await {
-                return client;
-            }
+            return crate::server::ui::shared::connect_broker_client(
+                state,
+                &leader_broker.admin_addr,
+                &leader_broker.broker_addr,
+            )
+            .await;
         }
     }
     state.client.clone()
