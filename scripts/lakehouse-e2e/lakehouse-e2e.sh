@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Lakehouse end-to-end test: a 3-broker cluster exports a partitioned topic to an
-# Iceberg REST catalog on MinIO, and the export follows topic moves and restarts.
+# Iceberg REST catalog on S3 (versitygw), and the export follows topic moves and restarts.
 #
 # Usage (from the repo root):
 #   scripts/lakehouse-e2e/lakehouse-e2e.sh all        # services, cluster, test, cleanup
-#   scripts/lakehouse-e2e/lakehouse-e2e.sh services   # MinIO + Iceberg REST catalog
+#   scripts/lakehouse-e2e/lakehouse-e2e.sh services   # S3 (versitygw) + Iceberg REST catalog
 #   scripts/lakehouse-e2e/lakehouse-e2e.sh cluster    # 3 brokers, S3 cluster storage
 #   scripts/lakehouse-e2e/lakehouse-e2e.sh test       # the scenario
 #   scripts/lakehouse-e2e/lakehouse-e2e.sh logs       # broker and catalog logs
@@ -14,7 +14,7 @@
 # ./target/release/danube), docker, nc, curl, python3 with duckdb
 # (scripts/lakehouse-e2e/requirements.txt).
 #
-# Ports: brokers 6650-6652, admin 50051-50053, Raft 7650-7652, MinIO 9000,
+# Ports: brokers 6650-6652, admin 50051-50053, Raft 7650-7652, S3 9000,
 # Iceberg REST 8181.
 
 set -euo pipefail
@@ -25,8 +25,11 @@ DATA=./danube-data/lakehouse-e2e
 LOGS=./temp/lakehouse-e2e
 NET=danube-lakehouse-e2e
 
-MINIO_IMAGE=minio/minio:RELEASE.2025-07-23T15-54-02Z
-MC_IMAGE=minio/mc:RELEASE.2024-09-16T17-43-14Z
+# MinIO no longer publishes images; versitygw is a small S3 gateway over a
+# local directory.
+S3_IMAGE=${S3_IMAGE:-versity/versitygw:v1.12.0}
+S3_KEY=e2e-access-key
+S3_SECRET=e2e-secret-key
 REST_IMAGE=${ICEBERG_REST_IMAGE:-apache/iceberg-rest-fixture:1.10.0}
 
 export DANUBE_ENDPOINT=http://127.0.0.1:50051
@@ -67,25 +70,27 @@ wait_for() { # wait_for <description> <seconds> <command...>
 # ---------------------------------------------------------------- services
 
 cmd_services() {
-  log "starting MinIO and the Iceberg REST catalog"
+  log "starting S3 (versitygw) and the Iceberg REST catalog"
   docker network create "$NET" >/dev/null 2>&1 || true
 
-  docker rm -f lh-e2e-minio lh-e2e-rest >/dev/null 2>&1 || true
-  docker run -d --name lh-e2e-minio --network "$NET" -p 9000:9000 \
-    -e MINIO_ROOT_USER=minioadmin -e MINIO_ROOT_PASSWORD=minioadmin \
-    "$MINIO_IMAGE" server /data >/dev/null
-  wait_for "MinIO" 60 curl -sf http://127.0.0.1:9000/minio/health/ready
+  docker rm -f lh-e2e-s3 lh-e2e-rest >/dev/null 2>&1 || true
+  docker run -d --name lh-e2e-s3 --network "$NET" -p 9000:9000 \
+    --tmpfs /data --entrypoint /bin/sh "$S3_IMAGE" -c \
+    "exec versitygw --port :9000 --access $S3_KEY --secret $S3_SECRET --health /health posix /data" >/dev/null
+  wait_for "S3" 60 curl -sf http://127.0.0.1:9000/health
 
-  docker run --rm --network "$NET" --entrypoint /bin/sh "$MC_IMAGE" -c \
-    "mc alias set local http://lh-e2e-minio:9000 minioadmin minioadmin >/dev/null &&
-     mc mb --ignore-existing local/danube && mc mb --ignore-existing local/warehouse"
+  local bucket
+  for bucket in danube warehouse; do
+    curl -sf -X PUT --aws-sigv4 "aws:amz:us-east-1:s3" --user "$S3_KEY:$S3_SECRET" \
+      "http://127.0.0.1:9000/$bucket" >/dev/null || fail "could not create bucket $bucket"
+  done
 
   docker run -d --name lh-e2e-rest --network "$NET" -p 8181:8181 \
-    -e AWS_ACCESS_KEY_ID=minioadmin -e AWS_SECRET_ACCESS_KEY=minioadmin \
+    -e AWS_ACCESS_KEY_ID=$S3_KEY -e AWS_SECRET_ACCESS_KEY=$S3_SECRET \
     -e AWS_REGION=us-east-1 \
     -e CATALOG_WAREHOUSE=s3://warehouse/ \
     -e CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO \
-    -e CATALOG_S3_ENDPOINT=http://lh-e2e-minio:9000 \
+    -e CATALOG_S3_ENDPOINT=http://lh-e2e-s3:9000 \
     -e CATALOG_S3_PATH__STYLE__ACCESS=true \
     "$REST_IMAGE" >/dev/null
   wait_for "Iceberg REST catalog" 90 curl -sf http://127.0.0.1:8181/v1/config
@@ -126,10 +131,10 @@ cmd_cluster() {
     "$BIN" broker activate --broker-id "$id" --reason lakehouse-e2e
   done
 
-  log "S3 cluster storage on MinIO"
+  log "S3 cluster storage"
   "$BIN" cluster storage object-store --backend s3 --root s3://danube/segments \
     --option endpoint=http://127.0.0.1:9000 --option region=us-east-1 \
-    --option access_key=minioadmin --option secret_key=minioadmin
+    --option access_key="$S3_KEY" --option secret_key="$S3_SECRET"
   log "cluster ready"
 }
 
@@ -175,7 +180,7 @@ move_partitions() {
 }
 
 verify() { # verify <expected rows>
-  python3 "$HERE/verify.py" --expected "$1" --table default.orders
+  S3_KEY=$S3_KEY S3_SECRET=$S3_SECRET python3 "$HERE/verify.py" --expected "$1" --table default.orders
 }
 
 cmd_test() {
@@ -270,7 +275,7 @@ cmd_cleanup() {
       rm -f "$LOGS/broker-$i.pid"
     fi
   done
-  docker rm -f lh-e2e-minio lh-e2e-rest >/dev/null 2>&1 || true
+  docker rm -f lh-e2e-s3 lh-e2e-rest >/dev/null 2>&1 || true
   docker network rm "$NET" >/dev/null 2>&1 || true
   rm -rf "$DATA"
 }

@@ -10,6 +10,7 @@ partition it came from.
 
 import argparse
 import json
+import os
 import sys
 import urllib.request
 
@@ -50,7 +51,7 @@ def main() -> None:
         "LOAD iceberg",
         "INSTALL httpfs",
         "LOAD httpfs",
-        "CREATE SECRET (TYPE s3, KEY_ID 'minioadmin', SECRET 'minioadmin', "
+        f"CREATE SECRET (TYPE s3, KEY_ID '{os.environ['S3_KEY']}', SECRET '{os.environ['S3_SECRET']}', "
         "ENDPOINT '127.0.0.1:9000', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1')",
         f"ATTACH 'warehouse' AS lake (TYPE iceberg, ENDPOINT '{REST}', "
         "AUTHORIZATION_TYPE 'none')",

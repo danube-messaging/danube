@@ -1,6 +1,6 @@
 # Lakehouse end-to-end test
 
-A 3-broker cluster exports the partitioned topic `/default/orders` to an Iceberg REST catalog on MinIO, then checks the result with DuckDB. Same scenario as the `lakehouse-e2e.yml` workflow.
+A 3-broker cluster exports the partitioned topic `/default/orders` to an Iceberg REST catalog on S3 ([versitygw](https://github.com/versity/versitygw), since MinIO no longer publishes images), then checks the result with DuckDB. Same scenario as the `lakehouse-e2e.yml` workflow.
 
 ```bash
 cargo build --release -p danube-broker --features lakehouse
@@ -11,7 +11,7 @@ scripts/lakehouse-e2e/lakehouse-e2e.sh all
 `all` runs `services`, `cluster` and `test`, prints logs on failure and always cleans up. Run the phases one by one to keep the cluster up:
 
 ```bash
-scripts/lakehouse-e2e/lakehouse-e2e.sh services   # MinIO + Iceberg REST catalog (docker)
+scripts/lakehouse-e2e/lakehouse-e2e.sh services   # S3 (versitygw) + Iceberg REST catalog (docker)
 scripts/lakehouse-e2e/lakehouse-e2e.sh cluster    # 3 brokers, S3 cluster storage
 scripts/lakehouse-e2e/lakehouse-e2e.sh test
 scripts/lakehouse-e2e/lakehouse-e2e.sh logs

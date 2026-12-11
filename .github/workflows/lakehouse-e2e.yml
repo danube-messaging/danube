@@ -1,7 +1,7 @@
 name: Lakehouse E2E
 
 # A 3-broker cluster exports a partitioned topic to an Iceberg REST catalog on
-# MinIO. Checks the Raft settings (CLI + apply), export hand-over when topics
+# S3 (versitygw). Checks the Raft settings (CLI + apply), export hand-over when topics
 # move, resume after a broker restart, no duplicate rows (DuckDB), and disable.
 # Run it locally with: scripts/lakehouse-e2e/lakehouse-e2e.sh all
 
@@ -51,7 +51,7 @@ jobs:
       - name: Build danube with lakehouse support
         run: cargo build --release -p danube-broker --features lakehouse
 
-      - name: Start MinIO and the Iceberg REST catalog
+      - name: Start S3 and the Iceberg REST catalog
         run: scripts/lakehouse-e2e/lakehouse-e2e.sh services
 
       - name: Start 3 brokers with S3 cluster storage
