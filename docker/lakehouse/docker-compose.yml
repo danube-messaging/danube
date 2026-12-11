@@ -1,7 +1,7 @@
 # Licensed under the Apache License, Version 2.0
 # Danube lakehouse quickstart: one Danube node exporting topics to Iceberg tables.
 #
-#   MinIO          S3 storage for Danube segments and the Iceberg warehouse
+#   s3             S3 storage (versitygw) for Danube segments and the Iceberg warehouse
 #   iceberg-rest   Iceberg REST catalog (reference implementation)
 #   danube         standalone node built with --features lakehouse
 #   danube-setup   one-shot: storage, catalog, topic and export settings (all in Raft)
@@ -9,50 +9,42 @@
 # Usage: see README.md in this directory.
 
 services:
-  minio:
-    image: minio/minio:RELEASE.2025-07-23T15-54-02Z
-    container_name: lakehouse-minio
-    command: ["server", "/data", "--console-address", ":9001"]
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+  # MinIO no longer publishes images. versitygw is an S3 gateway over a local
+  # directory: each top-level folder is a bucket, so the buckets are created
+  # with mkdir before it starts.
+  s3:
+    image: versity/versitygw:v1.12.0
+    container_name: lakehouse-s3
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /data/danube /data/warehouse
+        exec versitygw --port :9000 --access lakehouse --secret lakehouse-secret \
+          --health /health posix /data
+    volumes:
+      - s3_data:/data
     ports:
       - "9000:9000"
-      - "9001:9001"
     healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
       interval: 2s
       timeout: 5s
       retries: 30
     networks: [lakehouse]
 
-  minio-init:
-    image: minio/mc:RELEASE.2024-09-16T17-43-14Z
-    container_name: lakehouse-minio-init
-    depends_on:
-      minio:
-        condition: service_healthy
-    entrypoint: ["/bin/sh", "-c"]
-    command:
-      - |
-        mc alias set local http://minio:9000 minioadmin minioadmin &&
-        mc mb --ignore-existing local/danube &&
-        mc mb --ignore-existing local/warehouse
-    networks: [lakehouse]
-
   iceberg-rest:
-    image: apache/iceberg-rest-fixture:latest
+    image: apache/iceberg-rest-fixture:1.10.0
     container_name: lakehouse-iceberg-rest
     depends_on:
-      minio-init:
-        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
     environment:
-      AWS_ACCESS_KEY_ID: minioadmin
-      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_ACCESS_KEY_ID: lakehouse
+      AWS_SECRET_ACCESS_KEY: lakehouse-secret
       AWS_REGION: us-east-1
       CATALOG_WAREHOUSE: s3://warehouse/
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
-      CATALOG_S3_ENDPOINT: http://minio:9000
+      CATALOG_S3_ENDPOINT: http://s3:9000
       CATALOG_S3_PATH__STYLE__ACCESS: "true"
     ports:
       - "8181:8181"
@@ -65,8 +57,8 @@ services:
     image: danube:lakehouse
     container_name: lakehouse-danube
     depends_on:
-      minio-init:
-        condition: service_completed_successfully
+      s3:
+        condition: service_healthy
     environment:
       - RUST_LOG=warn,danube=info,danube_iceberg=info
     volumes:
@@ -95,11 +87,11 @@ services:
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        until danube cluster status >/dev/null 2>&1; do sleep 1; done
+        until danube broker list >/dev/null 2>&1; do sleep 1; done
         set -e
         danube cluster storage object-store --backend s3 --root s3://danube/segments \
-          --option endpoint=http://minio:9000 --option region=us-east-1 \
-          --option access_key=minioadmin --option secret_key=minioadmin
+          --option endpoint=http://s3:9000 --option region=us-east-1 \
+          --option access_key=lakehouse --option secret_key=lakehouse-secret
         # Small WAL files so segments seal quickly in a demo.
         danube cluster wal --rotate-max-bytes 65536
         danube apply -f /setup/lakehouse.yaml
@@ -114,3 +106,4 @@ networks:
 
 volumes:
   danube_data:
+  s3_data:
