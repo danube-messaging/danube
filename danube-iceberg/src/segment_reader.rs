@@ -66,7 +66,7 @@ pub struct DecodeResult {
 /// On CRC mismatch, returns all successfully decoded messages up to the
 /// corruption point and sets `corrupt_at_offset` so the caller can skip
 /// past the corrupt segment.
-fn decode_frames(data: &[u8]) -> DecodeResult {
+pub(crate) fn decode_frames(data: &[u8]) -> DecodeResult {
     let mut messages = Vec::new();
     let mut corrupt_at_offset = None;
     let mut cursor = 0;

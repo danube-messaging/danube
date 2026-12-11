@@ -1,12 +1,28 @@
 ## Unreleased
 
+### Lakehouse export managed by the cluster
+
+```bash
+danube cluster lakehouse catalog --type rest --property uri=http://polaris:8181/api/catalog --property warehouse=danube
+danube topic lakehouse enable /default/orders
+danube cluster lakehouse status
+```
+
+* **Settings in Raft, no YAML.** `danube cluster lakehouse catalog|set|show|status|reset` and `danube topic lakehouse enable|disable|status` store the catalog, defaults and exported topics at `/cluster/config/lakehouse`. `danube apply` accepts a `lakehouse:` section.
+* **The owner broker exports.** Each broker with `--role all` exports the topics it owns, through its own storage, and hands the export over when a topic moves. Needs shared-fs or object-store cluster storage and a broker built with `--features lakehouse`.
+* **Partitioned topics** export every partition into one table, with a `partition_id` column.
+* **Time partitioning.** Every row gets a `publish_ts` timestamp column, and new tables are partitioned by `day(publish_ts)` by default (`--partition hour|none`).
+* **Status.** Per topic or partition: owner broker, exported offset, durable offset and lag.
+* `DANUBE_LAKEHOUSE_CONFIG` still works and takes precedence on the node where it is set.
+* Parquet-only output (`catalog.type: none`) now goes to `{prefix}/{namespace}/{table}/` instead of `{prefix}/{namespace}/{topic}/`.
+
 ### Lakehouse export (`danube-iceberg`) fixes
 
 * **No more duplicate rows.** Segments were buffered again on every poll until the next flush (default 30s polls, 300s flushes), so a message could be exported up to ~10 times. Each segment is now buffered once.
 * **Segment 0 is exported.** The first segment of every topic was skipped. `ListSegmentDescriptorsRequest.after_offset` is now `optional`: unset lists every segment, set returns segments with `end_offset > after_offset`. Topics already exported with older versions are not backfilled.
 * **No startup panic.** Setting `DANUBE_LAKEHOUSE_CONFIG` panicked the node at startup (`block_on` inside the broker runtime). Start and shutdown are now async, and shutdown waits for workers to flush.
 * **No silent segment loss.** A segment read error now retries that segment on the next poll instead of skipping it. A failed flush keeps its buffer and pauses reading until a retry succeeds.
-* **Offsets committed with the data.** Each Iceberg commit records the exported offset in the snapshot summary (`danube.offsets`), and workers resume from it, so a crash between commit and checkpoint no longer duplicates a batch.
+* **Offsets committed with the data.** Each Iceberg commit records the exported offset in the snapshot summary (`danube.offset.<topic>`), and workers resume from it, so a crash between commit and checkpoint no longer duplicates a batch.
 * **Glue and S3 Tables can create tables.** `format-version` was passed as a reserved table property and rejected.
 * **Secured clusters.** New `broker.tls_ca`, `tls_cert`, `tls_key` and `token` settings (or `DANUBE_LAKEHOUSE_TOKEN`) for `--auth tls` / `auto-tls` clusters.
 * **REST catalogs on GCS, Azure and local fs.** The REST catalog file IO now follows `storage.backend` instead of always using S3.

@@ -8,6 +8,7 @@ mod consumer;
 mod danube_service;
 mod dispatcher;
 mod edge_service;
+mod lakehouse;
 mod log_ring;
 mod message;
 mod metadata_storage;

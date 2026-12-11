@@ -1123,6 +1123,97 @@ pub struct ExportClusterConfigResponse {
     #[prost(string, tag = "3")]
     pub content: ::prost::alloc::string::String,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LakehouseCatalog {
+    /// rest, glue, s3tables or none (Parquet files only).
+    #[prost(string, tag = "1")]
+    pub r#type: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "3")]
+    pub properties: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LakehouseTopicExport {
+    /// Topic path, e.g. /default/orders. Partitioned topics export every partition.
+    #[prost(string, tag = "1")]
+    pub topic: ::prost::alloc::string::String,
+    /// Iceberg table name. Empty: derived from the topic name.
+    #[prost(string, tag = "2")]
+    pub table: ::prost::alloc::string::String,
+    /// day, hour or none. Unset: the cluster default.
+    #[prost(string, optional, tag = "3")]
+    pub partition: ::core::option::Option<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateLakehouseConfigRequest {
+    /// Replace the catalog settings.
+    #[prost(message, optional, tag = "1")]
+    pub catalog: ::core::option::Option<LakehouseCatalog>,
+    #[prost(string, optional, tag = "2")]
+    pub partition: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(uint64, optional, tag = "3")]
+    pub target_file_mb: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "4")]
+    pub flush_interval_seconds: ::core::option::Option<u64>,
+    #[prost(uint64, optional, tag = "5")]
+    pub poll_interval_seconds: ::core::option::Option<u64>,
+    #[prost(string, optional, tag = "6")]
+    pub output_prefix: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "7")]
+    pub enable_topics: ::prost::alloc::vec::Vec<LakehouseTopicExport>,
+    #[prost(string, repeated, tag = "8")]
+    pub disable_topics: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Remove all lakehouse settings (stops every export). Exported data stays.
+    #[prost(bool, tag = "9")]
+    pub reset: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LakehouseConfigResponse {
+    #[prost(bool, tag = "1")]
+    pub configured: bool,
+    /// The stored settings as JSON, with secret catalog properties redacted.
+    #[prost(string, tag = "2")]
+    pub config_json: ::prost::alloc::string::String,
+    /// Warnings, e.g. local-only cluster storage or a broker built without lakehouse support.
+    #[prost(string, repeated, tag = "3")]
+    pub notes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LakehouseStatusRequest {
+    /// Only this topic (and its partitions). Empty: every exported topic.
+    #[prost(string, tag = "1")]
+    pub topic: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LakehouseTopicStatus {
+    /// Topic or partition path.
+    #[prost(string, tag = "1")]
+    pub topic: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub table: ::prost::alloc::string::String,
+    /// Broker that owns the topic and runs its export. Empty when unassigned.
+    #[prost(string, tag = "3")]
+    pub broker_id: ::prost::alloc::string::String,
+    /// Highest offset written to the lakehouse (from the export checkpoint).
+    #[prost(uint64, optional, tag = "4")]
+    pub exported_offset: ::core::option::Option<u64>,
+    /// Highest offset in a sealed segment, i.e. what can be exported now.
+    #[prost(uint64, optional, tag = "5")]
+    pub durable_offset: ::core::option::Option<u64>,
+    #[prost(string, tag = "6")]
+    pub note: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LakehouseStatusResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub topics: ::prost::alloc::vec::Vec<LakehouseTopicStatus>,
+    #[prost(string, repeated, tag = "2")]
+    pub notes: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// Keep enums/messages consistent with danube/DanubeApi.proto
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -2576,6 +2667,87 @@ pub mod cluster_admin_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Lakehouse export settings stored in Raft (/cluster/config/lakehouse).
+        pub async fn get_lakehouse_config(
+            &mut self,
+            request: impl tonic::IntoRequest<super::Empty>,
+        ) -> std::result::Result<
+            tonic::Response<super::LakehouseConfigResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.ClusterAdmin/GetLakehouseConfig",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("danube_admin.ClusterAdmin", "GetLakehouseConfig"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Change lakehouse settings: catalog, defaults, and which topics are exported.
+        pub async fn update_lakehouse_config(
+            &mut self,
+            request: impl tonic::IntoRequest<super::UpdateLakehouseConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::LakehouseConfigResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.ClusterAdmin/UpdateLakehouseConfig",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("danube_admin.ClusterAdmin", "UpdateLakehouseConfig"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Per-topic export status: owner broker, exported offset, latest durable offset.
+        pub async fn get_lakehouse_status(
+            &mut self,
+            request: impl tonic::IntoRequest<super::LakehouseStatusRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::LakehouseStatusResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.ClusterAdmin/GetLakehouseStatus",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("danube_admin.ClusterAdmin", "GetLakehouseStatus"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -2698,6 +2870,30 @@ pub mod cluster_admin_server {
             request: tonic::Request<super::ExportClusterConfigRequest>,
         ) -> std::result::Result<
             tonic::Response<super::ExportClusterConfigResponse>,
+            tonic::Status,
+        >;
+        /// Lakehouse export settings stored in Raft (/cluster/config/lakehouse).
+        async fn get_lakehouse_config(
+            &self,
+            request: tonic::Request<super::Empty>,
+        ) -> std::result::Result<
+            tonic::Response<super::LakehouseConfigResponse>,
+            tonic::Status,
+        >;
+        /// Change lakehouse settings: catalog, defaults, and which topics are exported.
+        async fn update_lakehouse_config(
+            &self,
+            request: tonic::Request<super::UpdateLakehouseConfigRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::LakehouseConfigResponse>,
+            tonic::Status,
+        >;
+        /// Per-topic export status: owner broker, exported offset, latest durable offset.
+        async fn get_lakehouse_status(
+            &self,
+            request: tonic::Request<super::LakehouseStatusRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::LakehouseStatusResponse>,
             tonic::Status,
         >;
     }
@@ -3410,6 +3606,145 @@ pub mod cluster_admin_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ExportClusterConfigSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.ClusterAdmin/GetLakehouseConfig" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetLakehouseConfigSvc<T: ClusterAdmin>(pub Arc<T>);
+                    impl<T: ClusterAdmin> tonic::server::UnaryService<super::Empty>
+                    for GetLakehouseConfigSvc<T> {
+                        type Response = super::LakehouseConfigResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::Empty>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterAdmin>::get_lakehouse_config(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetLakehouseConfigSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.ClusterAdmin/UpdateLakehouseConfig" => {
+                    #[allow(non_camel_case_types)]
+                    struct UpdateLakehouseConfigSvc<T: ClusterAdmin>(pub Arc<T>);
+                    impl<
+                        T: ClusterAdmin,
+                    > tonic::server::UnaryService<super::UpdateLakehouseConfigRequest>
+                    for UpdateLakehouseConfigSvc<T> {
+                        type Response = super::LakehouseConfigResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::UpdateLakehouseConfigRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterAdmin>::update_lakehouse_config(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = UpdateLakehouseConfigSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.ClusterAdmin/GetLakehouseStatus" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetLakehouseStatusSvc<T: ClusterAdmin>(pub Arc<T>);
+                    impl<
+                        T: ClusterAdmin,
+                    > tonic::server::UnaryService<super::LakehouseStatusRequest>
+                    for GetLakehouseStatusSvc<T> {
+                        type Response = super::LakehouseStatusResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::LakehouseStatusRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterAdmin>::get_lakehouse_status(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetLakehouseStatusSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

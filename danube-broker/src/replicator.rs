@@ -28,6 +28,12 @@ impl Replicator {
 
     /// Inject the DanubeClient after the broker gRPC server is ready.
     /// Must be called before any DLQ publish will succeed.
+    /// The internal broker client, once the broker server is up.
+    #[cfg_attr(not(feature = "lakehouse"), allow(dead_code))]
+    pub(crate) async fn client(&self) -> Option<DanubeClient> {
+        self.client.lock().await.clone()
+    }
+
     pub(crate) async fn set_client(&self, client: DanubeClient) {
         let mut slot = self.client.lock().await;
         *slot = Some(client);

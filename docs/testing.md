@@ -40,6 +40,7 @@ cargo test --workspace --no-run                         # every integration test
 cargo test -p danube-raft --tests                       # embedded Raft nodes in temp dirs
 cargo test -p danube-persistent-storage --tests         # WAL, segments, recovery
 cargo test -p danube-iceberg --tests                    # Parquet + Iceberg, local only
+cargo test -p danube-broker --features lakehouse --bin danube lakehouse   # export settings, supervisor
 cargo test -p danube-broker --bin danube cli::          # CLI tree + `danube up` parsing
 ```
 

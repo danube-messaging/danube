@@ -47,4 +47,4 @@ jobs:
       - name: Run lakehouse tests (danube-iceberg + broker startup)
         run: |
           cargo test -p danube-iceberg
-          cargo test -p danube-broker --features lakehouse --bin danube lakehouse_startup_tests
+          cargo test -p danube-broker --features lakehouse --bin danube lakehouse

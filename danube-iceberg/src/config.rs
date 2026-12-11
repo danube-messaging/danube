@@ -25,6 +25,49 @@ pub struct Config {
     /// Polling configuration.
     #[serde(default)]
     pub polling: PollingConfig,
+    /// Partitioning of new tables on `publish_ts`: `day` (default), `hour` or `none`.
+    /// Existing tables keep their spec.
+    #[serde(default)]
+    pub partition: Partitioning,
+}
+
+/// Iceberg partitioning applied when a table is created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Partitioning {
+    /// `day(publish_ts)`.
+    #[default]
+    Day,
+    /// `hour(publish_ts)`.
+    Hour,
+    /// Unpartitioned.
+    None,
+}
+
+impl Partitioning {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Partitioning::Day => "day",
+            Partitioning::Hour => "hour",
+            Partitioning::None => "none",
+        }
+    }
+}
+
+impl std::str::FromStr for Partitioning {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "day" => Ok(Partitioning::Day),
+            "hour" => Ok(Partitioning::Hour),
+            "none" => Ok(Partitioning::None),
+            other => anyhow::bail!(
+                "invalid partitioning '{}': expected day, hour or none",
+                other
+            ),
+        }
+    }
 }
 
 /// Broker connection settings.
@@ -91,7 +134,7 @@ impl BrokerConfig {
 }
 
 /// Object storage configuration.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct StorageConfig {
     /// Storage backend type: "s3", "gcs", "azure", "fs".
     pub backend: String,
@@ -106,7 +149,7 @@ pub struct StorageConfig {
 }
 
 /// Per-topic export configuration.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TopicConfig {
     /// Namespace (e.g., "default").
     pub namespace: String,
@@ -116,6 +159,9 @@ pub struct TopicConfig {
     pub table_name: String,
     /// Optional per-topic compaction overrides.
     pub compaction: Option<CompactionConfig>,
+    /// Optional per-topic partitioning override for new tables.
+    #[serde(default)]
+    pub partition: Option<Partitioning>,
 }
 
 impl TopicConfig {
@@ -131,7 +177,7 @@ impl TopicConfig {
 }
 
 /// Compaction thresholds for Parquet file generation.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct CompactionConfig {
     /// Buffered payload size in MB that triggers a flush, also the rolling Parquet
     /// file size (default: 64). Payloads compress well, so files are usually smaller.
@@ -174,7 +220,7 @@ impl Default for PollingConfig {
 /// - `"glue"` — AWS Glue Data Catalog
 /// - `"s3tables"` — AWS S3 Tables (managed Iceberg)
 /// - `"none"` — Parquet-only mode (no catalog integration)
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, Deserialize)]
 pub struct CatalogConfig {
     /// Catalog type: "rest", "glue", "s3tables", or "none".
     #[serde(rename = "type", default = "default_catalog_type")]

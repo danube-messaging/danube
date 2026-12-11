@@ -38,9 +38,12 @@ pub async fn build_catalog(
 
             let storage_factory = Arc::new(rest_storage_factory(&storage.backend)?);
 
+            let mut properties = rest_file_io_defaults(storage);
+            properties.extend(config.properties.clone());
+
             let cat = RestCatalogBuilder::default()
                 .with_storage_factory(storage_factory)
-                .load(&config.name, config.properties.clone())
+                .load(&config.name, properties)
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to build REST catalog: {}", e))?;
             Arc::new(cat)
@@ -95,9 +98,69 @@ fn rest_storage_factory(
     })
 }
 
+/// File IO properties for REST catalogs, taken from the storage settings so the
+/// same credentials are not configured twice. Catalog properties override them.
+#[cfg_attr(not(feature = "rest"), allow(dead_code))]
+fn rest_file_io_defaults(storage: &StorageConfig) -> std::collections::HashMap<String, String> {
+    let mut props = std::collections::HashMap::new();
+    if storage.backend != "s3" {
+        return props;
+    }
+    let opts = &storage.options;
+    for (from, to) in [
+        ("endpoint", "s3.endpoint"),
+        ("region", "s3.region"),
+        ("access_key", "s3.access-key-id"),
+        ("secret_key", "s3.secret-access-key"),
+        ("session_token", "s3.session-token"),
+    ] {
+        if let Some(v) = opts.get(from) {
+            props.insert(to.to_string(), v.clone());
+        }
+    }
+    // Custom endpoints (MinIO, Ceph, ...) usually need path-style requests.
+    let vhost = opts
+        .get("virtual_host_style")
+        .map(|v| matches!(v.as_str(), "true" | "1" | "yes"))
+        .unwrap_or(!opts.contains_key("endpoint"));
+    if !vhost {
+        props.insert("s3.path-style-access".to_string(), "true".to_string());
+    }
+    props
+}
+
 #[cfg(all(test, feature = "rest"))]
 mod tests {
-    use super::rest_storage_factory;
+    use super::{rest_file_io_defaults, rest_storage_factory};
+    use crate::config::StorageConfig;
+
+    #[test]
+    fn rest_file_io_defaults_reuse_s3_storage_credentials() {
+        let storage = StorageConfig {
+            backend: "s3".into(),
+            root: "s3://lake/danube".into(),
+            output_prefix: "iceberg".into(),
+            options: [
+                ("endpoint".to_string(), "http://minio:9000".to_string()),
+                ("access_key".to_string(), "ak".to_string()),
+                ("secret_key".to_string(), "sk".to_string()),
+                ("region".to_string(), "us-east-1".to_string()),
+            ]
+            .into(),
+        };
+        let p = rest_file_io_defaults(&storage);
+        assert_eq!(p["s3.endpoint"], "http://minio:9000");
+        assert_eq!(p["s3.access-key-id"], "ak");
+        assert_eq!(p["s3.secret-access-key"], "sk");
+        assert_eq!(p["s3.region"], "us-east-1");
+        assert_eq!(p["s3.path-style-access"], "true");
+
+        let fs = StorageConfig {
+            backend: "fs".into(),
+            ..storage
+        };
+        assert!(rest_file_io_defaults(&fs).is_empty());
+    }
     use iceberg_storage_opendal::OpenDalStorageFactory;
 
     #[test]

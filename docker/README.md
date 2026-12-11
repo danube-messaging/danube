@@ -57,6 +57,10 @@ docker exec danube-broker1 danube topic branch /default/agent-tasks /default/age
 docker exec -i danube-broker1 danube apply -f - < cluster-state.yaml
 ```
 
+## Lakehouse Quickstart
+
+[`docker/lakehouse`](lakehouse/README.md) runs Danube with MinIO and an Iceberg REST catalog, and exports a topic to an Iceberg table you can query with DuckDB.
+
 ## Single-Container Standalone Mode
 
 ```bash

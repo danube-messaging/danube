@@ -22,8 +22,9 @@ use danube_core::admin_proto::{
     ConfigureWalRetentionRequest, ConfigureWalRetentionResponse, ConfigureWriteBufferRequest,
     ConfigureWriteBufferResponse, DesiredStateApplyResponse, DesiredStatePlanResponse,
     DesiredStateRequest, Empty, ExportClusterConfigRequest, ExportClusterConfigResponse,
-    JoinClusterRequest, JoinClusterResponse, ObjectStoreConfigResponse, PlannedAction,
-    PromoteNodeRequest, PromoteNodeResponse, RemoveNodeRequest, RemoveNodeResponse,
+    JoinClusterRequest, JoinClusterResponse, LakehouseConfigResponse, LakehouseStatusRequest,
+    LakehouseStatusResponse, ObjectStoreConfigResponse, PlannedAction, PromoteNodeRequest,
+    PromoteNodeResponse, RemoveNodeRequest, RemoveNodeResponse, UpdateLakehouseConfigRequest,
 };
 use danube_core::metadata::{MetaOptions, MetadataStore};
 use danube_core::proto::{
@@ -483,6 +484,16 @@ impl ClusterAdmin for DanubeAdminImpl {
                         .map(|e| redact_url_password(e))
                         .collect::<Vec<_>>()
                 ),
+            });
+        }
+
+        if let Some(ref lh) = manifest.lakehouse {
+            let lh = lh.clone().normalized();
+            self.store_lakehouse_spec(&lh).await?;
+            applied.push(PlannedAction {
+                kind: "update_config".to_string(),
+                resource: "cluster/lakehouse".to_string(),
+                details: crate::admin::desired_state::lakehouse_details(&lh),
             });
         }
 
@@ -972,6 +983,75 @@ impl ClusterAdmin for DanubeAdminImpl {
             success: true,
             message: "Updated cluster WAL and retention configuration".to_string(),
         }))
+    }
+
+    async fn get_lakehouse_config(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<LakehouseConfigResponse>, Status> {
+        let security_context = get_security_context(&request)?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
+        let spec = self.load_lakehouse_spec().await?;
+        Ok(Response::new(
+            self.lakehouse_config_response(spec.as_ref()).await,
+        ))
+    }
+
+    async fn update_lakehouse_config(
+        &self,
+        request: Request<UpdateLakehouseConfigRequest>,
+    ) -> Result<Response<LakehouseConfigResponse>, Status> {
+        let security_context = get_security_context(&request)?;
+        let req = request.into_inner();
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
+        let spec = self.update_lakehouse(&req).await?;
+
+        let _ = crate::audit::record_audit_event(
+            &self.resources.store,
+            security_context.principal.principal_name(),
+            "update_lakehouse_config",
+            "cluster",
+            serde_json::json!({
+                "reset": req.reset,
+                "catalog_type": req.catalog.as_ref().map(|c| c.r#type.clone()),
+                "enable_topics": req.enable_topics.iter().map(|t| t.topic.clone()).collect::<Vec<_>>(),
+                "disable_topics": req.disable_topics,
+            }),
+        )
+        .await;
+        info!(reset = req.reset, "lakehouse configuration updated");
+
+        Ok(Response::new(
+            self.lakehouse_config_response(spec.as_ref()).await,
+        ))
+    }
+
+    async fn get_lakehouse_status(
+        &self,
+        request: Request<LakehouseStatusRequest>,
+    ) -> Result<Response<LakehouseStatusResponse>, Status> {
+        let security_context = get_security_context(&request)?;
+        let req = request.into_inner();
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
+        Ok(Response::new(self.lakehouse_status(&req.topic).await?))
     }
 
     async fn configure_load_manager(

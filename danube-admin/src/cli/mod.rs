@@ -4,6 +4,7 @@ pub mod cluster;
 pub mod connection;
 pub mod consume;
 pub mod context;
+pub(crate) mod lakehouse;
 pub mod namespaces;
 pub mod produce;
 pub mod schema_helpers;

@@ -41,12 +41,13 @@
 //! - Crash after Parquet write but before the Iceberg commit: the offsets are
 //!   exported again on restart. The orphan Parquet file is never referenced.
 //! - Crash after the Iceberg commit but before the checkpoint file: on restart
-//!   the worker reads the offset from the table's snapshot (`danube.offsets`),
+//!   the worker reads the offset from the table's snapshot (`danube.offset.<topic>`),
 //!   so the batch is not committed twice.
 //! - Parquet-only mode (`catalog.type: none`) has no snapshots and relies on
 //!   the checkpoint file alone (at-least-once).
 
 use crate::checkpoint::{Checkpoint, CheckpointStore};
+use crate::config::Partitioning;
 use crate::config::{CompactionConfig, TopicConfig};
 use crate::metrics::{
     record_error, LAKEHOUSE_BUFFERED_BYTES, LAKEHOUSE_COMMITS_TOTAL, LAKEHOUSE_FLUSH_LATENCY_MS,
@@ -54,20 +55,16 @@ use crate::metrics::{
 };
 use crate::schema::{self, SchemaMode};
 use crate::schema_resolver::SchemaResolver;
-use crate::segment_reader::{self, DecodedMessage};
+use crate::segment_reader::DecodedMessage;
+use crate::source::{RemoteSegmentSource, SegmentRef, SegmentSource};
 use crate::storage::StorageHandle;
 use crate::table_manager::{self, TableManager};
 use crate::writer;
 use danube_client::DanubeClient;
-use danube_core::proto::{
-    storage_service_client::StorageServiceClient, ListSegmentDescriptorsRequest,
-    SegmentDescriptorProto,
-};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tonic::transport::Channel;
 use tracing::{debug, error, info, warn};
 
 /// Maximum number of retries for schema resolution before falling back.
@@ -216,9 +213,12 @@ pub struct TopicWorker {
     storage: Arc<StorageHandle>,
     output_prefix: String,
     checkpoint_store: CheckpointStore,
-    /// Danube client — provides the connection pool (TLS, mTLS and token as configured)
-    /// and the schema registry client.
-    danube_client: DanubeClient,
+    /// Where sealed segments are listed and read.
+    source: Arc<dyn SegmentSource>,
+    /// Partitioning for a table this worker creates.
+    partitioning: Partitioning,
+    /// Danube partition number when the topic is `-part-N`.
+    partition_id: Option<i32>,
     poll_interval: Duration,
     /// Iceberg table manager (None = Parquet-only mode).
     table_manager: Option<TableManager>,
@@ -240,18 +240,37 @@ impl TopicWorker {
     ) -> Self {
         let table_manager = catalog.map(TableManager::new);
         let schema_resolver = SchemaResolver::new(danube_client.clone());
+        let source: Arc<dyn SegmentSource> =
+            Arc::new(RemoteSegmentSource::new(danube_client, storage.clone()));
+        let partitioning = topic_config.partition.unwrap_or_default();
+        let partition_id = schema::partition_of_topic(&topic_config.fully_qualified_topic());
         Self {
             topic_config,
             compaction,
             storage,
             checkpoint_store: CheckpointStore::new(&output_prefix),
             output_prefix,
-            danube_client,
+            source,
+            partitioning,
+            partition_id,
             poll_interval: Duration::from_secs(poll_interval_seconds),
             table_manager,
             schema_resolver,
             budget: None,
         }
+    }
+
+    /// Lists and reads segments through `source` instead of the broker RPC and
+    /// object store (embedded mode uses the broker's own storage).
+    pub fn with_segment_source(mut self, source: Arc<dyn SegmentSource>) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Partitioning used when this worker creates the table.
+    pub fn with_partitioning(mut self, partitioning: Partitioning) -> Self {
+        self.partitioning = partitioning;
+        self
     }
 
     /// Shares `budget` with other workers: all flush early once it is exceeded.
@@ -268,16 +287,6 @@ impl TopicWorker {
     pub async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
         let fq_topic = self.topic_config.fully_qualified_topic();
         info!(topic = %fq_topic, "starting topic worker");
-
-        // Get a gRPC channel from the shared connection pool.
-        let channel = match self.get_broker_channel().await {
-            Ok(ch) => ch,
-            Err(e) => {
-                error!(topic = %fq_topic, error = %e, "failed to get broker channel, worker exiting");
-                return;
-            }
-        };
-        let mut client = StorageServiceClient::new(channel);
 
         let Some(mut checkpoint) = self.load_start_checkpoint(&fq_topic, &mut shutdown).await
         else {
@@ -320,10 +329,16 @@ impl TopicWorker {
 
             // ── Poll for new sealed segments ────────────────────────────
             let segments = match self
-                .poll_segment_descriptors(&mut client, &fq_topic, buf.covered_through)
+                .source
+                .list_segments(&fq_topic, buf.covered_through)
                 .await
             {
-                Ok(descs) => descs,
+                Ok(descs) => {
+                    if !descs.is_empty() {
+                        debug!(topic = %fq_topic, segments = descs.len(), "discovered new segments");
+                    }
+                    descs
+                }
                 Err(e) => {
                     record_error(&fq_topic, "poll");
                     warn!(topic = %fq_topic, error = %e, "segment poll failed, will retry");
@@ -336,11 +351,6 @@ impl TopicWorker {
             };
 
             // ── Process each segment ────────────────────────────────────
-            let topic_path = format!(
-                "{}/{}",
-                self.topic_config.namespace, self.topic_config.topic
-            );
-
             for seg in &segments {
                 if *shutdown.borrow() {
                     break;
@@ -349,7 +359,6 @@ impl TopicWorker {
                 if let Err(e) = self
                     .process_segment(
                         seg,
-                        &topic_path,
                         &fq_topic,
                         &mut buf,
                         &mut schema_mode,
@@ -464,8 +473,7 @@ impl TopicWorker {
     /// stops this poll cycle so later segments are not buffered out of order.
     async fn process_segment(
         &mut self,
-        seg: &SegmentDescriptorProto,
-        topic_path: &str,
+        seg: &SegmentRef,
         fq_topic: &str,
         buf: &mut BufferState,
         schema_mode: &mut Option<SchemaMode>,
@@ -478,14 +486,13 @@ impl TopicWorker {
             return Ok(());
         }
 
-        let decode_result =
-            match segment_reader::read_segment(&self.storage, topic_path, &seg.segment_id).await {
-                Ok(result) => result,
-                Err(e) => {
-                    record_error(fq_topic, "read");
-                    anyhow::bail!("failed to read segment {}: {}", seg.segment_id, e);
-                }
-            };
+        let decode_result = match self.source.read_segment(fq_topic, seg).await {
+            Ok(result) => result,
+            Err(e) => {
+                record_error(fq_topic, "read");
+                anyhow::bail!("failed to read segment {}: {}", seg.segment_id, e);
+            }
+        };
 
         let is_corrupt = decode_result.corrupt_at_offset.is_some();
         let mut messages = decode_result.messages;
@@ -690,45 +697,6 @@ impl TopicWorker {
     // Segment polling
     // -----------------------------------------------------------------------
 
-    /// Get a gRPC channel from the shared DanubeClient connection pool.
-    ///
-    /// All workers share one connection (HTTP/2 multiplexed) with TLS/mTLS
-    /// handled transparently by the DanubeClient's ConnectionManager.
-    async fn get_broker_channel(&self) -> anyhow::Result<Channel> {
-        self.danube_client
-            .get_service_channel()
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to get broker channel: {}", e))
-    }
-
-    /// Poll the broker for new sealed segment descriptors (metadata only).
-    ///
-    /// `after_offset` is the last offset already covered; `None` lists every
-    /// completed segment, including the one starting at offset 0.
-    async fn poll_segment_descriptors(
-        &self,
-        client: &mut StorageServiceClient<Channel>,
-        fq_topic: &str,
-        after_offset: Option<u64>,
-    ) -> anyhow::Result<Vec<SegmentDescriptorProto>> {
-        let request = ListSegmentDescriptorsRequest {
-            topic: fq_topic.to_string(),
-            after_offset,
-        };
-
-        let response = client.list_segment_descriptors(request).await?.into_inner();
-
-        if !response.segments.is_empty() {
-            debug!(
-                topic = %fq_topic,
-                segments = response.segments.len(),
-                "discovered new segments"
-            );
-        }
-
-        Ok(response.segments)
-    }
-
     // -----------------------------------------------------------------------
     // Flush helpers
     // -----------------------------------------------------------------------
@@ -818,14 +786,20 @@ impl TopicWorker {
         }
 
         let fq_topic = self.topic_config.fully_qualified_topic();
-        let build_batch = |messages: &[DecodedMessage]| match mode {
-            SchemaMode::Envelope => schema::messages_to_envelope_batch(messages),
-            SchemaMode::Registry {
-                schema_id,
-                schema,
-                payload_format,
-                ..
-            } => schema::messages_to_registry_batch(messages, schema, payload_format, *schema_id),
+        let partition_id = self.partition_id;
+        let build_batch = |messages: &[DecodedMessage]| {
+            let batch = match mode {
+                SchemaMode::Envelope => schema::messages_to_envelope_batch(messages),
+                SchemaMode::Registry {
+                    schema_id,
+                    schema,
+                    payload_format,
+                    ..
+                } => {
+                    schema::messages_to_registry_batch(messages, schema, payload_format, *schema_id)
+                }
+            }?;
+            schema::append_export_columns(batch, messages, partition_id)
         };
 
         // Build RecordBatch from buffered messages
@@ -837,7 +811,8 @@ impl TopicWorker {
             let relative_path = parquet_only_relative_path(
                 &self.output_prefix,
                 &self.topic_config.namespace,
-                &self.topic_config.topic,
+                // The table name, so every partition of a topic lands in one directory.
+                &self.topic_config.table_name,
             );
             write_parquet_only(&self.storage, &relative_path, &batch).await?;
 
@@ -858,10 +833,11 @@ impl TopicWorker {
 
         // Loaded fresh from the catalog on every flush.
         let mut table = tm
-            .get_or_create_table(
+            .get_or_create_partitioned_table(
                 &self.topic_config.namespace,
                 &self.topic_config.table_name,
                 &batch.schema(),
+                self.partitioning,
             )
             .await?;
 
@@ -909,49 +885,15 @@ impl TopicWorker {
             }
         }
 
-        // Re-project the batch to the Iceberg table's Arrow schema.
-        //
-        // iceberg-rust's ParquetWriter matches columns by Iceberg field ID
-        // (stored in Arrow metadata as "PARQUET:field_id"). Our RecordBatch
-        // comes from the segment decoder and lacks these IDs. We solve this
-        // by converting the Iceberg schema → Arrow schema (with IDs) and
-        // rebuilding the batch with that schema.
-        //
-        // Additionally, Iceberg's type mapping uses Large variants for
-        // variable-length types (Binary→LargeBinary, Utf8→LargeUtf8),
-        // so we cast columns where the types differ.
+        // Re-project the batch to the Iceberg table's Arrow schema (field IDs,
+        // column order, Large* types). See `project_to_schema`.
         let iceberg_schema = table.metadata().current_schema();
         let iceberg_arrow_schema: arrow_schema::Schema = iceberg_schema
             .as_ref()
             .try_into()
             .map_err(|e| anyhow::anyhow!("failed to convert Iceberg schema to Arrow: {}", e))?;
 
-        let target_schema = std::sync::Arc::new(iceberg_arrow_schema);
-        let mut casted_columns = Vec::with_capacity(batch.num_columns());
-
-        for (i, target_field) in target_schema.fields().iter().enumerate() {
-            let source_col = batch.column(i);
-            if source_col.data_type() != target_field.data_type() {
-                let casted =
-                    arrow_cast::cast::cast(source_col, target_field.data_type()).map_err(|e| {
-                        anyhow::anyhow!(
-                            "failed to cast column '{}' from {:?} to {:?}: {}",
-                            target_field.name(),
-                            source_col.data_type(),
-                            target_field.data_type(),
-                            e
-                        )
-                    })?;
-                casted_columns.push(casted);
-            } else {
-                casted_columns.push(source_col.clone());
-            }
-        }
-
-        let batch =
-            arrow_array::RecordBatch::try_new(target_schema, casted_columns).map_err(|e| {
-                anyhow::anyhow!("failed to re-project batch with Iceberg field IDs: {}", e)
-            })?;
+        let batch = project_to_schema(&batch, std::sync::Arc::new(iceberg_arrow_schema))?;
 
         // Write data files through iceberg's writer pipeline.
         // This produces Parquet files with full column-level statistics.
@@ -1055,14 +997,57 @@ mod buffer_tests {
     }
 }
 
+/// Re-projects `batch` onto the table's Arrow schema, matching columns by name.
+///
+/// iceberg-rust's ParquetWriter matches columns by Iceberg field ID (stored in
+/// Arrow field metadata), which our decoded batches lack, so the batch is rebuilt
+/// with the table's schema. Matching by name (not position) keeps older tables
+/// working when columns were appended by schema evolution in a different order.
+/// Table columns missing from the batch are filled with nulls (they must be
+/// optional), and types are cast where they differ (Iceberg maps strings and
+/// binaries to the Large variants).
+pub(crate) fn project_to_schema(
+    batch: &arrow_array::RecordBatch,
+    target_schema: Arc<arrow_schema::Schema>,
+) -> anyhow::Result<arrow_array::RecordBatch> {
+    let mut columns = Vec::with_capacity(target_schema.fields().len());
+    for target_field in target_schema.fields() {
+        let column = match batch.column_by_name(target_field.name()) {
+            Some(source_col) if source_col.data_type() == target_field.data_type() => {
+                source_col.clone()
+            }
+            Some(source_col) => arrow_cast::cast::cast(source_col, target_field.data_type())
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "failed to cast column '{}' from {:?} to {:?}: {}",
+                        target_field.name(),
+                        source_col.data_type(),
+                        target_field.data_type(),
+                        e
+                    )
+                })?,
+            None if target_field.is_nullable() => {
+                arrow_array::new_null_array(target_field.data_type(), batch.num_rows())
+            }
+            None => anyhow::bail!(
+                "table column '{}' is required but missing from the exported batch",
+                target_field.name()
+            ),
+        };
+        columns.push(column);
+    }
+    arrow_array::RecordBatch::try_new(target_schema, columns)
+        .map_err(|e| anyhow::anyhow!("failed to re-project batch with Iceberg field IDs: {}", e))
+}
+
 pub(crate) fn parquet_only_relative_path(
     output_prefix: &str,
     namespace: &str,
-    topic: &str,
+    table: &str,
 ) -> String {
     let date_partition = chrono::Utc::now().format("%Y-%m-%d");
     let clean_prefix = output_prefix.trim_matches('/');
-    let clean_topic = topic.trim_start_matches('/');
+    let clean_topic = table.trim_start_matches('/');
     if clean_prefix.is_empty() {
         format!(
             "{}/{}/date={}/part-{}.parquet",

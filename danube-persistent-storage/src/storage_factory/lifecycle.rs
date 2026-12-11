@@ -371,6 +371,37 @@ impl StorageFactory {
         Ok(completed_segments_after(descriptors, after_offset))
     }
 
+    /// Reads the whole durable object of a sealed segment listed by
+    /// [`list_segment_descriptors`](Self::list_segment_descriptors).
+    ///
+    /// Follows `object_topic` for segments shared with a branched topic. Fails when
+    /// the cluster has no durable store (local-only storage).
+    pub async fn read_segment_bytes(
+        &self,
+        topic_name: &str,
+        segment_id: &str,
+        object_topic: Option<&str>,
+    ) -> Result<Vec<u8>, PersistentStorageError> {
+        let Some(durable_store) = self.current_durable_store() else {
+            return Err(PersistentStorageError::Other(
+                "no durable store: cluster storage is local-only".to_string(),
+            ));
+        };
+        let topic_path = normalize_topic_path(topic_name);
+        let effective_topic = object_topic.unwrap_or(&topic_path);
+        let key = crate::durable_store::segment_object_path(effective_topic, segment_id);
+        let mut reader = durable_store.open_segment_reader(&key, 0).await?;
+        let mut bytes = Vec::with_capacity(reader.remaining_bytes() as usize);
+        loop {
+            let chunk = reader.read_chunk(4 * 1024 * 1024).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok(bytes)
+    }
+
     /// Zero-copy branch sealed segment descriptors from `source_topic` into `target_topic`
     /// up to optional `max_offset`, incrementing reference counts on shared segments.
     pub async fn branch_topic_segments(

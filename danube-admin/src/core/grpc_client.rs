@@ -351,6 +351,39 @@ impl AdminGrpcClient {
         self.execute_with_timeout(fut).await
     }
 
+    pub async fn get_lakehouse_config(&self) -> Result<admin::LakehouseConfigResponse> {
+        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        );
+        let fut = async move { client.get_lakehouse_config(admin::Empty {}).await };
+        self.execute_with_timeout(fut).await
+    }
+
+    pub async fn update_lakehouse_config(
+        &self,
+        req: admin::UpdateLakehouseConfigRequest,
+    ) -> Result<admin::LakehouseConfigResponse> {
+        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        );
+        let fut = async move { client.update_lakehouse_config(req).await };
+        self.execute_with_timeout(fut).await
+    }
+
+    pub async fn get_lakehouse_status(
+        &self,
+        req: admin::LakehouseStatusRequest,
+    ) -> Result<admin::LakehouseStatusResponse> {
+        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        );
+        let fut = async move { client.get_lakehouse_status(req).await };
+        self.execute_with_timeout(fut).await
+    }
+
     pub async fn export_cluster_config(
         &self,
         req: admin::ExportClusterConfigRequest,

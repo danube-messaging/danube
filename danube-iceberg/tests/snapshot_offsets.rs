@@ -1,12 +1,10 @@
 //! # Committed offsets in Iceberg snapshots
 //!
-//! Every data commit records `topic → last exported offset` in the snapshot
-//! summary (`danube.offsets`). A restarted worker resumes from it, so a crash
+//! Every data commit records the topic's last exported offset in the snapshot
+//! summary (`danube.offset.<topic>`). A restarted worker resumes from it, so a crash
 //! between the Iceberg commit and the checkpoint file cannot export a batch twice.
 
-use danube_iceberg::table_manager::{
-    committed_offset, committed_offsets, TableManager, DANUBE_OFFSETS_PROPERTY,
-};
+use danube_iceberg::table_manager::{committed_offset, offset_property, TableManager};
 use iceberg::io::MemoryStorageFactory;
 use iceberg::memory::{MemoryCatalogBuilder, MEMORY_CATALOG_WAREHOUSE};
 use iceberg::spec::{DataContentType, DataFile, DataFileBuilder, DataFileFormat, Struct};
@@ -108,7 +106,7 @@ async fn foreign_snapshots_without_offsets_are_skipped() {
         .await
         .unwrap();
 
-    // Another writer (a compaction job, say) appends without danube.offsets.
+    // Another writer (a compaction job, say) appends without a danube.offset.* key.
     let tx = Transaction::new(&table);
     let tx = tx
         .fast_append()
@@ -122,17 +120,16 @@ async fn foreign_snapshots_without_offsets_are_skipped() {
         .unwrap()
         .summary()
         .additional_properties
-        .contains_key(DANUBE_OFFSETS_PROPERTY));
+        .contains_key(&offset_property("/default/events")));
 
     assert_eq!(committed_offset(&table, "/default/events"), Some(42));
 
-    // The next danube commit keeps the map intact.
+    // A partition of another topic committing to the same table does not hide
+    // or overwrite this topic's offset.
     let table = tm
-        .commit_data_files(&table, vec![data_file("b")], "/default/events", 50)
+        .commit_data_files(&table, vec![data_file("b")], "/default/events-part-1", 7)
         .await
         .unwrap();
-    assert_eq!(
-        committed_offsets(&table),
-        [("/default/events".to_string(), 50)].into_iter().collect()
-    );
+    assert_eq!(committed_offset(&table, "/default/events"), Some(42));
+    assert_eq!(committed_offset(&table, "/default/events-part-1"), Some(7));
 }

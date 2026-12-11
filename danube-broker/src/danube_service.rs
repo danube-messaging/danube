@@ -193,6 +193,13 @@ impl DanubeService {
 
         let lakehouse_runtime =
             start_lakehouse_runtime_if_enabled(self.service_config.node_role).await?;
+        let lakehouse_supervisor = start_lakehouse_supervisor(
+            self.mode,
+            self.service_config.node_role,
+            lakehouse_runtime.is_some(),
+            self.broker.clone(),
+            self.meta_store.clone(),
+        );
 
         // ----- Mode-specific startup
         match self.mode {
@@ -223,6 +230,7 @@ impl DanubeService {
         }
 
         shutdown_lakehouse_runtime(lakehouse_runtime).await;
+        shutdown_lakehouse_supervisor(lakehouse_supervisor).await;
 
         // ----- Wait for dedicated admin server to complete (if started)
         if let Some(handle) = admin_handle {
@@ -1743,6 +1751,53 @@ async fn start_lakehouse_runtime_if_enabled(node_role: NodeRole) -> Result<Optio
     }
     Ok(None)
 }
+
+/// Starts cluster-managed lakehouse export (settings in Raft, owned topics only).
+/// Not on edge nodes, `--role broker` nodes, or when a YAML pipeline is running.
+#[cfg(feature = "lakehouse")]
+fn start_lakehouse_supervisor(
+    mode: BrokerMode,
+    node_role: NodeRole,
+    yaml_runtime_running: bool,
+    broker: Arc<BrokerService>,
+    meta_store: MetadataStorage,
+) -> Option<crate::lakehouse::supervisor::LakehouseSupervisor> {
+    if mode == BrokerMode::Edge || node_role != NodeRole::All {
+        return None;
+    }
+    if yaml_runtime_running {
+        info!(
+            "DANUBE_LAKEHOUSE_CONFIG is set: cluster lakehouse settings are ignored on this node"
+        );
+        return None;
+    }
+    Some(crate::lakehouse::supervisor::LakehouseSupervisor::spawn(
+        broker, meta_store,
+    ))
+}
+
+#[cfg(not(feature = "lakehouse"))]
+fn start_lakehouse_supervisor(
+    _mode: BrokerMode,
+    _node_role: NodeRole,
+    _yaml_runtime_running: bool,
+    _broker: Arc<BrokerService>,
+    _meta_store: MetadataStorage,
+) -> Option<()> {
+    None
+}
+
+#[cfg(feature = "lakehouse")]
+async fn shutdown_lakehouse_supervisor(
+    supervisor: Option<crate::lakehouse::supervisor::LakehouseSupervisor>,
+) {
+    if let Some(s) = supervisor {
+        s.shutdown().await;
+    }
+}
+
+#[cfg(not(feature = "lakehouse"))]
+async fn shutdown_lakehouse_supervisor(_supervisor: Option<()>) {}
 
 #[cfg(feature = "lakehouse")]
 async fn shutdown_lakehouse_runtime(runtime: Option<danube_iceberg::LakehouseRuntime>) {
