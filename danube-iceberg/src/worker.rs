@@ -432,7 +432,7 @@ impl TopicWorker {
                         .as_ref()
                         .and_then(|t| table_manager::committed_offset(t, fq_topic));
                     if let Some(c) = committed {
-                        if checkpoint.last_offset.map_or(true, |f| c > f) {
+                        if checkpoint.last_offset.is_none_or(|f| c > f) {
                             info!(
                                 topic = %fq_topic,
                                 snapshot_offset = c,
@@ -440,6 +440,9 @@ impl TopicWorker {
                                 "resuming from the offset committed in the iceberg snapshot"
                             );
                             checkpoint.last_offset = Some(c);
+                            // Write it back so `lakehouse status` (which reads the
+                            // checkpoint file) is not behind until the next flush.
+                            self.save_checkpoint(&checkpoint, fq_topic).await;
                         }
                     }
                     return Some(checkpoint);
@@ -864,6 +867,14 @@ impl TopicWorker {
                     "part of the buffer is already committed, exporting only newer offsets"
                 );
                 buf.messages.retain(|m| m.offset > committed);
+                if buf.messages.is_empty() {
+                    // Everything after `committed` up to `through` is missing from the
+                    // segments (a corrupt tail or a clamped end): nothing to write.
+                    checkpoint.last_offset = Some(through);
+                    self.save_checkpoint(checkpoint, &fq_topic).await;
+                    buf.cover_through(through);
+                    return Ok(());
+                }
                 batch = build_batch(&buf.messages)?;
             }
         }
@@ -1124,5 +1135,163 @@ mod parquet_only_tests {
 
         let meta = storage.store.head(&storage.path(&rel)).await.unwrap();
         assert!(meta.size > 0);
+    }
+}
+
+#[cfg(test)]
+mod flush_tests {
+    use super::*;
+    use crate::config::StorageConfig;
+    use danube_core::message::{MessageID, StreamMessage};
+    use iceberg::io::MemoryStorageFactory;
+    use iceberg::memory::{MemoryCatalogBuilder, MEMORY_CATALOG_WAREHOUSE};
+    use iceberg::CatalogBuilder;
+    use std::collections::HashMap;
+
+    fn msg(offset: u64) -> DecodedMessage {
+        DecodedMessage {
+            offset,
+            message: StreamMessage {
+                request_id: 0,
+                msg_id: MessageID {
+                    producer_id: 0,
+                    topic_name: "/default/events".to_string(),
+                    broker_addr: String::new(),
+                    topic_offset: offset,
+                },
+                payload: format!("m{offset}").into_bytes().into(),
+                publish_time: 1_720_000_000_000,
+                producer_name: "p".to_string(),
+                subscription_name: None,
+                attributes: HashMap::new(),
+                schema_id: None,
+                schema_version: None,
+                routing_key: None,
+                delivery_count: 0,
+            },
+        }
+    }
+
+    async fn worker(dir: &std::path::Path) -> TopicWorker {
+        let catalog: Arc<dyn iceberg::Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .with_storage_factory(Arc::new(MemoryStorageFactory))
+                .load(
+                    "c",
+                    HashMap::from([(
+                        MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        "/tmp/flush_tests_warehouse".to_string(),
+                    )]),
+                )
+                .await
+                .unwrap(),
+        );
+        let storage = Arc::new(
+            crate::storage::build_storage(&StorageConfig {
+                backend: "fs".into(),
+                root: dir.to_string_lossy().into_owned(),
+                output_prefix: "iceberg".into(),
+                options: HashMap::new(),
+            })
+            .unwrap(),
+        );
+        let client = DanubeClient::builder()
+            .service_url("http://127.0.0.1:1")
+            .build()
+            .await
+            .unwrap();
+        TopicWorker::new(
+            TopicConfig {
+                namespace: "default".into(),
+                topic: "events".into(),
+                table_name: "events".into(),
+                compaction: None,
+                partition: None,
+            },
+            CompactionConfig::default(),
+            storage,
+            "iceberg".into(),
+            client,
+            30,
+            Some(catalog),
+        )
+    }
+
+    /// A buffer whose remaining offsets are all already committed, while the
+    /// segments it covers end later (a corrupt tail), commits nothing and just
+    /// advances the checkpoint.
+    #[tokio::test]
+    async fn fully_committed_buffer_with_gap_commits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path()).await;
+        let mut checkpoint = Checkpoint::new("/default/events");
+
+        // First flush commits offsets 0..=3.
+        let mut buf = BufferState::new(None, None);
+        buf.messages = (0..4).map(msg).collect();
+        buf.cover_through(3);
+        w.flush_buffer(&mut buf, &SchemaMode::Envelope, &mut checkpoint)
+            .await
+            .unwrap();
+        let tm = w.table_manager.as_ref().unwrap();
+        let table = tm
+            .load_table_if_exists("default", "events")
+            .await
+            .unwrap()
+            .unwrap();
+        let snapshots = table.metadata().snapshots().count();
+        assert_eq!(
+            table_manager::committed_offset(&table, "/default/events"),
+            Some(3)
+        );
+
+        // Second buffer: offsets 2..=3 again, segment ends at 9 (4..=9 unreadable).
+        let mut buf = BufferState::new(None, None);
+        buf.messages = (2..4).map(msg).collect();
+        buf.cover_through(9);
+        w.flush_buffer(&mut buf, &SchemaMode::Envelope, &mut checkpoint)
+            .await
+            .unwrap();
+
+        let table = tm
+            .load_table_if_exists("default", "events")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            table.metadata().snapshots().count(),
+            snapshots,
+            "no empty commit"
+        );
+        assert_eq!(checkpoint.last_offset, Some(9));
+        assert!(buf.messages.is_empty());
+    }
+
+    /// An offset recovered from the snapshot is written back to the checkpoint
+    /// file, so `lakehouse status` (which reads the file) is current.
+    #[tokio::test]
+    async fn snapshot_recovery_writes_the_checkpoint_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = worker(dir.path()).await;
+        let mut checkpoint = Checkpoint::new("/default/events");
+        let mut buf = BufferState::new(None, None);
+        buf.messages = (0..5).map(msg).collect();
+        buf.cover_through(4);
+        w.flush_buffer(&mut buf, &SchemaMode::Envelope, &mut checkpoint)
+            .await
+            .unwrap();
+
+        // Lose the checkpoint file (crash between commit and checkpoint write).
+        let file = dir.path().join("iceberg/checkpoints/default/events.json");
+        std::fs::remove_file(&file).unwrap();
+
+        let (_tx, mut rx) = watch::channel(false);
+        let recovered = w
+            .load_start_checkpoint("/default/events", &mut rx)
+            .await
+            .unwrap();
+        assert_eq!(recovered.last_offset, Some(4));
+        let on_disk: Checkpoint = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(on_disk.last_offset, Some(4));
     }
 }

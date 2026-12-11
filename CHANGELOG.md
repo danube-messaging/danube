@@ -13,7 +13,10 @@ danube cluster lakehouse status
 * **Partitioned topics** export every partition into one table, with a `partition_id` column.
 * **Time partitioning.** Every row gets a `publish_ts` timestamp column, and new tables are partitioned by `day(publish_ts)` by default (`--partition hour|none`).
 * **Status.** Per topic or partition: owner broker, exported offset, durable offset and lag.
-* `DANUBE_LAKEHOUSE_CONFIG` still works and takes precedence on the node where it is set.
+* **Settings are checked when you set them.** A catalog without its required property (`uri` for rest, `warehouse` for glue, `table_bucket_arn` for s3tables) is rejected by the CLI and `danube apply`.
+* `danube topic lakehouse status` accepts a partition path (`/default/orders-part-0`).
+* `DANUBE_LAKEHOUSE_CONFIG` still works and takes precedence on the node where it is set. A token or `https://` address without `broker.tls_ca` is now refused at startup.
+* A registry schema with its own non-timestamp `publish_ts` field gets an unpartitioned table instead of failing table creation.
 * Parquet-only output (`catalog.type: none`) now goes to `{prefix}/{namespace}/{table}/` instead of `{prefix}/{namespace}/{topic}/`.
 
 ### Lakehouse export (`danube-iceberg`) fixes

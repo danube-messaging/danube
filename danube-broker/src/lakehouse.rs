@@ -185,6 +185,7 @@ impl LakehouseSpec {
     /// Checks values the CLI and `danube apply` can get wrong.
     pub(crate) fn validate(&self) -> Result<(), String> {
         validate_catalog_type(&self.catalog.type_)?;
+        validate_catalog_properties(&self.catalog)?;
         if let Some(p) = &self.partition {
             validate_partition(p)?;
         }
@@ -253,6 +254,30 @@ pub(crate) fn validate_catalog_type(t: &str) -> Result<(), String> {
             other
         )),
     }
+}
+
+/// Properties each catalog builder refuses to start without, checked here so a
+/// bad setting is rejected by the CLI instead of failing on every broker.
+fn validate_catalog_properties(catalog: &LakehouseCatalogSpec) -> Result<(), String> {
+    let required: &[&str] = match catalog.type_.as_str() {
+        "rest" => &["uri"],
+        "glue" => &["warehouse"],
+        "s3tables" => &["table_bucket_arn"],
+        _ => &[],
+    };
+    for key in required {
+        let present = catalog
+            .properties
+            .get(*key)
+            .is_some_and(|v| !v.trim().is_empty());
+        if !present {
+            return Err(format!(
+                "catalog type '{}' needs the '{}' property (--property {}=...)",
+                catalog.type_, key, key
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_partition(p: &str) -> Result<(), String> {
@@ -731,11 +756,18 @@ mod tests {
             catalog: Some(LakehouseCatalog {
                 r#type: "rest".into(),
                 name: String::new(),
-                properties: [("credential".to_string(), "<redacted>".to_string())].into(),
+                properties: [
+                    ("uri".to_string(), "http://polaris:8181".to_string()),
+                    ("credential".to_string(), "<redacted>".to_string()),
+                ]
+                .into(),
             }),
             ..Default::default()
         };
-        assert!(spec.apply_update(&redacted).is_err());
+        assert!(spec
+            .apply_update(&redacted)
+            .unwrap_err()
+            .contains("<redacted>"));
     }
 
     #[tokio::test]
@@ -775,6 +807,35 @@ mod tests {
         assert!(expand_exported_topic(&resources, "/default/missing")
             .await
             .is_empty());
+    }
+
+    #[test]
+    fn catalog_types_need_their_required_properties() {
+        let with = |t: &str, props: &[(&str, &str)]| LakehouseSpec {
+            catalog: LakehouseCatalogSpec {
+                type_: t.to_string(),
+                name: "c".to_string(),
+                properties: props
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+            },
+            ..Default::default()
+        };
+        assert!(with("rest", &[]).validate().unwrap_err().contains("'uri'"));
+        assert!(with("rest", &[("uri", " ")]).validate().is_err());
+        assert!(with("rest", &[("uri", "http://polaris:8181")])
+            .validate()
+            .is_ok());
+        assert!(with("glue", &[])
+            .validate()
+            .unwrap_err()
+            .contains("'warehouse'"));
+        assert!(with("s3tables", &[])
+            .validate()
+            .unwrap_err()
+            .contains("table_bucket_arn"));
+        assert!(with("none", &[]).validate().is_ok());
     }
 
     #[test]

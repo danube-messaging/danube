@@ -428,28 +428,43 @@ impl LakehouseRuntime {
     }
 }
 
-/// Highest offset exported for `topic` (`/ns/topic` or a partition), read from
-/// its checkpoint file in `storage`. `None` when nothing was exported yet.
+/// Reads exported offsets from checkpoint files, reusing one storage client
+/// across topics (status calls cover every partition of a topic).
 ///
-/// Cheap (one small read), so status calls can run it on any runtime.
-pub async fn exported_offset(storage: &StorageConfig, topic: &str) -> anyhow::Result<Option<u64>> {
-    let trimmed = topic.trim_start_matches('/');
-    let (namespace, name) = trimmed
-        .split_once('/')
-        .ok_or_else(|| anyhow::anyhow!("invalid topic path '{}'", topic))?;
-    let handle = storage::build_storage(storage)?;
-    let path = handle.path(&format!(
-        "{}/checkpoints/{}/{}.json",
-        storage.output_prefix, namespace, name
-    ));
-    use object_store::ObjectStoreExt;
-    let bytes = match handle.store.get(&path).await {
-        Ok(result) => result.bytes().await?,
-        Err(object_store::Error::NotFound { .. }) => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let checkpoint: checkpoint::Checkpoint = serde_json::from_slice(&bytes)?;
-    Ok(checkpoint.last_offset)
+/// Cheap (one small read per topic), so status calls can run it on any runtime.
+pub struct ExportedOffsetReader {
+    handle: StorageHandle,
+    output_prefix: String,
+}
+
+impl ExportedOffsetReader {
+    pub fn new(storage: &StorageConfig) -> anyhow::Result<Self> {
+        Ok(Self {
+            handle: storage::build_storage(storage)?,
+            output_prefix: storage.output_prefix.clone(),
+        })
+    }
+
+    /// Highest offset exported for `topic` (`/ns/topic` or a partition).
+    /// `None` when nothing was exported yet.
+    pub async fn exported_offset(&self, topic: &str) -> anyhow::Result<Option<u64>> {
+        use object_store::ObjectStoreExt;
+        let trimmed = topic.trim_start_matches('/');
+        let (namespace, name) = trimmed
+            .split_once('/')
+            .ok_or_else(|| anyhow::anyhow!("invalid topic path '{}'", topic))?;
+        let path = self.handle.path(&format!(
+            "{}/checkpoints/{}/{}.json",
+            self.output_prefix, namespace, name
+        ));
+        let bytes = match self.handle.store.get(&path).await {
+            Ok(result) => result.bytes().await?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let checkpoint: checkpoint::Checkpoint = serde_json::from_slice(&bytes)?;
+        Ok(checkpoint.last_offset)
+    }
 }
 
 /// Spawns `worker` on the current (lakehouse) runtime with its own stop signal.
@@ -488,9 +503,13 @@ async fn build_danube_client(broker: &BrokerConfig) -> anyhow::Result<danube_cli
         (None, Some(_), _) | (None, _, Some(_)) => {
             anyhow::bail!("broker.tls_cert/tls_key need broker.tls_ca")
         }
-        (None, None, None) if broker.tls && token.is_none() => {
-            anyhow::bail!("broker.tls is set but no broker.tls_ca was provided")
-        }
+        // A token (or https:// or broker.tls) means TLS. Without a CA the client's
+        // TLS config trusts no certificate and every call fails later with an
+        // unclear handshake error, so refuse at startup.
+        (None, None, None) if broker.wants_tls() => anyhow::bail!(
+            "broker.tls_ca is required: a token, an https:// address or broker.tls \
+             means TLS (Danube tokens need --auth tls or auto-tls)"
+        ),
         (None, None, None) => {}
     }
 
@@ -507,6 +526,23 @@ async fn build_danube_client(broker: &BrokerConfig) -> anyhow::Result<danube_cli
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn token_without_tls_ca_is_rejected_at_startup() {
+        let broker = BrokerConfig {
+            address: "localhost:6650".into(),
+            token: Some("jwt".into()),
+            ..Default::default()
+        };
+        let err = build_danube_client(&broker).await.unwrap_err().to_string();
+        assert!(err.contains("broker.tls_ca is required"), "{err}");
+
+        let plain = BrokerConfig {
+            address: "localhost:6650".into(),
+            ..Default::default()
+        };
+        assert!(build_danube_client(&plain).await.is_ok());
+    }
 
     #[tokio::test]
     async fn builds_and_shuts_down_isolated_lakehouse_runtime() {

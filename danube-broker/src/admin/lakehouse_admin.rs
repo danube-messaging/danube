@@ -141,23 +141,27 @@ impl DanubeAdminImpl {
                 notes: vec!["lakehouse export is not configured".to_string()],
             });
         };
+        // A filter is an exported topic or one of its partitions.
         let filter = (!filter.trim().is_empty()).then(|| normalize_topic(filter));
         if let Some(f) = &filter {
-            if !spec.topics.contains_key(f) {
+            if spec.spec_for_topic(f).is_none() {
                 return Err(Status::not_found(format!("topic '{}' is not exported", f)));
             }
         }
 
         let factory = self.broker_service.storage_factory();
         let storage = export_storage(&factory.current_mode());
+        let offsets = OffsetReader::new(&spec, storage.as_ref());
         let mut topics = Vec::new();
         for (base, topic_spec) in &spec.topics {
-            if filter.as_ref().is_some_and(|f| f != base) {
-                continue;
-            }
             let mut members = crate::lakehouse::expand_exported_topic(&self.resources, base).await;
             if members.is_empty() {
                 members.push(base.clone());
+            }
+            if let Some(f) = &filter {
+                if f != base {
+                    members.retain(|m| m == f);
+                }
             }
             for topic in members {
                 let service = self.broker_service.as_ref();
@@ -170,8 +174,7 @@ impl DanubeAdminImpl {
                     None => String::new(),
                 };
                 let durable_offset = factory.max_durable_offset(&topic).await.ok().flatten();
-                let (exported_offset, mut note) =
-                    exported_offset(&spec, storage.as_ref(), &topic).await;
+                let (exported_offset, mut note) = offsets.get(&topic).await;
                 if broker_id.is_empty() && note.is_empty() {
                     note = "unassigned: no broker exports it".to_string();
                 }
@@ -192,35 +195,54 @@ impl DanubeAdminImpl {
     }
 }
 
+/// Reads exported offsets for one status call: one storage client for all topics.
 #[cfg(feature = "lakehouse")]
-async fn exported_offset(
-    spec: &LakehouseSpec,
-    storage: Option<&crate::lakehouse::ExportStorage>,
-    topic: &str,
-) -> (Option<u64>, String) {
-    let Some(storage) = storage else {
-        return (None, String::new());
-    };
-    let cfg = danube_iceberg::config::StorageConfig {
-        backend: storage.backend.clone(),
-        root: storage.root.clone(),
-        output_prefix: spec.output_prefix().to_string(),
-        options: storage.options.clone().into_iter().collect(),
-    };
-    match danube_iceberg::exported_offset(&cfg, topic).await {
-        Ok(offset) => (offset, String::new()),
-        Err(e) => (None, format!("cannot read checkpoint: {}", e)),
+struct OffsetReader(Result<Option<danube_iceberg::ExportedOffsetReader>, String>);
+
+#[cfg(feature = "lakehouse")]
+impl OffsetReader {
+    fn new(spec: &LakehouseSpec, storage: Option<&crate::lakehouse::ExportStorage>) -> Self {
+        let Some(storage) = storage else {
+            return Self(Ok(None));
+        };
+        let cfg = danube_iceberg::config::StorageConfig {
+            backend: storage.backend.clone(),
+            root: storage.root.clone(),
+            output_prefix: spec.output_prefix().to_string(),
+            options: storage.options.clone().into_iter().collect(),
+        };
+        Self(
+            danube_iceberg::ExportedOffsetReader::new(&cfg)
+                .map(Some)
+                .map_err(|e| format!("cannot open export storage: {}", e)),
+        )
+    }
+
+    async fn get(&self, topic: &str) -> (Option<u64>, String) {
+        match &self.0 {
+            Ok(None) => (None, String::new()),
+            Err(e) => (None, e.clone()),
+            Ok(Some(reader)) => match reader.exported_offset(topic).await {
+                Ok(offset) => (offset, String::new()),
+                Err(e) => (None, format!("cannot read checkpoint: {}", e)),
+            },
+        }
     }
 }
 
 #[cfg(not(feature = "lakehouse"))]
-async fn exported_offset(
-    _spec: &LakehouseSpec,
-    _storage: Option<&crate::lakehouse::ExportStorage>,
-    _topic: &str,
-) -> (Option<u64>, String) {
-    (
-        None,
-        "exported offset unknown: broker built without lakehouse support".to_string(),
-    )
+struct OffsetReader;
+
+#[cfg(not(feature = "lakehouse"))]
+impl OffsetReader {
+    fn new(_spec: &LakehouseSpec, _storage: Option<&crate::lakehouse::ExportStorage>) -> Self {
+        Self
+    }
+
+    async fn get(&self, _topic: &str) -> (Option<u64>, String) {
+        (
+            None,
+            "exported offset unknown: broker built without lakehouse support".to_string(),
+        )
+    }
 }

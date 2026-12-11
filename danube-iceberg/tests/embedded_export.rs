@@ -135,6 +135,18 @@ async fn embedded_runtime_exports_owned_topic_and_stops_when_dropped() {
         .and_then(|v| v["total_rows"].as_u64());
     assert_eq!(rows, Some(5), "each message exported once");
 
+    // `lakehouse status` reads offsets through one reader for every partition.
+    let reader =
+        danube_iceberg::ExportedOffsetReader::new(&settings(output.path()).storage).unwrap();
+    assert_eq!(
+        reader.exported_offset("/default/events").await.unwrap(),
+        Some(4)
+    );
+    assert_eq!(
+        reader.exported_offset("/default/other").await.unwrap(),
+        None
+    );
+
     // The topic moved away (or export was disabled): its worker stops.
     let summary = rt
         .reconcile(Some(settings(output.path())), vec![])

@@ -27,7 +27,7 @@ use crate::config::Partitioning;
 use crate::iceberg_schema;
 use crate::schema::PUBLISH_TS_COLUMN;
 use arrow_schema::Schema as ArrowSchema;
-use iceberg::spec::{Transform, UnboundPartitionSpec};
+use iceberg::spec::{PrimitiveType, Transform, Type, UnboundPartitionSpec};
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 use std::collections::HashMap;
@@ -83,6 +83,30 @@ pub(crate) fn partition_spec_for(
     let Some(field) = schema.field_by_name(PUBLISH_TS_COLUMN) else {
         return Ok(None);
     };
+    // A registry schema can define its own `publish_ts` (kept as is). Day and hour
+    // transforms need a temporal type; anything else makes the table unpartitioned.
+    let temporal = matches!(
+        field.field_type.as_ref(),
+        Type::Primitive(
+            PrimitiveType::Timestamp
+                | PrimitiveType::Timestamptz
+                | PrimitiveType::TimestampNs
+                | PrimitiveType::TimestamptzNs
+        )
+    ) || (partitioning == Partitioning::Day
+        && matches!(
+            field.field_type.as_ref(),
+            Type::Primitive(PrimitiveType::Date)
+        ));
+    if !temporal {
+        warn!(
+            column = PUBLISH_TS_COLUMN,
+            field_type = %field.field_type,
+            partitioning = partitioning.as_str(),
+            "schema field is not a timestamp, creating an unpartitioned table"
+        );
+        return Ok(None);
+    }
     let name = format!("{}_{}", PUBLISH_TS_COLUMN, partitioning.as_str());
     // REST catalogs (the Java reference server, Polaris, ...) reject a create-table
     // request whose partition spec has no `spec-id`.
@@ -394,6 +418,38 @@ mod partition_spec_tests {
             ])
             .build()
             .unwrap()
+    }
+
+    #[test]
+    fn non_temporal_publish_ts_gives_an_unpartitioned_table() {
+        let schema = Schema::builder()
+            .with_fields(vec![NestedField::optional(
+                1,
+                "publish_ts",
+                Type::Primitive(PrimitiveType::String),
+            )
+            .into()])
+            .build()
+            .unwrap();
+        assert!(partition_spec_for(&schema, Partitioning::Day)
+            .unwrap()
+            .is_none());
+
+        let date = Schema::builder()
+            .with_fields(vec![NestedField::optional(
+                1,
+                "publish_ts",
+                Type::Primitive(PrimitiveType::Date),
+            )
+            .into()])
+            .build()
+            .unwrap();
+        assert!(partition_spec_for(&date, Partitioning::Day)
+            .unwrap()
+            .is_some());
+        assert!(partition_spec_for(&date, Partitioning::Hour)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
