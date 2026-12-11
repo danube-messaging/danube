@@ -13,13 +13,61 @@
 //! 2. Transaction::new(table).fast_append().add_data_files(data_files)
 //! 3. transaction.commit(&catalog) — atomic metadata update
 //! ```
+//!
+//! ## Committed offsets
+//!
+//! Every data commit records the exported WAL offset in the snapshot summary
+//! (`danube.offsets`, a JSON map of topic → last exported offset). The data
+//! files and the offset land in the same atomic commit, so on restart the
+//! worker resumes from the table itself and a crash between the commit and the
+//! checkpoint file can no longer export a batch twice.
 
 use crate::iceberg_schema;
 use arrow_schema::Schema as ArrowSchema;
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
+
+/// Snapshot summary property holding the exported offsets (JSON map: topic → offset).
+pub const DANUBE_OFFSETS_PROPERTY: &str = "danube.offsets";
+
+/// Returns the exported offsets recorded by the most recent snapshot that carries
+/// [`DANUBE_OFFSETS_PROPERTY`], walking back from the current snapshot so commits by
+/// other writers (compaction jobs, for example) are skipped. Empty when none is found.
+pub fn committed_offsets(table: &iceberg::table::Table) -> BTreeMap<String, u64> {
+    let metadata = table.metadata();
+    let mut next = metadata.current_snapshot().cloned();
+    while let Some(snapshot) = next {
+        if let Some(raw) = snapshot
+            .summary()
+            .additional_properties
+            .get(DANUBE_OFFSETS_PROPERTY)
+        {
+            match serde_json::from_str::<BTreeMap<String, u64>>(raw) {
+                Ok(map) => return map,
+                Err(e) => {
+                    warn!(
+                        table = %table.identifier(),
+                        snapshot_id = snapshot.snapshot_id(),
+                        error = %e,
+                        "ignoring unreadable danube.offsets snapshot property"
+                    );
+                }
+            }
+        }
+        next = snapshot
+            .parent_snapshot_id()
+            .and_then(|id| metadata.snapshot_by_id(id).cloned());
+    }
+    BTreeMap::new()
+}
+
+/// Returns the last offset of `topic` committed to `table`, if any.
+pub fn committed_offset(table: &iceberg::table::Table, topic: &str) -> Option<u64> {
+    committed_offsets(table).get(topic).copied()
+}
 
 /// Manages Iceberg tables for topic-to-table mapping.
 pub struct TableManager {
@@ -96,9 +144,12 @@ impl TableManager {
                             "write.parquet.compression-codec".to_string(),
                             "zstd".to_string(),
                         ),
-                        // Iceberg format version 2 (supports row-level deletes, etc.)
-                        ("format-version".to_string(), "2".to_string()),
                     ]))
+                    // Iceberg format version 2 (supports row-level deletes, etc.). Set via
+                    // the typed field: `format-version` is a reserved property, and
+                    // catalogs that build metadata in-process (Glue, S3 Tables, memory)
+                    // reject table creation when it appears in `properties`.
+                    .format_version(iceberg::spec::FormatVersion::V2)
                     .build();
 
                 match self.catalog.create_table(&ns, table_creation).await {
@@ -136,20 +187,42 @@ impl TableManager {
         }
     }
 
-    /// Commit data files to an Iceberg table via fast_append.
+    /// Load the table if it exists. Returns `Ok(None)` when it has not been created yet.
+    pub async fn load_table_if_exists(
+        &self,
+        namespace: &str,
+        table_name: &str,
+    ) -> anyhow::Result<Option<iceberg::table::Table>> {
+        let ns = NamespaceIdent::from_strs([namespace])
+            .map_err(|e| anyhow::anyhow!("invalid namespace '{}': {}", namespace, e))?;
+        if !self.catalog.namespace_exists(&ns).await? {
+            return Ok(None);
+        }
+        let table_ident = TableIdent::new(ns, table_name.to_string());
+        if !self.catalog.table_exists(&table_ident).await? {
+            return Ok(None);
+        }
+        Ok(Some(self.catalog.load_table(&table_ident).await?))
+    }
+
+    /// Commit data files to an Iceberg table via fast_append, recording
+    /// `topic → exported_through` in the snapshot's `danube.offsets` property.
     ///
     /// The `DataFile` instances are produced by iceberg's writer pipeline
     /// and already contain full per-column statistics (min/max bounds,
     /// null counts, value counts, column sizes).
     ///
-    /// ## Commit ordering
-    ///
-    /// This is called *after* the data files are written to storage but
-    /// *before* saving the checkpoint — ensuring at-least-once semantics.
+    /// The offset is committed atomically with the data. Note that iceberg-rust
+    /// rebases a commit onto a newer snapshot instead of failing, so two writers
+    /// racing on the same topic are not fenced here: callers must check
+    /// [`committed_offset`] on a fresh table right before committing, and only one
+    /// writer should export a given topic.
     pub async fn commit_data_files(
         &self,
         table: &iceberg::table::Table,
         data_files: Vec<iceberg::spec::DataFile>,
+        topic: &str,
+        exported_through: u64,
     ) -> anyhow::Result<iceberg::table::Table> {
         let total_records: u64 = data_files.iter().map(|f| f.record_count()).sum();
         let file_count = data_files.len();
@@ -162,7 +235,16 @@ impl TableManager {
 
         // Transaction: fast_append → commit
         let tx = Transaction::new(table);
-        let action = tx.fast_append().add_data_files(data_files);
+        let mut offsets = committed_offsets(table);
+        offsets.insert(topic.to_string(), exported_through);
+        let properties = HashMap::from([(
+            DANUBE_OFFSETS_PROPERTY.to_string(),
+            serde_json::to_string(&offsets)?,
+        )]);
+        let action = tx
+            .fast_append()
+            .add_data_files(data_files)
+            .set_snapshot_properties(properties);
         let tx = action
             .apply(tx)
             .map_err(|e| anyhow::anyhow!("fast_append apply failed: {}", e))?;

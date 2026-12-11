@@ -43,3 +43,8 @@ jobs:
 
       - name: Check lakehouse feature compilation
         run: cargo check --workspace --features danube-broker/lakehouse
+
+      - name: Run lakehouse tests (danube-iceberg + broker startup)
+        run: |
+          cargo test -p danube-iceberg
+          cargo test -p danube-broker --features lakehouse --bin danube lakehouse_startup_tests

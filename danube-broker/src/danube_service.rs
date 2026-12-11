@@ -1698,32 +1698,39 @@ async fn spawn_cluster_config_watcher(
 async fn start_lakehouse_runtime_if_enabled(
     node_role: NodeRole,
 ) -> Result<Option<danube_iceberg::LakehouseRuntime>> {
+    start_lakehouse_runtime(node_role, std::env::var("DANUBE_LAKEHOUSE_CONFIG").ok()).await
+}
+
+/// Starts the lakehouse runtime when `config_path` is set. Without a config no
+/// runtime (and no thread) is created, whatever the role.
+#[cfg(feature = "lakehouse")]
+async fn start_lakehouse_runtime(
+    node_role: NodeRole,
+    config_path: Option<String>,
+) -> Result<Option<danube_iceberg::LakehouseRuntime>> {
     if node_role == NodeRole::Broker {
         debug!("skipping embedded lakehouse runtime (--role broker)");
         return Ok(None);
     }
 
-    if let Ok(path) = std::env::var("DANUBE_LAKEHOUSE_CONFIG") {
-        let trimmed = path.trim();
-        if !trimmed.is_empty() {
-            let cfg = danube_iceberg::config::Config::load(trimmed)
-                .with_context(|| format!("failed to load lakehouse config '{}'", trimmed))?;
-            let runtime = danube_iceberg::LakehouseRuntime::start(cfg)
-                .context("failed to start embedded LakehouseRuntime")?;
-            info!(config = trimmed, role = ?node_role, "embedded lakehouse runtime started");
-            return Ok(Some(runtime));
+    let Some(path) = config_path
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    else {
+        if node_role == NodeRole::Lakehouse {
+            warn!("--role lakehouse without DANUBE_LAKEHOUSE_CONFIG: no lakehouse export will run");
+        } else {
+            debug!("lakehouse export not configured (DANUBE_LAKEHOUSE_CONFIG unset)");
         }
-    }
+        return Ok(None);
+    };
 
-    let runtime = danube_iceberg::LakehouseRuntime::new_idle(
-        danube_iceberg::DEFAULT_LAKEHOUSE_WORKER_THREADS,
-        danube_iceberg::DEFAULT_LAKEHOUSE_MEMORY_CAP_BYTES,
-    )
-    .context("failed to initialize idle embedded LakehouseRuntime")?;
-    info!(
-        role = ?node_role,
-        "embedded lakehouse runtime initialized in idle standby (set DANUBE_LAKEHOUSE_CONFIG to enable pipelines)"
-    );
+    let cfg = danube_iceberg::config::Config::load(&path)
+        .with_context(|| format!("failed to load lakehouse config '{}'", path))?;
+    let runtime = danube_iceberg::LakehouseRuntime::start(cfg)
+        .await
+        .context("failed to start embedded LakehouseRuntime")?;
+    info!(config = %path, role = ?node_role, "embedded lakehouse runtime started");
     Ok(Some(runtime))
 }
 
@@ -1740,7 +1747,7 @@ async fn start_lakehouse_runtime_if_enabled(node_role: NodeRole) -> Result<Optio
 #[cfg(feature = "lakehouse")]
 async fn shutdown_lakehouse_runtime(runtime: Option<danube_iceberg::LakehouseRuntime>) {
     if let Some(rt) = runtime {
-        rt.shutdown();
+        rt.shutdown().await;
     }
 }
 
@@ -1757,5 +1764,40 @@ mod dead_node_reap_tests {
         assert!(should_reap_dead_node(3600, 3600, false, 3));
         assert!(!should_reap_dead_node(4000, 3600, true, 3));
         assert!(should_reap_dead_node(4000, 3600, true, 5));
+    }
+}
+
+#[cfg(all(test, feature = "lakehouse"))]
+mod lakehouse_startup_tests {
+    use super::{start_lakehouse_runtime, NodeRole};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_config_starts_no_runtime() {
+        for role in [NodeRole::All, NodeRole::Lakehouse, NodeRole::Broker] {
+            assert!(start_lakehouse_runtime(role, None).await.unwrap().is_none());
+        }
+    }
+
+    /// Regression: the runtime used `block_on` inside the broker's async startup,
+    /// which panics as soon as `DANUBE_LAKEHOUSE_CONFIG` is set.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn config_starts_runtime_inside_async_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("lakehouse.yaml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "broker:\n  address: \"127.0.0.1:1\"\nstorage:\n  backend: fs\n  root: \"{}\"\ntopics:\n  - namespace: default\n    topic: events\n    table_name: events\n",
+                dir.path().display()
+            ),
+        )
+        .unwrap();
+
+        let rt =
+            start_lakehouse_runtime(NodeRole::All, Some(cfg_path.to_string_lossy().into_owned()))
+                .await
+                .unwrap()
+                .expect("runtime started");
+        rt.shutdown().await;
     }
 }

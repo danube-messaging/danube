@@ -1339,7 +1339,7 @@ impl TopicAdmin for DanubeAdminImpl {
 
         let durable_end = if copied_segments > 0 {
             storage_factory
-                .list_segment_descriptors(&target_topic, 0)
+                .list_segment_descriptors(&target_topic, None)
                 .await
                 .unwrap_or_default()
                 .into_iter()

@@ -357,24 +357,18 @@ impl StorageFactory {
     /// Used by the `ListSegmentDescriptors` gRPC RPC to let external tools (e.g.,
     /// `danube-iceberg`) discover sealed segments for Parquet conversion.
     ///
-    /// Only segments with `completed = true` are returned. If `after_offset > 0`,
-    /// only segments with `start_offset > after_offset` are included (for
-    /// incremental polling).
+    /// Only segments with `completed = true` are returned. `after_offset` is the last
+    /// offset the caller has already processed: `Some(n)` returns only segments that
+    /// still hold offsets after `n` (`end_offset > n`), `None` returns every completed
+    /// segment, including the one that starts at offset 0.
     pub async fn list_segment_descriptors(
         &self,
         topic_name: &str,
-        after_offset: u64,
+        after_offset: Option<u64>,
     ) -> Result<Vec<crate::SegmentDescriptor>, PersistentStorageError> {
         let topic_path = normalize_topic_path(topic_name);
-        let mut descriptors = self.segment_catalog.list_segments(&topic_path).await?;
-
-        // Filter: only completed segments, and only those after the checkpoint
-        descriptors.retain(|d| d.completed && d.start_offset > after_offset);
-
-        // Sort by start_offset for deterministic ordering
-        descriptors.sort_by_key(|d| d.start_offset);
-
-        Ok(descriptors)
+        let descriptors = self.segment_catalog.list_segments(&topic_path).await?;
+        Ok(completed_segments_after(descriptors, after_offset))
     }
 
     /// Zero-copy branch sealed segment descriptors from `source_topic` into `target_topic`
@@ -839,5 +833,68 @@ impl PersistentStorage for ReadOnlyDurableStorage {
             .await?
             .unwrap_or(self.head_offset)
             .min(self.head_offset))
+    }
+}
+
+/// Keeps completed segments that still hold offsets after `after_offset` (all of them
+/// when `None`), sorted by `start_offset`.
+fn completed_segments_after(
+    mut descriptors: Vec<crate::SegmentDescriptor>,
+    after_offset: Option<u64>,
+) -> Vec<crate::SegmentDescriptor> {
+    descriptors.retain(|d| d.completed && after_offset.map_or(true, |a| d.end_offset > a));
+    descriptors.sort_by_key(|d| d.start_offset);
+    descriptors
+}
+
+#[cfg(test)]
+mod segment_listing_tests {
+    use super::completed_segments_after;
+    use crate::SegmentDescriptor;
+
+    fn seg(start: u64, end: u64, completed: bool) -> SegmentDescriptor {
+        SegmentDescriptor {
+            segment_id: format!("data-{start}-{end}.dnb1"),
+            start_offset: start,
+            end_offset: end,
+            size: 1,
+            etag: None,
+            created_at: 1,
+            completed,
+            offset_index: None,
+            ref_count: 1,
+            object_topic: None,
+            max_valid_offset: None,
+        }
+    }
+
+    fn starts(segs: &[SegmentDescriptor]) -> Vec<u64> {
+        segs.iter().map(|d| d.start_offset).collect()
+    }
+
+    #[test]
+    fn none_includes_segment_zero() {
+        let segs = vec![seg(10, 19, true), seg(0, 9, true), seg(20, 29, false)];
+        assert_eq!(starts(&completed_segments_after(segs, None)), vec![0, 10]);
+    }
+
+    #[test]
+    fn some_offset_returns_only_later_segments() {
+        let segs = vec![seg(0, 9, true), seg(10, 19, true), seg(20, 29, true)];
+        assert_eq!(
+            starts(&completed_segments_after(segs.clone(), Some(9))),
+            vec![10, 20]
+        );
+        // Offset 0 was processed: segment 0 still holds offsets 1..=9.
+        assert_eq!(
+            starts(&completed_segments_after(segs.clone(), Some(0))),
+            vec![0, 10, 20]
+        );
+        // A checkpoint inside a segment keeps that segment.
+        assert_eq!(
+            starts(&completed_segments_after(segs.clone(), Some(15))),
+            vec![10, 20]
+        );
+        assert!(completed_segments_after(segs, Some(29)).is_empty());
     }
 }

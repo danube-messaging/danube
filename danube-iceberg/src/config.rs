@@ -28,10 +28,66 @@ pub struct Config {
 }
 
 /// Broker connection settings.
-#[derive(Debug, Deserialize)]
+///
+/// Secured clusters (`--auth tls` / `--auth auto-tls`) need `tls_ca`, plus
+/// `tls_cert`/`tls_key` for mTLS and a `token` (or `DANUBE_LAKEHOUSE_TOKEN`)
+/// when JWT auth is on. Same conventions as the `danube` CLI connection flags.
+#[derive(Debug, Default, Deserialize)]
 pub struct BrokerConfig {
     /// gRPC address of any broker in the cluster (e.g., "localhost:6650").
+    /// A `http://` or `https://` prefix is allowed.
     pub address: String,
+    /// Use TLS. Implied by `tls_ca` or `token`.
+    #[serde(default)]
+    pub tls: bool,
+    /// CA certificate (PEM) used to verify the broker.
+    #[serde(default)]
+    pub tls_ca: Option<String>,
+    /// Client certificate (PEM) for mTLS.
+    #[serde(default)]
+    pub tls_cert: Option<String>,
+    /// Client private key (PEM) for mTLS.
+    #[serde(default)]
+    pub tls_key: Option<String>,
+    /// JWT bearer token (`danube auth token create`). Falls back to the
+    /// `DANUBE_LAKEHOUSE_TOKEN` env var so the secret can stay out of the file.
+    #[serde(default)]
+    pub token: Option<String>,
+}
+
+/// Env var holding the lakehouse JWT when `broker.token` is not set.
+pub const LAKEHOUSE_TOKEN_ENV: &str = "DANUBE_LAKEHOUSE_TOKEN";
+
+impl BrokerConfig {
+    /// The token from the config, or from `DANUBE_LAKEHOUSE_TOKEN`.
+    pub fn resolved_token(&self) -> Option<String> {
+        self.token
+            .clone()
+            .or_else(|| std::env::var(LAKEHOUSE_TOKEN_ENV).ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// Whether the connection uses TLS.
+    pub fn wants_tls(&self) -> bool {
+        self.tls
+            || self.tls_ca.is_some()
+            || self.address.starts_with("https://")
+            || self.resolved_token().is_some()
+    }
+
+    /// The service URL with the scheme matching the TLS setting.
+    pub fn service_url(&self) -> String {
+        let host = self
+            .address
+            .trim_start_matches("https://")
+            .trim_start_matches("http://");
+        if self.wants_tls() {
+            format!("https://{host}")
+        } else {
+            format!("http://{host}")
+        }
+    }
 }
 
 /// Object storage configuration.
@@ -77,7 +133,8 @@ impl TopicConfig {
 /// Compaction thresholds for Parquet file generation.
 #[derive(Debug, Clone, Deserialize)]
 pub struct CompactionConfig {
-    /// Target Parquet file size in MB (default: 200).
+    /// Buffered payload size in MB that triggers a flush, also the rolling Parquet
+    /// file size (default: 64). Payloads compress well, so files are usually smaller.
     #[serde(default = "default_target_parquet_size_mb")]
     pub target_parquet_size_mb: usize,
     /// Maximum interval between flushes in seconds (default: 300).
@@ -116,11 +173,10 @@ impl Default for PollingConfig {
 /// - `"rest"` — REST catalog (Nessie, Polaris, Tabular, Snowflake, Databricks Unity)
 /// - `"glue"` — AWS Glue Data Catalog
 /// - `"s3tables"` — AWS S3 Tables (managed Iceberg)
-/// - `"sql"` — SQL-backed catalog (SQLite, PostgreSQL)
 /// - `"none"` — Parquet-only mode (no catalog integration)
 #[derive(Debug, Deserialize)]
 pub struct CatalogConfig {
-    /// Catalog type: "rest", "glue", "s3tables", "sql", or "none".
+    /// Catalog type: "rest", "glue", "s3tables", or "none".
     #[serde(rename = "type", default = "default_catalog_type")]
     pub type_: String,
     /// Catalog name (used as identifier when loading).
@@ -132,7 +188,6 @@ pub struct CatalogConfig {
     /// - REST: `uri`, `warehouse`, `credential`, `token`
     /// - Glue: `warehouse`
     /// - S3Tables: `table_bucket_arn`, `endpoint_url`
-    /// - SQL: `uri`, `warehouse`
     #[serde(default)]
     pub properties: HashMap<String, String>,
 }
@@ -159,7 +214,7 @@ fn default_output_prefix() -> String {
 }
 
 fn default_target_parquet_size_mb() -> usize {
-    200
+    64
 }
 
 fn default_max_flush_interval_seconds() -> u64 {
@@ -193,5 +248,40 @@ impl Config {
         }
 
         Ok(config)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn broker(yaml: &str) -> BrokerConfig {
+        serde_yaml::from_str(yaml).unwrap()
+    }
+
+    #[test]
+    fn plain_address_uses_http() {
+        let b = broker("address: localhost:6650");
+        assert!(!b.tls && b.tls_ca.is_none() && b.token.is_none());
+        if std::env::var(LAKEHOUSE_TOKEN_ENV).is_err() {
+            assert_eq!(b.service_url(), "http://localhost:6650");
+        }
+    }
+
+    #[test]
+    fn tls_settings_parse_and_switch_to_https() {
+        let b = broker(
+            "address: http://broker:6650\ntls_ca: /tls/ca.pem\ntls_cert: /tls/c.pem\ntls_key: /tls/k.pem\ntoken: abc",
+        );
+        assert_eq!(b.tls_ca.as_deref(), Some("/tls/ca.pem"));
+        assert_eq!(b.tls_cert.as_deref(), Some("/tls/c.pem"));
+        assert_eq!(b.tls_key.as_deref(), Some("/tls/k.pem"));
+        assert_eq!(b.resolved_token().as_deref(), Some("abc"));
+        assert_eq!(b.service_url(), "https://broker:6650");
+    }
+
+    #[test]
+    fn default_target_parquet_size_is_64_mb() {
+        assert_eq!(CompactionConfig::default().target_parquet_size_mb, 64);
     }
 }

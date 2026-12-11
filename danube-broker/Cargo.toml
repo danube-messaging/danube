@@ -63,4 +63,5 @@ workspace = true
 assert_cmd = { workspace = true }
 futures-util = { workspace = true }
 once_cell = "1.21"
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

@@ -13,8 +13,9 @@ impl StorageService for DanubeServerImpl {
     /// Returns completed/sealed segment descriptors for a given topic.
     ///
     /// Used by `danube-iceberg` to discover new segments for Parquet conversion.
-    /// Only segments with `completed = true` are returned. The `after_offset` field
-    /// enables incremental polling (only segments with start_offset > after_offset).
+    /// Only segments with `completed = true` are returned. The optional `after_offset`
+    /// field enables incremental polling (only segments with end_offset > after_offset);
+    /// when it is unset, every completed segment is returned, segment 0 included.
     #[tracing::instrument(level = Level::INFO, skip_all)]
     async fn list_segment_descriptors(
         &self,
@@ -24,7 +25,7 @@ impl StorageService for DanubeServerImpl {
 
         debug!(
             topic = %req.topic,
-            after_offset = req.after_offset,
+            after_offset = ?req.after_offset,
             "list_segment_descriptors request"
         );
 

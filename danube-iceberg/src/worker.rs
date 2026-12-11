@@ -5,8 +5,25 @@
 //! 2. Read each `.dnb1` segment from object storage
 //! 3. Resolve schema via Schema Registry (or fallback to envelope)
 //! 4. Build Arrow `RecordBatch` → flush to Parquet
-//! 5. Commit to Iceberg catalog (atomically, before checkpoint)
-//! 6. Update checkpoint in object storage
+//! 5. Commit to Iceberg catalog, with the exported offset in the snapshot
+//! 6. Update the checkpoint file in object storage
+//!
+//! ## Progress tracking
+//!
+//! The worker keeps one in-memory offset, `covered_through`: the last offset that
+//! is either committed or sitting in the buffer (corrupt segment tails count as
+//! covered). Polls ask only for segments after it and messages at or before it
+//! are dropped, so a segment is buffered once even when flushes are minutes
+//! apart. A flush commits everything through `covered_through`.
+//!
+//! ## Failure handling
+//!
+//! - A segment that cannot be read (object store error) stops the poll cycle;
+//!   the same segment is retried on the next poll, later segments wait.
+//! - A failed flush keeps the buffer and blocks reading new segments until a
+//!   retry succeeds, so memory does not grow while the catalog is down.
+//! - A corrupt segment (CRC mismatch) exports the valid prefix and skips the
+//!   rest; the skip is persisted only after the flush succeeds.
 //!
 //! ## Schema version tracking
 //!
@@ -16,33 +33,37 @@
 //! This prevents mixing data from different schema versions in the same
 //! Parquet file.
 //!
-//! ## Commit ordering (at-least-once semantics)
+//! ## Commit ordering
 //!
-//! The flush sequence is: **Write Parquet → Commit Iceberg → Save Checkpoint**.
-//! This ordering guarantees at-least-once delivery:
+//! The flush sequence is: **Write Parquet → Commit Iceberg (data + offset) →
+//! Save Checkpoint file**.
 //!
-//! - Crash after Parquet write but before Iceberg commit: on restart the worker
-//!   will re-process the same offsets, producing a duplicate Parquet file that
-//!   was never committed to the catalog. The orphan file is harmless.
-//! - Crash after Iceberg commit but before checkpoint: on restart the worker
-//!   will re-process and re-commit the same offsets. This produces duplicate
-//!   data in the Iceberg table (at-least-once), which can be deduped.
-//! - The checkpoint is always the *last* step, so it can never advance past
-//!   data that was committed to the catalog.
+//! - Crash after Parquet write but before the Iceberg commit: the offsets are
+//!   exported again on restart. The orphan Parquet file is never referenced.
+//! - Crash after the Iceberg commit but before the checkpoint file: on restart
+//!   the worker reads the offset from the table's snapshot (`danube.offsets`),
+//!   so the batch is not committed twice.
+//! - Parquet-only mode (`catalog.type: none`) has no snapshots and relies on
+//!   the checkpoint file alone (at-least-once).
 
 use crate::checkpoint::{Checkpoint, CheckpointStore};
 use crate::config::{CompactionConfig, TopicConfig};
+use crate::metrics::{
+    record_error, LAKEHOUSE_BUFFERED_BYTES, LAKEHOUSE_COMMITS_TOTAL, LAKEHOUSE_FLUSH_LATENCY_MS,
+    LAKEHOUSE_LAST_OFFSET, LAKEHOUSE_PAYLOAD_BYTES_TOTAL, LAKEHOUSE_ROWS_COMMITTED_TOTAL,
+};
 use crate::schema::{self, SchemaMode};
 use crate::schema_resolver::SchemaResolver;
 use crate::segment_reader::{self, DecodedMessage};
 use crate::storage::StorageHandle;
-use crate::table_manager::TableManager;
+use crate::table_manager::{self, TableManager};
 use crate::writer;
 use danube_client::DanubeClient;
 use danube_core::proto::{
     storage_service_client::StorageServiceClient, ListSegmentDescriptorsRequest,
     SegmentDescriptorProto,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -56,6 +77,55 @@ const SCHEMA_RESOLVE_MAX_RETRIES: u32 = 5;
 const SCHEMA_RESOLVE_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 
 // ---------------------------------------------------------------------------
+// Memory budget
+// ---------------------------------------------------------------------------
+
+/// Payload bytes buffered across all workers of one runtime, with a soft cap.
+///
+/// When the total reaches the cap, every worker with a non-empty buffer flushes
+/// early, so the sum of buffers stays near the cap however many topics run.
+#[derive(Clone, Debug)]
+pub struct MemoryBudget {
+    used: Arc<AtomicUsize>,
+    cap: usize,
+}
+
+impl MemoryBudget {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            used: Arc::new(AtomicUsize::new(0)),
+            cap,
+        }
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    pub fn cap(&self) -> usize {
+        self.cap
+    }
+
+    fn add(&self, bytes: usize) {
+        let now = self.used.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        metrics::gauge!(LAKEHOUSE_BUFFERED_BYTES.name).set(now as f64);
+    }
+
+    /// Releases bytes previously added by the same buffer (callers never release more).
+    fn release(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let now = self.used.fetch_sub(bytes, Ordering::Relaxed) - bytes;
+        metrics::gauge!(LAKEHOUSE_BUFFERED_BYTES.name).set(now as f64);
+    }
+
+    fn exceeded(&self) -> bool {
+        self.used() >= self.cap
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Buffer state
 // ---------------------------------------------------------------------------
 
@@ -64,14 +134,23 @@ struct BufferState {
     messages: Vec<DecodedMessage>,
     bytes: usize,
     last_flush: Instant,
+    /// Last offset committed or buffered (corrupt tails included). `None` until
+    /// the first segment is seen.
+    covered_through: Option<u64>,
+    /// The last flush failed; retry it before reading more segments.
+    flush_failed: bool,
+    budget: Option<MemoryBudget>,
 }
 
 impl BufferState {
-    fn new() -> Self {
+    fn new(covered_through: Option<u64>, budget: Option<MemoryBudget>) -> Self {
         Self {
             messages: Vec::new(),
             bytes: 0,
             last_flush: Instant::now(),
+            covered_through,
+            flush_failed: false,
+            budget,
         }
     }
 
@@ -82,18 +161,47 @@ impl BufferState {
     /// Add decoded messages to the buffer.
     fn extend(&mut self, msgs: Vec<DecodedMessage>, bytes: usize) {
         self.bytes += bytes;
+        if let Some(b) = &self.budget {
+            b.add(bytes);
+        }
         self.messages.extend(msgs);
+    }
+
+    /// Marks offsets up to `offset` as covered.
+    fn cover_through(&mut self, offset: u64) {
+        self.covered_through = Some(self.covered_through.map_or(offset, |c| c.max(offset)));
     }
 
     /// Reset counters after a successful flush (messages are cleared by flush_buffer).
     fn reset_counters(&mut self) {
+        if let Some(b) = &self.budget {
+            b.release(self.bytes);
+        }
         self.bytes = 0;
         self.last_flush = Instant::now();
     }
 
     /// Whether the buffer has exceeded the flush threshold.
     fn should_flush(&self, target_size: usize, max_interval: Duration) -> bool {
-        !self.is_empty() && (self.bytes >= target_size || self.last_flush.elapsed() >= max_interval)
+        !self.is_empty()
+            && (self.bytes >= target_size
+                || self.last_flush.elapsed() >= max_interval
+                || self.budget.as_ref().is_some_and(|b| b.exceeded()))
+    }
+}
+
+impl Drop for BufferState {
+    fn drop(&mut self) {
+        if let Some(b) = &self.budget {
+            b.release(self.bytes);
+        }
+    }
+}
+
+/// Keeps only messages after `covered_through`.
+fn drop_covered(messages: &mut Vec<DecodedMessage>, covered_through: Option<u64>) {
+    if let Some(c) = covered_through {
+        messages.retain(|m| m.offset > c);
     }
 }
 
@@ -108,13 +216,16 @@ pub struct TopicWorker {
     storage: Arc<StorageHandle>,
     output_prefix: String,
     checkpoint_store: CheckpointStore,
-    /// Danube client — provides connection pool (with TLS/mTLS) and schema registry.
+    /// Danube client — provides the connection pool (TLS, mTLS and token as configured)
+    /// and the schema registry client.
     danube_client: DanubeClient,
     poll_interval: Duration,
     /// Iceberg table manager (None = Parquet-only mode).
     table_manager: Option<TableManager>,
     /// Schema resolver for fetching schemas from the registry.
     schema_resolver: SchemaResolver,
+    /// Shared buffer budget across workers (None = per-topic thresholds only).
+    budget: Option<MemoryBudget>,
 }
 
 impl TopicWorker {
@@ -139,7 +250,14 @@ impl TopicWorker {
             poll_interval: Duration::from_secs(poll_interval_seconds),
             table_manager,
             schema_resolver,
+            budget: None,
         }
+    }
+
+    /// Shares `budget` with other workers: all flush early once it is exceeded.
+    pub fn with_memory_budget(mut self, budget: MemoryBudget) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     // -----------------------------------------------------------------------
@@ -152,8 +270,6 @@ impl TopicWorker {
         info!(topic = %fq_topic, "starting topic worker");
 
         // Get a gRPC channel from the shared connection pool.
-        // All workers reuse the same underlying HTTP/2 connection via
-        // DanubeClient's ConnectionManager (which also handles TLS/mTLS).
         let channel = match self.get_broker_channel().await {
             Ok(ch) => ch,
             Err(e) => {
@@ -163,20 +279,15 @@ impl TopicWorker {
         };
         let mut client = StorageServiceClient::new(channel);
 
-        // Load checkpoint
-        let mut checkpoint = self
-            .checkpoint_store
-            .load(
-                &self.storage,
-                &self.topic_config.namespace,
-                &self.topic_config.topic,
-                &fq_topic,
-            )
-            .await;
+        let Some(mut checkpoint) = self.load_start_checkpoint(&fq_topic, &mut shutdown).await
+        else {
+            info!(topic = %fq_topic, "topic worker stopped before start");
+            return;
+        };
 
         let mut schema_mode: Option<SchemaMode> = None;
         let mut schema_resolved_successfully = false;
-        let mut buf = BufferState::new();
+        let mut buf = BufferState::new(checkpoint.last_offset, self.budget.clone());
 
         let target_size = self.compaction.target_parquet_size_mb * 1024 * 1024;
         let max_flush_interval = Duration::from_secs(self.compaction.max_flush_interval_seconds);
@@ -192,17 +303,33 @@ impl TopicWorker {
                 break;
             }
 
+            // ── Retry a failed flush before reading anything new ────────
+            if buf.flush_failed {
+                if let Some(ref mode) = schema_mode {
+                    self.try_flush(&mut buf, mode, &mut checkpoint, &fq_topic)
+                        .await;
+                }
+                if buf.flush_failed {
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.poll_interval) => {},
+                        _ = shutdown.changed() => {}
+                    }
+                    continue;
+                }
+            }
+
             // ── Poll for new sealed segments ────────────────────────────
             let segments = match self
-                .poll_segment_descriptors(&mut client, &fq_topic, checkpoint.last_offset)
+                .poll_segment_descriptors(&mut client, &fq_topic, buf.covered_through)
                 .await
             {
                 Ok(descs) => descs,
                 Err(e) => {
+                    record_error(&fq_topic, "poll");
                     warn!(topic = %fq_topic, error = %e, "segment poll failed, will retry");
                     tokio::select! {
                         _ = tokio::time::sleep(self.poll_interval) => {},
-                        _ = shutdown.changed() => { continue; }
+                        _ = shutdown.changed() => {}
                     }
                     continue;
                 }
@@ -235,8 +362,9 @@ impl TopicWorker {
                 {
                     warn!(
                         topic = %fq_topic,
+                        segment_id = %seg.segment_id,
                         error = %e,
-                        "segment processing failed, will retry on next poll"
+                        "segment processing stopped, will retry on next poll"
                     );
                     break;
                 }
@@ -253,11 +381,77 @@ impl TopicWorker {
             // ── Wait for next poll interval or shutdown ─────────────────
             tokio::select! {
                 _ = tokio::time::sleep(self.poll_interval) => {},
-                _ = shutdown.changed() => { continue; }
+                _ = shutdown.changed() => {}
             }
         }
 
         info!(topic = %fq_topic, "topic worker stopped");
+    }
+
+    /// Loads the starting checkpoint: the checkpoint file, moved forward to the
+    /// offset recorded in the Iceberg table's snapshot when that is further along.
+    ///
+    /// With a catalog, retries until the table can be read so a catalog outage at
+    /// startup cannot make the worker export already-committed offsets again.
+    /// Returns `None` if shutdown is requested meanwhile.
+    async fn load_start_checkpoint(
+        &self,
+        fq_topic: &str,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<Checkpoint> {
+        let mut checkpoint = self
+            .checkpoint_store
+            .load(
+                &self.storage,
+                &self.topic_config.namespace,
+                &self.topic_config.topic,
+                fq_topic,
+            )
+            .await;
+
+        let Some(tm) = self.table_manager.as_ref() else {
+            return Some(checkpoint);
+        };
+
+        loop {
+            match tm
+                .load_table_if_exists(&self.topic_config.namespace, &self.topic_config.table_name)
+                .await
+            {
+                Ok(table) => {
+                    let committed = table
+                        .as_ref()
+                        .and_then(|t| table_manager::committed_offset(t, fq_topic));
+                    if let Some(c) = committed {
+                        if checkpoint.last_offset.map_or(true, |f| c > f) {
+                            info!(
+                                topic = %fq_topic,
+                                snapshot_offset = c,
+                                file_offset = ?checkpoint.last_offset,
+                                "resuming from the offset committed in the iceberg snapshot"
+                            );
+                            checkpoint.last_offset = Some(c);
+                        }
+                    }
+                    return Some(checkpoint);
+                }
+                Err(e) => {
+                    record_error(fq_topic, "checkpoint");
+                    warn!(
+                        topic = %fq_topic,
+                        error = %e,
+                        "failed to read committed offset from iceberg table, retrying"
+                    );
+                    tokio::select! {
+                        _ = tokio::time::sleep(self.poll_interval) => {},
+                        _ = shutdown.changed() => {}
+                    }
+                    if *shutdown.borrow() {
+                        return None;
+                    }
+                }
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -266,8 +460,8 @@ impl TopicWorker {
 
     /// Process a single segment: read, resolve schema, buffer, and flush if needed.
     ///
-    /// Returns `Err` if a flush fails — the caller must stop processing
-    /// further segments to prevent mixing schemas in the buffer.
+    /// Returns `Err` when the segment cannot be read or a flush fails: the caller
+    /// stops this poll cycle so later segments are not buffered out of order.
     async fn process_segment(
         &mut self,
         seg: &SegmentDescriptorProto,
@@ -280,24 +474,22 @@ impl TopicWorker {
         target_size: usize,
         max_flush_interval: Duration,
     ) -> anyhow::Result<()> {
+        if buf.covered_through.is_some_and(|c| seg.end_offset <= c) {
+            return Ok(());
+        }
+
         let decode_result =
             match segment_reader::read_segment(&self.storage, topic_path, &seg.segment_id).await {
-                Ok(result) if result.messages.is_empty() && result.corrupt_at_offset.is_none() => {
-                    return Ok(());
-                }
                 Ok(result) => result,
                 Err(e) => {
-                    warn!(
-                        segment_id = %seg.segment_id,
-                        error = %e,
-                        "failed to read segment, skipping"
-                    );
-                    return Ok(());
+                    record_error(fq_topic, "read");
+                    anyhow::bail!("failed to read segment {}: {}", seg.segment_id, e);
                 }
             };
 
         let is_corrupt = decode_result.corrupt_at_offset.is_some();
-        let messages = decode_result.messages;
+        let mut messages = decode_result.messages;
+        drop_covered(&mut messages, buf.covered_through);
 
         if is_corrupt {
             warn!(
@@ -327,20 +519,10 @@ impl TopicWorker {
             // Flush buffered data before switching schemas.
             if !buf.is_empty() {
                 if let Some(ref mode) = schema_mode {
-                    match self.flush_buffer(&mut buf.messages, mode, checkpoint).await {
-                        Ok(()) => {
-                            buf.reset_counters();
-                            info!(topic = %fq_topic, "flushed buffer at schema version boundary");
-                        }
-                        Err(e) => {
-                            error!(
-                                topic = %fq_topic,
-                                error = %e,
-                                "flush at schema boundary failed, halting segment processing"
-                            );
-                            return Err(e);
-                        }
+                    if !self.try_flush(buf, mode, checkpoint, fq_topic).await {
+                        anyhow::bail!("flush at schema version boundary failed");
                     }
+                    info!(topic = %fq_topic, "flushed buffer at schema version boundary");
                 }
             }
 
@@ -356,53 +538,36 @@ impl TopicWorker {
         if !messages.is_empty() {
             buf.extend(messages, payload_bytes);
         }
+        // The whole segment is now covered, including a corrupt tail.
+        buf.cover_through(seg.end_offset);
 
-        // If segment was corrupt, flush whatever we have and skip past it.
-        // This prevents the infinite loop where we re-fetch the same corrupt
-        // segment on every poll cycle.
         if is_corrupt {
-            if !buf.is_empty() {
-                if let Some(ref mode) = schema_mode {
-                    self.try_flush(buf, mode, checkpoint, fq_topic).await;
+            warn!(
+                topic = %fq_topic,
+                segment_id = %seg.segment_id,
+                skipping_to_offset = seg.end_offset,
+                "skipping past corrupt segment"
+            );
+            if buf.is_empty() {
+                // Nothing to commit: record the skip in the checkpoint file directly.
+                checkpoint.last_offset = buf.covered_through;
+                self.save_checkpoint(checkpoint, fq_topic).await;
+            } else if let Some(ref mode) = schema_mode {
+                // The skip is persisted by this flush; if it fails, the buffer is
+                // retried and the checkpoint stays behind the corrupt segment.
+                if !self.try_flush(buf, mode, checkpoint, fq_topic).await {
+                    anyhow::bail!("flush after corrupt segment failed");
                 }
             }
-
-            // Advance checkpoint past the corrupt segment's end offset so we
-            // don't re-fetch it. Use the segment descriptor's end_offset.
-            let skip_offset = seg.end_offset;
-            if skip_offset > checkpoint.last_offset {
-                warn!(
-                    topic = %fq_topic,
-                    segment_id = %seg.segment_id,
-                    skipping_to_offset = skip_offset,
-                    "advancing checkpoint past corrupt segment"
-                );
-                checkpoint.last_offset = skip_offset;
-                if let Err(e) = self
-                    .checkpoint_store
-                    .save(
-                        &self.storage,
-                        &self.topic_config.namespace,
-                        &self.topic_config.topic,
-                        checkpoint,
-                    )
-                    .await
-                {
-                    error!(
-                        topic = %fq_topic,
-                        error = %e,
-                        "failed to save checkpoint after skipping corrupt segment"
-                    );
-                }
-            }
-
             return Ok(());
         }
 
         // Flush if buffer exceeds thresholds.
         if buf.should_flush(target_size, max_flush_interval) {
             if let Some(ref mode) = schema_mode {
-                self.try_flush(buf, mode, checkpoint, fq_topic).await;
+                if !self.try_flush(buf, mode, checkpoint, fq_topic).await {
+                    anyhow::bail!("size-triggered flush failed");
+                }
             }
         }
 
@@ -538,13 +703,13 @@ impl TopicWorker {
 
     /// Poll the broker for new sealed segment descriptors (metadata only).
     ///
-    /// Returns the list of segment descriptors without downloading segment data.
-    /// The caller processes segments one-at-a-time to bound memory usage.
+    /// `after_offset` is the last offset already covered; `None` lists every
+    /// completed segment, including the one starting at offset 0.
     async fn poll_segment_descriptors(
         &self,
         client: &mut StorageServiceClient<Channel>,
         fq_topic: &str,
-        after_offset: u64,
+        after_offset: Option<u64>,
     ) -> anyhow::Result<Vec<SegmentDescriptorProto>> {
         let request = ListSegmentDescriptorsRequest {
             topic: fq_topic.to_string(),
@@ -568,67 +733,104 @@ impl TopicWorker {
     // Flush helpers
     // -----------------------------------------------------------------------
 
-    /// Attempt a flush, logging errors without propagating.
-    ///
-    /// Used for shutdown flushes and size/time-triggered flushes where the
-    /// caller wants to continue rather than fail hard.
+    /// Attempt a flush. On failure the buffer is kept and marked so the worker
+    /// retries the flush before reading more segments. Returns whether it succeeded.
     async fn try_flush(
         &self,
         buf: &mut BufferState,
         mode: &SchemaMode,
         checkpoint: &mut Checkpoint,
         fq_topic: &str,
-    ) {
+    ) -> bool {
         if buf.is_empty() {
-            return;
+            buf.flush_failed = false;
+            return true;
         }
-        match self.flush_buffer(&mut buf.messages, mode, checkpoint).await {
-            Ok(()) => buf.reset_counters(),
+        let started = Instant::now();
+        match self.flush_buffer(buf, mode, checkpoint).await {
+            Ok(()) => {
+                metrics::histogram!(LAKEHOUSE_FLUSH_LATENCY_MS.name, "topic" => fq_topic.to_string())
+                    .record(started.elapsed().as_secs_f64() * 1000.0);
+                buf.reset_counters();
+                buf.flush_failed = false;
+                true
+            }
             Err(e) => {
+                record_error(fq_topic, "flush");
                 error!(
                     topic = %fq_topic,
                     error = %e,
-                    "flush failed, will retry on next cycle"
+                    "flush failed, will retry before reading more segments"
                 );
+                buf.flush_failed = true;
+                false
             }
         }
     }
 
+    /// Save the checkpoint file. A failure is logged, not returned: the data is
+    /// already committed (and, with a catalog, so is its offset), and the next
+    /// successful save catches up.
+    async fn save_checkpoint(&self, checkpoint: &Checkpoint, fq_topic: &str) {
+        if let Some(offset) = checkpoint.last_offset {
+            metrics::gauge!(LAKEHOUSE_LAST_OFFSET.name, "topic" => fq_topic.to_string())
+                .set(offset as f64);
+        }
+        if let Err(e) = self
+            .checkpoint_store
+            .save(
+                &self.storage,
+                &self.topic_config.namespace,
+                &self.topic_config.topic,
+                checkpoint,
+            )
+            .await
+        {
+            record_error(fq_topic, "checkpoint");
+            warn!(topic = %fq_topic, error = %e, "failed to save checkpoint file");
+        }
+    }
+
+    /// Records metrics for a successful flush and clears the buffer.
+    fn finish_flush(&self, buf: &mut BufferState, fq_topic: &str, rows: usize) {
+        let labels = [("topic", fq_topic.to_string())];
+        metrics::counter!(LAKEHOUSE_ROWS_COMMITTED_TOTAL.name, &labels).increment(rows as u64);
+        metrics::counter!(LAKEHOUSE_PAYLOAD_BYTES_TOTAL.name, &labels).increment(buf.bytes as u64);
+        metrics::counter!(LAKEHOUSE_COMMITS_TOTAL.name, &labels).increment(1);
+        buf.messages.clear();
+    }
+
     /// Flush the accumulated message buffer to Iceberg data files and update checkpoint.
     ///
-    /// ## Commit ordering (at-least-once semantics)
-    ///
-    /// The sequence is: **Write Data Files → Commit Iceberg → Save Checkpoint**.
-    ///
-    /// This guarantees the checkpoint never advances past data that was committed
-    /// to the Iceberg catalog. A crash at any point produces at-worst duplicate
-    /// data (at-least-once), never data loss.
+    /// The sequence is: **Write Data Files → Commit Iceberg (data + offset) → Save
+    /// Checkpoint file**. Everything through `buf.covered_through` is committed.
     async fn flush_buffer(
         &self,
-        buffer: &mut Vec<DecodedMessage>,
+        buf: &mut BufferState,
         mode: &SchemaMode,
         checkpoint: &mut Checkpoint,
     ) -> anyhow::Result<()> {
-        if buffer.is_empty() {
+        let Some(through) = buf.covered_through else {
+            return Ok(());
+        };
+        if buf.messages.is_empty() {
             return Ok(());
         }
 
         let fq_topic = self.topic_config.fully_qualified_topic();
-
-        // Build RecordBatch from buffered messages
-        let batch = match mode {
-            SchemaMode::Envelope => schema::messages_to_envelope_batch(buffer)?,
+        let build_batch = |messages: &[DecodedMessage]| match mode {
+            SchemaMode::Envelope => schema::messages_to_envelope_batch(messages),
             SchemaMode::Registry {
                 schema_id,
                 schema,
                 payload_format,
                 ..
-            } => schema::messages_to_registry_batch(buffer, schema, payload_format, *schema_id)?,
+            } => schema::messages_to_registry_batch(messages, schema, payload_format, *schema_id),
         };
 
-        let num_rows = batch.num_rows();
+        // Build RecordBatch from buffered messages
+        let mut batch = build_batch(&buf.messages)?;
         let target_size = self.compaction.target_parquet_size_mb * 1024 * 1024;
-        let max_offset = buffer.iter().map(|m| m.offset).max().unwrap_or(0);
 
         let Some(tm) = self.table_manager.as_ref() else {
             // Parquet-only mode (`catalog.type == "none"`): write Arrow batch directly to object storage.
@@ -639,27 +841,22 @@ impl TopicWorker {
             );
             write_parquet_only(&self.storage, &relative_path, &batch).await?;
 
-            checkpoint.advance(max_offset, num_rows);
-            self.checkpoint_store
-                .save(
-                    &self.storage,
-                    &self.topic_config.namespace,
-                    &self.topic_config.topic,
-                    checkpoint,
-                )
-                .await?;
+            let num_rows = batch.num_rows();
+            checkpoint.advance(through, num_rows);
+            self.save_checkpoint(checkpoint, &fq_topic).await;
 
             info!(
                 topic = %fq_topic,
                 path = %relative_path,
                 rows = num_rows,
-                last_offset = checkpoint.last_offset,
+                last_offset = through,
                 "flushed parquet file (parquet-only mode)"
             );
-            buffer.clear();
+            self.finish_flush(buf, &fq_topic, num_rows);
             return Ok(());
         };
 
+        // Loaded fresh from the catalog on every flush.
         let mut table = tm
             .get_or_create_table(
                 &self.topic_config.namespace,
@@ -667,6 +864,34 @@ impl TopicWorker {
                 &batch.schema(),
             )
             .await?;
+
+        // Skip offsets another writer already committed (a second node exporting the
+        // same topic, or a restarted worker). Narrows duplicates; it is not a fence.
+        if let Some(committed) = table_manager::committed_offset(&table, &fq_topic) {
+            if committed >= through {
+                warn!(
+                    topic = %fq_topic,
+                    committed,
+                    buffered_through = through,
+                    "offsets already committed to the iceberg table, dropping buffer"
+                );
+                checkpoint.last_offset = Some(committed);
+                self.save_checkpoint(checkpoint, &fq_topic).await;
+                buf.messages.clear();
+                buf.cover_through(committed);
+                return Ok(());
+            }
+            if buf.messages.iter().any(|m| m.offset <= committed) {
+                warn!(
+                    topic = %fq_topic,
+                    committed,
+                    "part of the buffer is already committed, exporting only newer offsets"
+                );
+                buf.messages.retain(|m| m.offset > committed);
+                batch = build_batch(&buf.messages)?;
+            }
+        }
+        let num_rows = batch.num_rows();
 
         // Check and apply schema evolution if new fields are detected.
         match tm.evolve_schema(&table, &batch.schema()).await {
@@ -732,32 +957,101 @@ impl TopicWorker {
         // This produces Parquet files with full column-level statistics.
         let data_files = writer::write_data_files(&table, batch, target_size).await?;
 
-        // Commit data files to the Iceberg catalog.
-        // If this fails, checkpoint is NOT advanced → re-process on restart.
-        tm.commit_data_files(&table, data_files).await?;
-
-        // Save checkpoint LAST — only after data is safely committed.
-        let max_offset = buffer.iter().map(|m| m.offset).max().unwrap_or(0);
-        checkpoint.advance(max_offset, num_rows);
-
-        self.checkpoint_store
-            .save(
-                &self.storage,
-                &self.topic_config.namespace,
-                &self.topic_config.topic,
-                checkpoint,
-            )
+        // Commit data files and the exported offset in one snapshot.
+        // If this fails, nothing advances and the buffer is retried.
+        tm.commit_data_files(&table, data_files, &fq_topic, through)
             .await?;
+
+        // Save the checkpoint file last, only after data is safely committed.
+        checkpoint.advance(through, num_rows);
+        self.save_checkpoint(checkpoint, &fq_topic).await;
 
         info!(
             topic = %fq_topic,
             rows = num_rows,
-            last_offset = checkpoint.last_offset,
+            last_offset = through,
             "flushed to iceberg"
         );
 
-        buffer.clear();
+        self.finish_flush(buf, &fq_topic, num_rows);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod buffer_tests {
+    use super::*;
+    use danube_core::message::{MessageID, StreamMessage};
+    use std::collections::HashMap;
+
+    fn msg(offset: u64) -> DecodedMessage {
+        DecodedMessage {
+            offset,
+            message: StreamMessage {
+                request_id: 0,
+                msg_id: MessageID {
+                    producer_id: 0,
+                    topic_name: "/default/t".to_string(),
+                    broker_addr: String::new(),
+                    topic_offset: offset,
+                },
+                payload: vec![0u8; 10].into(),
+                publish_time: 0,
+                producer_name: String::new(),
+                subscription_name: None,
+                attributes: HashMap::new(),
+                schema_id: None,
+                schema_version: None,
+                routing_key: None,
+                delivery_count: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn drop_covered_removes_already_covered_offsets() {
+        let mut msgs: Vec<_> = (0..10).map(msg).collect();
+        drop_covered(&mut msgs, None);
+        assert_eq!(msgs.len(), 10);
+        drop_covered(&mut msgs, Some(4));
+        assert_eq!(msgs.first().map(|m| m.offset), Some(5));
+        assert_eq!(msgs.len(), 5);
+    }
+
+    #[test]
+    fn re_polled_segment_is_not_buffered_twice() {
+        let mut buf = BufferState::new(None, None);
+        // First poll: segment 0..=9.
+        let mut first: Vec<_> = (0..10).map(msg).collect();
+        drop_covered(&mut first, buf.covered_through);
+        buf.extend(first, 100);
+        buf.cover_through(9);
+        // A later poll returns the same segment again before any flush.
+        let mut again: Vec<_> = (0..10).map(msg).collect();
+        drop_covered(&mut again, buf.covered_through);
+        assert!(again.is_empty());
+        assert_eq!(buf.messages.len(), 10);
+    }
+
+    #[test]
+    fn budget_tracks_buffers_and_triggers_early_flush() {
+        let budget = MemoryBudget::new(25);
+        let mut a = BufferState::new(None, Some(budget.clone()));
+        let mut b = BufferState::new(None, Some(budget.clone()));
+        let long = Duration::from_secs(3600);
+
+        a.extend(vec![msg(0)], 10);
+        assert!(!a.should_flush(1 << 20, long));
+        b.extend(vec![msg(0)], 20);
+        assert_eq!(budget.used(), 30);
+        assert!(a.should_flush(1 << 20, long));
+        assert!(b.should_flush(1 << 20, long));
+
+        a.messages.clear();
+        a.reset_counters();
+        assert_eq!(budget.used(), 20);
+        drop(b);
+        assert_eq!(budget.used(), 0);
     }
 }
 

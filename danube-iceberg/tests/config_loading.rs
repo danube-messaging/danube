@@ -74,11 +74,11 @@ polling:
 /// (just broker address, storage backend, and at least one topic). This test
 /// ensures the defaults are:
 /// - `output_prefix`: "iceberg"
-/// - `compaction.target_parquet_size_mb`: 200
+/// - `compaction.target_parquet_size_mb`: 64
 /// - `compaction.max_flush_interval_seconds`: 300
 /// - `polling.interval_seconds`: 30
 ///
-/// These defaults were chosen to match common deployment patterns — 200MB
+/// These defaults were chosen to match common deployment patterns — 64MB of buffered payload
 /// Parquet files and 5-minute flush intervals balance file count against
 /// latency for most workloads.
 #[test]
@@ -100,7 +100,7 @@ topics:
     // Verify defaults
     assert_eq!(config.storage.output_prefix, "iceberg"); // default
     assert!(config.storage.options.is_empty()); // default empty
-    assert_eq!(config.compaction.target_parquet_size_mb, 200); // default
+    assert_eq!(config.compaction.target_parquet_size_mb, 64); // default
     assert_eq!(config.compaction.max_flush_interval_seconds, 300); // default
     assert_eq!(config.polling.interval_seconds, 30); // default
 }
@@ -269,7 +269,7 @@ fn default_output_prefix() -> String {
     "iceberg".to_string()
 }
 fn default_target_parquet_size_mb() -> usize {
-    200
+    64
 }
 fn default_max_flush_interval_seconds() -> u64 {
     300

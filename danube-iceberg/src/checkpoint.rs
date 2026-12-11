@@ -16,8 +16,11 @@ use tracing::{debug, info, warn};
 pub struct Checkpoint {
     /// Fully qualified topic name (e.g., "/default/sensor-data").
     pub topic: String,
-    /// Last successfully processed WAL offset.
-    pub last_offset: u64,
+    /// Last WAL offset exported (or skipped as corrupt). `None` means nothing has been
+    /// exported yet, so the export starts with the segment at offset 0. Older files
+    /// store a plain number, which reads as `Some(n)`.
+    #[serde(default)]
+    pub last_offset: Option<u64>,
     /// Number of Parquet files written so far.
     pub files_written: u64,
     /// Total rows written across all Parquet files.
@@ -27,11 +30,11 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    /// Create a new checkpoint at offset 0 (no data processed yet).
+    /// Create a fresh checkpoint (nothing exported yet).
     pub fn new(topic: &str) -> Self {
         Self {
             topic: topic.to_string(),
-            last_offset: 0,
+            last_offset: None,
             files_written: 0,
             total_rows: 0,
             updated_at: chrono::Utc::now().to_rfc3339(),
@@ -40,7 +43,7 @@ impl Checkpoint {
 
     /// Update the checkpoint after a successful Parquet write.
     pub fn advance(&mut self, last_offset: u64, rows_written: usize) {
-        self.last_offset = last_offset;
+        self.last_offset = Some(last_offset);
         self.files_written += 1;
         self.total_rows += rows_written as u64;
         self.updated_at = chrono::Utc::now().to_rfc3339();
@@ -96,7 +99,7 @@ impl CheckpointStore {
                     Ok(cp) => {
                         info!(
                             topic = %fq_topic,
-                            last_offset = cp.last_offset,
+                            last_offset = ?cp.last_offset,
                             files_written = cp.files_written,
                             "loaded checkpoint"
                         );
@@ -109,7 +112,7 @@ impl CheckpointStore {
                 }
             }
             Err(object_store::Error::NotFound { .. }) => {
-                info!(topic = %fq_topic, "no checkpoint found, starting from offset 0");
+                info!(topic = %fq_topic, "no checkpoint found, starting from the first segment");
                 Checkpoint::new(fq_topic)
             }
             Err(e) => {
@@ -135,10 +138,37 @@ impl CheckpointStore {
 
         debug!(
             path = %path,
-            last_offset = checkpoint.last_offset,
+            last_offset = ?checkpoint.last_offset,
             "checkpoint saved"
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Checkpoint;
+
+    #[test]
+    fn fresh_checkpoint_has_no_offset() {
+        assert_eq!(Checkpoint::new("/default/t").last_offset, None);
+    }
+
+    #[test]
+    fn reads_legacy_numeric_offset_as_some() {
+        let json = r#"{"topic":"/default/t","last_offset":9,"files_written":1,"total_rows":10,"updated_at":"x"}"#;
+        let cp: Checkpoint = serde_json::from_str(json).unwrap();
+        assert_eq!(cp.last_offset, Some(9));
+    }
+
+    #[test]
+    fn round_trips_none_and_some() {
+        let mut cp = Checkpoint::new("/default/t");
+        let back: Checkpoint = serde_json::from_slice(&serde_json::to_vec(&cp).unwrap()).unwrap();
+        assert_eq!(back.last_offset, None);
+        cp.advance(0, 1);
+        let back: Checkpoint = serde_json::from_slice(&serde_json::to_vec(&cp).unwrap()).unwrap();
+        assert_eq!(back.last_offset, Some(0));
     }
 }

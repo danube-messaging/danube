@@ -520,9 +520,11 @@ pub struct ListSegmentDescriptorsRequest {
     /// Fully qualified topic name (e.g., "default/sensor-data")
     #[prost(string, tag = "1")]
     pub topic: ::prost::alloc::string::String,
-    /// Only return segments with start_offset > this value (for incremental polling)
-    #[prost(uint64, tag = "2")]
-    pub after_offset: u64,
+    /// Last offset the caller has already processed. When set, only segments with
+    /// end_offset > after_offset are returned (incremental polling). When unset, all
+    /// completed segments are returned, including the one starting at offset 0.
+    #[prost(uint64, optional, tag = "2")]
+    pub after_offset: ::core::option::Option<u64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSegmentDescriptorsResponse {
