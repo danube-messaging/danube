@@ -171,6 +171,7 @@ Exceptions to plan for:
 - **Security** (TLS, JWT, RBAC): `security-e2e.yml`. Generates certs into `./cert/` and runs `security_e2e` with `--ignored`.
 - **Write buffer and warm tier:** `write-buffer-e2e.yml`. Needs Valkey on `127.0.0.1:6379`, for example `docker run -d --name valkey -p 6379:6379 valkey/valkey:latest`. Runs `write_buffer_valkey` and `warm_tier_read` with `--ignored`.
 - **Edge and MQTT:** `edge-replication-e2e.yml`, or locally `./scripts/edge-e2e/edge-e2e-local.sh` (same steps; `--skip-build` reuses the binary). A 3-broker cluster, the `edge1` namespace and the `telemetry-events` schema on the cluster, then `danube up edge` on port `6653`. Runs `edge_replication_basic` with `--ignored`, using `EDGE_BROKER_ENDPOINT=http://127.0.0.1:6653` and `CLOUD_BROKER_ENDPOINT=http://127.0.0.1:6650`.
+- **Lakehouse export** (`danube-iceberg`, lakehouse settings, export hand-over): `lakehouse-e2e.yml`, or locally `scripts/lakehouse-e2e/lakehouse-e2e.sh all` after `cargo build --release -p danube-broker --features lakehouse` and `pip install -r scripts/lakehouse-e2e/requirements.txt`. Starts MinIO and an Iceberg REST catalog in docker (ports `9000`, `8181`) and a 3-broker cluster, then checks the exported table with DuckDB. Cleans up after itself; see [`scripts/lakehouse-e2e/README.md`](../scripts/lakehouse-e2e/README.md).
 - **CLI behaviour** (intents, `--wal-dir`, branching, single-port admin): the rest of `cli-e2e.yml` after the admin tests.
 - **AI agent stack** (MCP + CLI): see [`agent_bench/AGENTS.md`](../agent_bench/AGENTS.md).
 

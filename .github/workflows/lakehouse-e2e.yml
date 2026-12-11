@@ -1,0 +1,71 @@
+name: Lakehouse E2E
+
+# A 3-broker cluster exports a partitioned topic to an Iceberg REST catalog on
+# MinIO. Checks the Raft settings (CLI + apply), export hand-over when topics
+# move, resume after a broker restart, no duplicate rows (DuckDB), and disable.
+# Run it locally with: scripts/lakehouse-e2e/lakehouse-e2e.sh all
+
+on:
+  pull_request:
+    paths:
+      - 'danube-iceberg/**'
+      - 'danube-broker/src/lakehouse.rs'
+      - 'danube-broker/src/admin/lakehouse_admin.rs'
+      - 'danube-broker/src/danube_service.rs'
+      - 'danube-admin/src/cli/lakehouse.rs'
+      - 'danube-persistent-storage/src/storage_factory/**'
+      - 'danube-core/proto/DanubeAdmin.proto'
+      - 'docker/lakehouse/lakehouse.yaml'
+      - 'scripts/lakehouse-e2e/**'
+      - '.github/workflows/lakehouse-e2e.yml'
+  workflow_dispatch:
+
+jobs:
+  lakehouse_e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: lakehouse
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y netcat-openbsd protobuf-compiler
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python test dependencies
+        run: pip install -r scripts/lakehouse-e2e/requirements.txt
+
+      - name: Build danube with lakehouse support
+        run: cargo build --release -p danube-broker --features lakehouse
+
+      - name: Start MinIO and the Iceberg REST catalog
+        run: scripts/lakehouse-e2e/lakehouse-e2e.sh services
+
+      - name: Start 3 brokers with S3 cluster storage
+        run: scripts/lakehouse-e2e/lakehouse-e2e.sh cluster
+
+      - name: Run lakehouse scenario
+        env:
+          RUST_BACKTRACE: 1
+        run: scripts/lakehouse-e2e/lakehouse-e2e.sh test
+
+      - name: Print logs on failure
+        if: failure()
+        run: scripts/lakehouse-e2e/lakehouse-e2e.sh logs
+
+      - name: Stop brokers and containers
+        if: always()
+        run: scripts/lakehouse-e2e/lakehouse-e2e.sh cleanup
