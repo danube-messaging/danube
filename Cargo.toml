@@ -40,7 +40,7 @@ tokio = { version = "1.52", features = ["full"] }
 tokio-stream = "0.1.18"
 tokio-util = "0.7"
 async-trait = "0.1.89"
-tonic = { version = "0.14" , features = ["tls-ring"] }
+tonic = { version = "0.14" , features = ["tls-aws-lc"] }
 tonic-prost = "0.14"
 prost = "0.14"
 bytes = { version = "1.11", features = ["serde"] }
@@ -53,13 +53,19 @@ dashmap = "6.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0"
-jsonschema = "0.46"
+# No default features: resolve-http / resolve-file would let a client schema
+# make the broker fetch URLs or read local files through "$ref".
+jsonschema = { version = "0.46", default-features = false }
+# One object_store version for segment storage and the lakehouse export.
+object_store = { version = "0.14", features = ["aws", "gcp", "azure"] }
 jsonwebtoken = { version = "10.4", features = ["aws_lc_rs"] }
 base64 = "0.22"
 rand = "0.9"
 metrics = "0.24"
 anyhow = "1.0"
-rustls = "0.23"
+# TLS crypto: aws-lc-rs only (rustls deprecated its ring provider in 0.23.48:
+# no post-quantum key exchange).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 tempfile = "3.27"
 assert_cmd = "2.2"
 predicates = "3.1"

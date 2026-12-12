@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::digest::{digest, SHA256};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use danube_core::jwt::{create_token, Claims};
 use danube_core::metadata::{MetaOptions, MetadataStore};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use ring::digest::{digest, SHA256};
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -591,5 +591,43 @@ mod tests {
         let rec: ClusterCaRecord = serde_json::from_value(stored).unwrap();
         assert_eq!(rec.ca_cert_pem, provisioned.ca_cert_pem);
         assert!(!rec.encrypted_ca_key_b64.contains("PRIVATE KEY"));
+    }
+}
+
+#[cfg(test)]
+mod crypto_compat_tests {
+    /// Encrypted by the `ring`-based code (before the switch to aws-lc-rs) with
+    /// key [7; 32]. Clusters store this format in Raft; it must keep decrypting.
+    const RING_NONCE: &str = "UYuYB62lBe2NJJak";
+    const RING_CIPHERTEXT: &str = "Si3UkBX5fMPsYOticb+Hi7HlJva+E/Q+jk8JeyvQIIFn0GCouVRhavyM1NGJ0TA3eo/kr+IIqVhpitET4xHK1tRR1eo205UobJd3VReGIr+DpUtuHA==";
+    const PLAINTEXT: &[u8] =
+        b"-----BEGIN PRIVATE KEY-----\ndanube-fixture\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn decrypts_a_ca_key_encrypted_by_the_ring_code() {
+        let plain = super::decrypt_ca_key(RING_NONCE, RING_CIPHERTEXT, &[7u8; 32]).unwrap();
+        assert_eq!(plain, PLAINTEXT);
+    }
+
+    #[test]
+    fn encrypt_then_decrypt_round_trips_and_rejects_a_wrong_key() {
+        let key = [9u8; 32];
+        let (nonce, ct) = super::encrypt_ca_key(PLAINTEXT, &key).unwrap();
+        assert_eq!(super::decrypt_ca_key(&nonce, &ct, &key).unwrap(), PLAINTEXT);
+        assert!(super::decrypt_ca_key(&nonce, &ct, &[8u8; 32]).is_err());
+    }
+
+    #[test]
+    fn cluster_secret_digest_is_plain_sha256() {
+        // The cluster key is SHA-256 of the secret file; it must not change.
+        let d = super::digest(&super::SHA256, b"abc");
+        assert_eq!(
+            d.as_ref(),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
     }
 }

@@ -1084,13 +1084,14 @@ pub(crate) async fn write_parquet_only(
     relative_path: &str,
     batch: &arrow_array::RecordBatch,
 ) -> anyhow::Result<()> {
-    use parquet::arrow::async_writer::ParquetObjectWriter;
+    use object_store::buffered::BufWriter;
     use parquet::arrow::AsyncArrowWriter;
     use parquet::basic::Compression;
     use parquet::file::properties::WriterProperties;
 
     let obj_path = storage.path(relative_path);
-    let writer = ParquetObjectWriter::new(Arc::clone(&storage.store), obj_path);
+    // Streams the file: BufWriter switches to a multipart upload past its buffer.
+    let writer = BufWriter::new(Arc::clone(&storage.store), obj_path);
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(Default::default()))
         .build();

@@ -26,7 +26,7 @@ fn env(name: &str) -> String {
 async fn build_client(token: &str) -> Result<DanubeClient> {
     CRYPTO_PROVIDER
         .get_or_init(|| async {
-            let crypto_provider = crypto::ring::default_provider();
+            let crypto_provider = crypto::aws_lc_rs::default_provider();
             crypto_provider
                 .install_default()
                 .expect("Failed to install default CryptoProvider");

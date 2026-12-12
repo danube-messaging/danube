@@ -315,6 +315,15 @@ impl AdminGrpcClient {
         self.execute_with_timeout(fut).await
     }
 
+    pub async fn get_cluster_storage_status(&self) -> Result<admin::ClusterStorageStatusResponse> {
+        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        );
+        let fut = async move { client.get_cluster_storage_status(admin::Empty {}).await };
+        self.execute_with_timeout(fut).await
+    }
+
     pub async fn configure_write_buffer(
         &self,
         req: admin::ConfigureWriteBufferRequest,

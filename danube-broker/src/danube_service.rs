@@ -7,6 +7,7 @@ pub(crate) mod load_report;
 pub(crate) mod metrics_collector;
 mod reconcile;
 mod resource_monitor;
+pub(crate) mod storage_apply;
 mod syncronizer;
 
 pub(crate) use broker_register::register_broker;
@@ -18,12 +19,11 @@ use crate::cli::up::{BrokerMode, NodeRole};
 
 use anyhow::{Context, Result};
 use danube_client::DanubeClient;
-use danube_core::metadata::{MetaOptions, MetadataStore, WatchEvent};
+use danube_core::metadata::{MetaOptions, MetadataStore, WatchEvent, WatchStream};
 use danube_edge::edge_service::EdgeService;
 use danube_raft::leadership::LeadershipHandle;
 use danube_raft::Raft;
 use futures::StreamExt;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use tokio::time::{self, Duration};
@@ -285,11 +285,20 @@ impl DanubeService {
         // 4. Determine and set initial broker state
         self.determine_initial_state(&cluster, auto_joined).await;
 
-        // 4b. Reconcile cluster object store configuration before loading topics
-        // 4. Reconcile cluster-wide runtime config stored in Raft
-        //    (must happen before topic creation/reconciliation so StorageFactory & LoadManager have live config)
-        self.reconcile_cluster_config(Some(&cluster.load_manager))
+        // 4b. Reconcile cluster-wide runtime config stored in Raft (storage, WAL, load
+        //     manager) before loading topics. Open the watch *before* the read, so a
+        //     change written in between is not lost: the broker's ports are already
+        //     open, and `danube cluster storage ...` may arrive at any time.
+        let config_watch = self.meta_store.watch("/cluster/config").await;
+        let storage_applier = self.storage_applier();
+        self.reconcile_cluster_config(Some(&cluster.load_manager), &storage_applier)
             .await;
+        spawn_cluster_config_watcher(
+            config_watch,
+            storage_applier.clone(),
+            self.broker.storage_factory().clone(),
+            cluster.load_manager.clone(),
+        );
 
         // 5. Recover this broker's interrupted moves and deletions (#256), then load the
         //    topics it owns.
@@ -338,12 +347,6 @@ impl DanubeService {
             cluster.leadership.clone(),
             self.meta_store.clone(),
         );
-        spawn_cluster_config_watcher(
-            self.meta_store.clone(),
-            self.broker.storage_factory().clone(),
-            cluster.load_manager.clone(),
-        )
-        .await;
         spawn_object_store_credential_refresher(self.broker.storage_factory().clone());
 
         // Block until broker gRPC shuts down
@@ -393,8 +396,14 @@ impl DanubeService {
         // 3–4. Namespaces + auth cache
         self.initialize_metadata_and_auth().await?;
 
-        // 4b. Reconcile cluster object store configuration if already persisted
-        self.reconcile_cluster_config(None).await;
+        // 4b. Reconcile cluster object store configuration if already persisted. The
+        //     applier retries a failed setting in the background while the node runs.
+        //     `danube cluster storage ...` applies a change here directly; the watcher
+        //     (opened before the read) keeps this broker's reported state in step.
+        let storage_watch = self.meta_store.watch("/cluster/config/storage").await;
+        let storage_applier = self.storage_applier();
+        self.reconcile_cluster_config(None, &storage_applier).await;
+        spawn_storage_config_watcher(storage_watch, storage_applier);
 
         // 5. Broker gRPC + replicator
         let server_handle = self
@@ -880,7 +889,21 @@ impl DanubeService {
 
     /// Reads `/cluster/config/storage` from the metadata store and configures the
     /// broker's `StorageFactory` before assigned topics are loaded.
-    async fn reconcile_cluster_config(&self, load_manager: Option<&load_manager::LoadManager>) {
+    /// Applies `/cluster/config/storage` on this broker, retrying failures, and
+    /// publishes its state at `/cluster/storage_status/{broker_id}`.
+    fn storage_applier(&self) -> storage_apply::StorageConfigApplier {
+        storage_apply::StorageConfigApplier::spawn(
+            self.broker.storage_factory().clone(),
+            storage_apply::StatusReporter::new(self.meta_store.clone(), self.broker_id),
+            storage_apply::Backoff::default(),
+        )
+    }
+
+    async fn reconcile_cluster_config(
+        &self,
+        load_manager: Option<&load_manager::LoadManager>,
+        storage_applier: &storage_apply::StorageConfigApplier,
+    ) {
         let storage_factory = self.broker.storage_factory();
 
         match self
@@ -888,8 +911,8 @@ impl DanubeService {
             .get("/cluster/config/storage", MetaOptions::None)
             .await
         {
-            Ok(Some(val)) => apply_stored_cluster_storage_config(&storage_factory, &val).await,
-            Ok(None) => {}
+            Ok(Some(val)) => storage_applier.apply_now(val).await,
+            Ok(None) => storage_applier.report_default().await,
             Err(err) => {
                 warn!(error = %err, "failed to read /cluster/config/storage on startup");
             }
@@ -1340,6 +1363,7 @@ fn spawn_dead_node_reaper(
                                 missing_secs = elapsed,
                                 "reaped dead Raft node after grace period"
                             );
+                            storage_apply::forget_broker(&meta_store, node_id).await;
                             missing_since.remove(&node_id);
                         }
                     }
@@ -1508,89 +1532,6 @@ impl ClusterWalRetentionSpec {
     }
 }
 
-pub(crate) async fn apply_stored_cluster_storage_config(
-    storage_factory: &danube_persistent_storage::StorageFactory,
-    val: &serde_json::Value,
-) {
-    let mode = val
-        .get("mode")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_ascii_lowercase());
-
-    match mode.as_deref() {
-        Some("local") => {
-            if let Err(err) = storage_factory.configure_local_storage(true) {
-                warn!(error = %err, "failed to apply cluster local storage config");
-            } else {
-                info!("reconciled cluster storage mode: local");
-            }
-            return;
-        }
-        Some("shared_fs") => {
-            let Some(root) = val.get("root").and_then(|v| v.as_str()) else {
-                warn!("ignoring /cluster/config/storage shared_fs without 'root' field");
-                return;
-            };
-            let cfg = danube_persistent_storage::SharedFsConfig {
-                root: root.to_string(),
-            };
-            if let Err(err) = storage_factory.configure_shared_fs(cfg, true) {
-                warn!(error = %err, root, "failed to apply cluster shared_fs storage config");
-            } else {
-                info!(root, "reconciled cluster storage mode: shared_fs");
-            }
-            return;
-        }
-        Some("object_store") | None => {}
-        Some(other) => {
-            warn!(
-                mode = other,
-                "ignoring unknown /cluster/config/storage mode"
-            );
-            return;
-        }
-    }
-
-    let Some(backend) = val.get("backend").and_then(|v| v.as_str()) else {
-        warn!("ignoring /cluster/config/storage without 'backend' field");
-        return;
-    };
-    let Some(root) = val.get("root").and_then(|v| v.as_str()) else {
-        warn!("ignoring /cluster/config/storage without 'root' field");
-        return;
-    };
-    let options: HashMap<String, String> = val
-        .get("options")
-        .and_then(|v| v.as_object())
-        .map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let cfg = match crate::admin::desired_state::build_object_store_config(
-        backend,
-        root.to_string(),
-        options,
-    ) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            warn!(error = %err, "failed to parse /cluster/config/storage");
-            return;
-        }
-    };
-
-    if let Err(err) = storage_factory.configure_object_store(cfg, true).await {
-        warn!(error = %err, backend, root, "failed to apply cluster object store config");
-    } else {
-        info!(
-            backend,
-            root, "reconciled cluster object store configuration"
-        );
-    }
-}
-
 pub(crate) async fn apply_stored_write_buffer_config(
     storage_factory: &danube_persistent_storage::StorageFactory,
     val: &serde_json::Value,
@@ -1653,12 +1594,47 @@ pub(crate) fn apply_stored_load_manager_config(
     );
 }
 
-async fn spawn_cluster_config_watcher(
-    meta_store: MetadataStorage,
+/// Standalone: applies `/cluster/config/storage` changes from `watch` (the other
+/// settings are applied directly by the admin command on a single node).
+fn spawn_storage_config_watcher(
+    watch: std::result::Result<WatchStream, impl std::fmt::Display>,
+    storage_applier: storage_apply::StorageConfigApplier,
+) {
+    let mut watch_stream = match watch {
+        Ok(w) => w,
+        Err(err) => {
+            warn!(error = %err, "failed to watch /cluster/config/storage");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        while let Some(result) = watch_stream.next().await {
+            match result {
+                Ok(WatchEvent::Put { key, value, .. }) => {
+                    if key.as_slice() != b"/cluster/config/storage" {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&value) {
+                        storage_applier.submit(val);
+                    }
+                }
+                Ok(WatchEvent::Delete { .. }) => {}
+                Err(err) => warn!(error = %err, "cluster storage config watch error"),
+            }
+        }
+    });
+}
+
+/// Applies `/cluster/config/*` changes from `watch`. The caller opens the watch before
+/// its initial read of the config, so events written in between are buffered here and
+/// applied in order after the read: none is missed, and the newest value wins.
+fn spawn_cluster_config_watcher(
+    watch: std::result::Result<WatchStream, impl std::fmt::Display>,
+    storage_applier: storage_apply::StorageConfigApplier,
     storage_factory: danube_persistent_storage::StorageFactory,
     load_manager: load_manager::LoadManager,
 ) {
-    match meta_store.watch("/cluster/config").await {
+    match watch {
         Ok(mut watch_stream) => {
             tokio::spawn(async move {
                 while let Some(result) = watch_stream.next().await {
@@ -1673,8 +1649,8 @@ async fn spawn_cluster_config_watcher(
                             };
                             match key_str {
                                 "/cluster/config/storage" => {
-                                    apply_stored_cluster_storage_config(&storage_factory, &val)
-                                        .await;
+                                    // Retried in the background; never blocks this loop.
+                                    storage_applier.submit(val);
                                 }
                                 "/cluster/config/write_buffer" => {
                                     apply_stored_write_buffer_config(&storage_factory, &val).await;
@@ -1819,6 +1795,116 @@ mod dead_node_reap_tests {
         assert!(should_reap_dead_node(3600, 3600, false, 3));
         assert!(!should_reap_dead_node(4000, 3600, true, 3));
         assert!(should_reap_dead_node(4000, 3600, true, 5));
+    }
+}
+
+#[cfg(test)]
+mod cluster_config_watch_tests {
+    use super::{load_manager::LoadManager, spawn_cluster_config_watcher};
+    use crate::metadata_storage::MetadataStorage;
+    use danube_core::metadata::{MemoryStore, MetaOptions, MetadataStore};
+    use danube_persistent_storage::wal::WalConfig;
+    use danube_persistent_storage::{StorageFactory, StorageFactoryConfig};
+    use std::sync::Arc;
+
+    /// Regression: the broker read `/cluster/config/storage` at startup but only started
+    /// watching it at the end of startup, after its ports were open. A storage change
+    /// written in between (`danube cluster storage ...` right after the brokers came up)
+    /// was never applied on that broker, which kept local storage and did not export.
+    /// A change written after the watch is opened, but before the watcher task runs,
+    /// must be applied.
+    #[tokio::test]
+    async fn change_written_before_the_watcher_runs_is_applied() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = MemoryStore::new().await.unwrap();
+        let factory = StorageFactory::new(
+            StorageFactoryConfig::local(
+                WalConfig {
+                    dir: Some(tmp.path().join("wal")),
+                    ..Default::default()
+                },
+                "/danube",
+                None,
+            ),
+            Arc::new(mem.clone()),
+        );
+        assert!(!factory.has_shared_storage());
+
+        let watch = mem.watch("/cluster/config").await;
+        let shared_root = tmp.path().join("shared");
+        mem.put(
+            "/cluster/config/storage",
+            serde_json::json!({ "mode": "shared_fs", "root": shared_root.to_string_lossy() }),
+            MetaOptions::None,
+        )
+        .await
+        .unwrap();
+
+        let load_manager = LoadManager::new(1, MetadataStorage::InMemory(mem.clone()));
+        let applier = super::storage_apply::StorageConfigApplier::spawn(
+            factory.clone(),
+            super::storage_apply::StatusReporter::new(MetadataStorage::InMemory(mem.clone()), 1),
+            super::storage_apply::Backoff::default(),
+        );
+        spawn_cluster_config_watcher(watch, applier, factory.clone(), load_manager);
+
+        for _ in 0..100 {
+            if factory.has_shared_storage() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("storage change written before the watcher started was not applied");
+    }
+
+    /// Regression: a standalone node reported `applied (local)` at startup and had no
+    /// watcher, so after `danube cluster storage shared-fs` its status kept saying
+    /// local until restart while the configuration said shared_fs.
+    #[tokio::test]
+    async fn standalone_status_follows_a_storage_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = MemoryStore::new().await.unwrap();
+        let factory = StorageFactory::new(
+            StorageFactoryConfig::local(
+                WalConfig {
+                    dir: Some(tmp.path().join("wal")),
+                    ..Default::default()
+                },
+                "/danube",
+                None,
+            ),
+            Arc::new(mem.clone()),
+        );
+        let watch = mem.watch("/cluster/config/storage").await;
+        let applier = super::storage_apply::StorageConfigApplier::spawn(
+            factory.clone(),
+            super::storage_apply::StatusReporter::new(MetadataStorage::InMemory(mem.clone()), 9),
+            super::storage_apply::Backoff::default(),
+        );
+        applier.report_default().await;
+        super::spawn_storage_config_watcher(watch, applier);
+
+        let shared_root = tmp.path().join("shared");
+        mem.put(
+            "/cluster/config/storage",
+            serde_json::json!({ "mode": "shared_fs", "root": shared_root.to_string_lossy() }),
+            MetaOptions::None,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..100 {
+            let st = mem
+                .get("/cluster/storage_status/9", MetaOptions::None)
+                .await
+                .unwrap()
+                .unwrap();
+            if st["applied"] == true && st["desired"].as_str().unwrap().starts_with("shared_fs") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("standalone status did not follow the storage change");
     }
 }
 

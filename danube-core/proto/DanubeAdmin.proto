@@ -71,6 +71,9 @@ service ClusterAdmin {
   // Configure cluster storage mode (local, shared_fs, or object_store) via Raft.
   rpc ConfigureClusterStorage(ConfigureClusterStorageRequest) returns (ConfigureClusterStorageResponse);
 
+  // Each registered broker's cluster storage state: applied, or still failing (retried).
+  rpc GetClusterStorageStatus(Empty) returns (ClusterStorageStatusResponse);
+
   // Enable/configure or disable the Valkey write buffer via Raft.
   rpc ConfigureWriteBuffer(ConfigureWriteBufferRequest) returns (ConfigureWriteBufferResponse);
 
@@ -826,6 +829,24 @@ message ConfigureClusterStorageResponse {
   bool success = 1;
   string message = 2;
   string active_mode = 3;
+}
+
+message BrokerStorageStatus {
+  string broker_id = 1;
+  // Storage the broker was asked to use, e.g. "object_store s3 s3://bucket/prefix".
+  string desired = 2;
+  // True once the broker uses it; false while it fails (the broker keeps retrying).
+  bool applied = 3;
+  // Last error while applying; empty when applied.
+  string error = 4;
+  uint32 attempts = 5;
+  uint64 updated_at_ms = 6;
+  // False when the broker has not reported (older version, or still starting).
+  bool reported = 7;
+}
+
+message ClusterStorageStatusResponse {
+  repeated BrokerStorageStatus brokers = 1;
 }
 
 message ConfigureWriteBufferRequest {

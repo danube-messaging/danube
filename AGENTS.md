@@ -38,6 +38,10 @@ Integration tests under `*/tests/` need a running broker. End-to-end coverage li
 
 When asked to prepare or cut a release, follow [`docs/releasing.md`](docs/releasing.md) step by step: version bump in every crate, crates.io publish (core, then client), curated CHANGELOG with the release markers, push, tag, and the report, given right after the tag is pushed (do not wait for the release CI). The user decides the version and approves the CHANGELOG section before it is committed; ask before publishing, pushing or tagging.
 
+## Dependencies
+
+`Cargo.lock` is committed, and CI, releases and the Docker image build with `--locked`. Update dependencies on purpose (`cargo update`, or `cargo update -p <crate>`) in their own commit, then run Tier 1 and Tier 2. A `Cargo.toml` change must come with its `Cargo.lock` change.
+
 ## Before you commit or open a PR
 
 Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/testing.md`](docs/testing.md) that match your change: how to start the brokers, which suites to run and how to clean up. Tier 1 is required for every code change. Tier 2 is required for changes to broker, client, storage, schema, Raft or core. Report the commands you ran and their results. If a tier fails or you could not run it, say so instead of committing as if it passed.
