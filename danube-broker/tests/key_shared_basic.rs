@@ -140,7 +140,10 @@ async fn key_shared_per_key_affinity_non_reliable() -> Result<()> {
         });
     }
 
-    let keys = vec!["alpha", "beta", "gamma", "delta"];
+    // Many keys: with 2 consumers and few keys, the hash ring can put every
+    // key on one consumer by chance (4 keys: ~1 in 8 runs). 32 keys make the
+    // "spread over at least 2 consumers" check below deterministic in practice.
+    let keys: Vec<String> = (0..32).map(|i| format!("key{i}")).collect();
     let msgs_per_key = 5;
     let total = keys.len() * msgs_per_key;
 
@@ -255,10 +258,10 @@ async fn key_shared_reliable_per_key_affinity() -> Result<()> {
         });
     }
 
-    let keys = vec![
-        "order", "payment", "shipping", "refund", "invoice", "receipt", "delivery", "tracking",
-        "return", "exchange",
-    ];
+    // Many keys: with 2 consumers and few keys, the hash ring can put every
+    // key on one consumer by chance (4 keys: ~1 in 8 runs). 32 keys make the
+    // "spread over at least 2 consumers" check below deterministic in practice.
+    let keys: Vec<String> = (0..32).map(|i| format!("key{i}")).collect();
     let msgs_per_key = 3;
     let total = keys.len() * msgs_per_key;
 

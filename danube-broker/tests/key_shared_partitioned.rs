@@ -153,7 +153,10 @@ async fn key_shared_partitioned_multi_consumer_affinity() -> Result<()> {
 
     sleep(Duration::from_millis(500)).await;
 
-    let keys = vec!["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+    // Many keys: with 2 consumers and few keys, the hash ring can put every
+    // key on one consumer by chance (4 keys: ~1 in 8 runs). 32 keys make the
+    // "spread over at least 2 consumers" check below deterministic in practice.
+    let keys: Vec<String> = (0..32).map(|i| format!("key{i}")).collect();
     let msgs_per_key = 3;
     let total = keys.len() * msgs_per_key;
 
@@ -268,9 +271,12 @@ async fn key_shared_consumer_churn_join() -> Result<()> {
 
     sleep(Duration::from_millis(400)).await;
 
-    let keys = vec!["k1", "k2", "k3", "k4", "k5", "k6"];
+    // Many keys: with 2 consumers and few keys, the hash ring can put every
+    // key on one consumer by chance (4 keys: ~1 in 8 runs). 32 keys make the
+    // "spread over at least 2 consumers" check below deterministic in practice.
+    let keys: Vec<String> = (0..32).map(|i| format!("key{i}")).collect();
 
-    // First tranche: 6 keys × 2 messages each = 12
+    // First tranche: 32 keys × 2 messages each
     for round in 0..2 {
         for key in &keys {
             let payload = format!("{}-t1-{}", key, round);
@@ -314,7 +320,7 @@ async fn key_shared_consumer_churn_join() -> Result<()> {
 
     sleep(Duration::from_millis(300)).await;
 
-    // Second tranche: 6 keys × 2 messages each = 12
+    // Second tranche: 32 keys × 2 messages each
     for round in 0..2 {
         for key in &keys {
             let payload = format!("{}-t2-{}", key, round);
@@ -325,7 +331,7 @@ async fn key_shared_consumer_churn_join() -> Result<()> {
         sleep(Duration::from_millis(10)).await;
     }
 
-    let total = keys.len() * 4; // 2 tranches × 2 rounds each × 6 keys = 24
+    let total = keys.len() * 4; // 2 tranches × 2 rounds each
 
     let recv_future = async {
         let mut counts: HashMap<String, usize> = HashMap::new();
