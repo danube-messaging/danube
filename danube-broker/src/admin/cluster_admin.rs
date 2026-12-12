@@ -16,15 +16,16 @@ use crate::storage_configuration::{
     WalRotationNode, WriteBufferNode,
 };
 use danube_core::admin_proto::{
-    cluster_admin_server::ClusterAdmin, AddNodeRequest, AddNodeResponse, ClusterStatusResponse,
-    ConfigureClusterStorageRequest, ConfigureClusterStorageResponse, ConfigureLoadManagerRequest,
-    ConfigureLoadManagerResponse, ConfigureObjectStoreRequest, ConfigureObjectStoreResponse,
-    ConfigureWalRetentionRequest, ConfigureWalRetentionResponse, ConfigureWriteBufferRequest,
-    ConfigureWriteBufferResponse, DesiredStateApplyResponse, DesiredStatePlanResponse,
-    DesiredStateRequest, Empty, ExportClusterConfigRequest, ExportClusterConfigResponse,
-    JoinClusterRequest, JoinClusterResponse, LakehouseConfigResponse, LakehouseStatusRequest,
-    LakehouseStatusResponse, ObjectStoreConfigResponse, PlannedAction, PromoteNodeRequest,
-    PromoteNodeResponse, RemoveNodeRequest, RemoveNodeResponse, UpdateLakehouseConfigRequest,
+    cluster_admin_server::ClusterAdmin, AddNodeRequest, AddNodeResponse, BrokerStorageStatus,
+    ClusterStatusResponse, ClusterStorageStatusResponse, ConfigureClusterStorageRequest,
+    ConfigureClusterStorageResponse, ConfigureLoadManagerRequest, ConfigureLoadManagerResponse,
+    ConfigureObjectStoreRequest, ConfigureObjectStoreResponse, ConfigureWalRetentionRequest,
+    ConfigureWalRetentionResponse, ConfigureWriteBufferRequest, ConfigureWriteBufferResponse,
+    DesiredStateApplyResponse, DesiredStatePlanResponse, DesiredStateRequest, Empty,
+    ExportClusterConfigRequest, ExportClusterConfigResponse, JoinClusterRequest,
+    JoinClusterResponse, LakehouseConfigResponse, LakehouseStatusRequest, LakehouseStatusResponse,
+    ObjectStoreConfigResponse, PlannedAction, PromoteNodeRequest, PromoteNodeResponse,
+    RemoveNodeRequest, RemoveNodeResponse, UpdateLakehouseConfigRequest,
 };
 use danube_core::metadata::{MetaOptions, MetadataStore};
 use danube_core::proto::{
@@ -792,6 +793,52 @@ impl ClusterAdmin for DanubeAdminImpl {
             message,
             active_mode,
         }))
+    }
+
+    async fn get_cluster_storage_status(
+        &self,
+        request: Request<Empty>,
+    ) -> Result<Response<ClusterStorageStatusResponse>, Status> {
+        let security_context = get_security_context(&request)?;
+        enforce_authorization(
+            &security_context,
+            &Resource::Cluster,
+            Permission::ManageCluster,
+            &self.resources.security,
+        )
+        .await?;
+
+        let mut brokers = Vec::new();
+        for broker_id in self.resources.cluster.get_brokers().await {
+            let key = format!(
+                "{}/{}",
+                crate::danube_service::storage_apply::STORAGE_STATUS_PREFIX,
+                broker_id
+            );
+            let doc = MetadataStore::get(&self.resources.store, &key, MetaOptions::None)
+                .await
+                .ok()
+                .flatten();
+            let status = match doc {
+                Some(d) => BrokerStorageStatus {
+                    broker_id,
+                    desired: d["desired"].as_str().unwrap_or_default().to_string(),
+                    applied: d["applied"].as_bool().unwrap_or(false),
+                    error: d["error"].as_str().unwrap_or_default().to_string(),
+                    attempts: d["attempts"].as_u64().unwrap_or(0) as u32,
+                    updated_at_ms: d["updated_at_ms"].as_u64().unwrap_or(0),
+                    reported: true,
+                },
+                None => BrokerStorageStatus {
+                    broker_id,
+                    reported: false,
+                    ..Default::default()
+                },
+            };
+            brokers.push(status);
+        }
+        brokers.sort_by(|a, b| a.broker_id.cmp(&b.broker_id));
+        Ok(Response::new(ClusterStorageStatusResponse { brokers }))
     }
 
     async fn configure_write_buffer(

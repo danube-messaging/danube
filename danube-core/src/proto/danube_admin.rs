@@ -1006,6 +1006,32 @@ pub struct ConfigureClusterStorageResponse {
     pub active_mode: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BrokerStorageStatus {
+    #[prost(string, tag = "1")]
+    pub broker_id: ::prost::alloc::string::String,
+    /// Storage the broker was asked to use, e.g. "object_store s3 s3://bucket/prefix".
+    #[prost(string, tag = "2")]
+    pub desired: ::prost::alloc::string::String,
+    /// True once the broker uses it; false while it fails (the broker keeps retrying).
+    #[prost(bool, tag = "3")]
+    pub applied: bool,
+    /// Last error while applying; empty when applied.
+    #[prost(string, tag = "4")]
+    pub error: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "5")]
+    pub attempts: u32,
+    #[prost(uint64, tag = "6")]
+    pub updated_at_ms: u64,
+    /// False when the broker has not reported (older version, or still starting).
+    #[prost(bool, tag = "7")]
+    pub reported: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClusterStorageStatusResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub brokers: ::prost::alloc::vec::Vec<BrokerStorageStatus>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfigureWriteBufferRequest {
     #[prost(bool, tag = "1")]
     pub enabled: bool,
@@ -2559,6 +2585,36 @@ pub mod cluster_admin_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Each registered broker's cluster storage state: applied, or still failing (retried).
+        pub async fn get_cluster_storage_status(
+            &mut self,
+            request: impl tonic::IntoRequest<super::Empty>,
+        ) -> std::result::Result<
+            tonic::Response<super::ClusterStorageStatusResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.ClusterAdmin/GetClusterStorageStatus",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "danube_admin.ClusterAdmin",
+                        "GetClusterStorageStatus",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
         /// Enable/configure or disable the Valkey write buffer via Raft.
         pub async fn configure_write_buffer(
             &mut self,
@@ -2838,6 +2894,14 @@ pub mod cluster_admin_server {
             request: tonic::Request<super::ConfigureClusterStorageRequest>,
         ) -> std::result::Result<
             tonic::Response<super::ConfigureClusterStorageResponse>,
+            tonic::Status,
+        >;
+        /// Each registered broker's cluster storage state: applied, or still failing (retried).
+        async fn get_cluster_storage_status(
+            &self,
+            request: tonic::Request<super::Empty>,
+        ) -> std::result::Result<
+            tonic::Response<super::ClusterStorageStatusResponse>,
             tonic::Status,
         >;
         /// Enable/configure or disable the Valkey write buffer via Raft.
@@ -3419,6 +3483,53 @@ pub mod cluster_admin_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = ConfigureClusterStorageSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.ClusterAdmin/GetClusterStorageStatus" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetClusterStorageStatusSvc<T: ClusterAdmin>(pub Arc<T>);
+                    impl<T: ClusterAdmin> tonic::server::UnaryService<super::Empty>
+                    for GetClusterStorageStatusSvc<T> {
+                        type Response = super::ClusterStorageStatusResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::Empty>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ClusterAdmin>::get_cluster_storage_status(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetClusterStorageStatusSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

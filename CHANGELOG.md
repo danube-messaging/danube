@@ -40,6 +40,13 @@ danube cluster lakehouse status
 * `Cargo.lock` is now committed, and releases and the Docker image build with `--locked`: a release contains exactly the tested dependency versions.
 * The lakehouse export uses the same `object_store` version as segment storage (0.14), and writes Parquet-only files as a stream.
 * **Fix: a broker could ignore a new object-store setting.** When `danube cluster storage object-store` was applied, every broker tested access with the same object key at the same time; one broker could delete the test object while another was reading it. That broker kept local storage until restarted, so it did not tier or export its topics. Each test now uses its own key. Brokers also start watching cluster settings before reading them at startup, so a setting written while a broker starts is no longer missed.
+* **Brokers retry a cluster storage setting they could not apply.** Before, a broker that failed to apply `danube cluster storage ...` (object store unreachable, a network error) logged a warning and kept its old storage until restarted. It now retries with backoff (1s, doubling up to every 30s) until it succeeds, and a newer setting replaces one that is still failing. `danube cluster storage show` now lists each broker's state:
+  ```
+  brokers:
+    5950899738403714118: applied (object_store s3 s3://lake/segments)
+    8810190730090080547: retrying (object_store s3 s3://lake/segments), attempts 4, last error: ...
+  ```
+  The state is stored in Raft at `/cluster/storage_status/{broker_id}`, written only when it changes.
 * **TLS uses aws-lc-rs only.** Broker, CLI and the Rust client now use the `aws-lc-rs` crypto provider instead of `ring`, which rustls deprecated (no post-quantum key exchange). TLS clients that support it, for example Go 1.24+, get the hybrid post-quantum key exchange (`X25519MLKEM768`); others connect as before. Certificates, tokens and the auto-TLS CA already stored in Raft keep working. Go, Java and Python clients need no change.
 
 ## v0.19.0 - 2026-12-06

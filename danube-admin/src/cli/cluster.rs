@@ -198,7 +198,10 @@ enum NodeCommands {
 
 #[derive(Debug, Subcommand)]
 enum StorageCommands {
-    #[command(about = "Show effective cluster storage configuration")]
+    #[command(
+        about = "Show the cluster storage configuration and whether each broker applied it",
+        after_help = "Examples:\n  danube cluster storage show\n\nA broker that could not apply the setting (for example the object store was\nunreachable) keeps retrying in the background and is listed as 'retrying' with\nits last error."
+    )]
     Show,
     #[command(about = "Switch cluster storage mode to local WAL only")]
     Local {
@@ -537,6 +540,7 @@ async fn handle_storage(action: StorageCommands, conn: &Connection) -> Result<()
     match action {
         StorageCommands::Show => {
             print_config_section(&client, "storage", &[]).await?;
+            print_broker_storage_status(&client).await;
         }
         StorageCommands::Local { force } => {
             let resp = client
@@ -582,6 +586,34 @@ async fn handle_storage(action: StorageCommands, conn: &Connection) -> Result<()
         }
     }
     Ok(())
+}
+
+/// Prints each broker's storage state. Older brokers do not have the RPC: skip quietly.
+async fn print_broker_storage_status(client: &AdminGrpcClient) {
+    let Ok(resp) = client.get_cluster_storage_status().await else {
+        return;
+    };
+    if resp.brokers.is_empty() {
+        return;
+    }
+    println!("brokers:");
+    for b in resp.brokers {
+        println!("  {}", format_broker_storage_status(&b));
+    }
+}
+
+fn format_broker_storage_status(b: &danube_core::admin_proto::BrokerStorageStatus) -> String {
+    if !b.reported {
+        return format!("{}: not reported", b.broker_id);
+    }
+    if b.applied {
+        format!("{}: applied ({})", b.broker_id, b.desired)
+    } else {
+        format!(
+            "{}: retrying ({}), attempts {}, last error: {}",
+            b.broker_id, b.desired, b.attempts, b.error
+        )
+    }
 }
 
 async fn handle_write_buffer(action: WriteBufferCommands, conn: &Connection) -> Result<()> {
@@ -756,6 +788,41 @@ async fn handle_export_config(
 mod tests {
     use super::*;
     use clap::{CommandFactory, Parser};
+
+    #[test]
+    fn broker_storage_status_lines() {
+        use danube_core::admin_proto::BrokerStorageStatus;
+        let applied = BrokerStorageStatus {
+            broker_id: "11".into(),
+            desired: "object_store s3 s3://lake/seg".into(),
+            applied: true,
+            attempts: 1,
+            reported: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_broker_storage_status(&applied),
+            "11: applied (object_store s3 s3://lake/seg)"
+        );
+        let failing = BrokerStorageStatus {
+            broker_id: "12".into(),
+            desired: "object_store s3 s3://lake/seg".into(),
+            applied: false,
+            error: "connection refused".into(),
+            attempts: 4,
+            reported: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_broker_storage_status(&failing),
+            "12: retrying (object_store s3 s3://lake/seg), attempts 4, last error: connection refused"
+        );
+        let missing = BrokerStorageStatus {
+            broker_id: "13".into(),
+            ..Default::default()
+        };
+        assert_eq!(format_broker_storage_status(&missing), "13: not reported");
+    }
 
     #[derive(Debug, Parser)]
     #[command(name = "danube")]
