@@ -60,7 +60,7 @@ Check that nothing was missed or changed by accident (scope `grep` to `*/Cargo.t
 ```bash
 grep -rn '0\.17\.0' */Cargo.toml                   # old version: no hits left
 grep -rn '0\.17\.1' */Cargo.toml                   # new version: 10 hits (9 crates + the client pin)
-cargo build                                        # refreshes the local Cargo.lock (git-ignored)
+cargo build                                        # updates the Danube versions in Cargo.lock
 ```
 
 Other files that mention a version (`README.md`, `agent_bench/`) refer to the agent bench report of a past release. Leave them alone (see "Not part of the release yet" at the end).
@@ -68,12 +68,12 @@ Other files that mention a version (`README.md`, `agent_bench/`) refer to the ag
 ## Step 2: commit and push the version bump
 
 ```bash
-git add */Cargo.toml
+git add */Cargo.toml Cargo.lock
 git commit -m "prepare release v0.17.1"
 git push origin main               # ask first
 ```
 
-`cargo publish` refuses to run while a crate's `Cargo.toml` has uncommitted changes, so the bump is committed before publishing. `Cargo.lock` is git-ignored, so only `*/Cargo.toml` needs to be staged. Ask at Checkpoint 2 before pushing and publishing.
+`cargo publish` refuses to run while a crate's `Cargo.toml` has uncommitted changes, so the bump is committed before publishing. `Cargo.lock` is committed and CI builds with `--locked`, so stage it with the `Cargo.toml` files: only the Danube crate versions should change in it. Ask at Checkpoint 2 before pushing and publishing.
 
 ## Step 3: publish the crates to crates.io
 
@@ -98,7 +98,7 @@ cargo publish --manifest-path danube-client/Cargo.toml
    ./scripts/prepare-changelog.sh v0.17.1
    ```
 
-   It adds a section to the top of `CHANGELOG.md` with a `### What's Changed` list of commits, between these markers:
+   It adds a section to the top of `CHANGELOG.md` with a `### What's Changed` list of commits, between these markers. Use the list as input, then remove it (see 4):
 
    ```markdown
    <!-- v0.17.1 START -->
@@ -114,12 +114,15 @@ cargo publish --manifest-path danube-client/Cargo.toml
 
 4. Curate the section for a public audience. Readers are users who do not know Danube's internals:
 
-   - Open with one or two sentences on what the release means for users.
-   - Group the highlights under short `###` headings with an emoji (see earlier entries in `CHANGELOG.md`), most important first.
-   - Describe effects, not implementation: "Restarts resume where the node left off", not "persist openraft snapshots in redb".
+   - Keep it short: a reader should see the essentials of the release at a glance. About 30 lines is a good target, even for a large release.
+   - Open with one sentence on what the release means for users.
+   - Group the highlights under a few short `###` headings with an emoji (see earlier entries in `CHANGELOG.md`), most important first, with one to three bullets each.
+   - Consolidate: many related changes become one bullet about their effect ("No duplicate or missing rows"), not one bullet per fix.
+   - Describe effects, not implementation: "Restarts resume where the node left off", not "persist openraft snapshots in redb". Leave out internal settings, metric names, metadata paths and dependency lists.
    - Leave out internal refactors, CI, test-only and docs-only changes, unless they matter to users.
    - Add a short command example when a feature is easiest to show.
-   - Keep the generated `### What's Changed` commit list at the end of the section.
+   - End with `### ⚠️ Upgrade notes` when users must act (a build requirement, a rejected input, a changed path or default). Leave it out otherwise.
+   - Remove the generated `### What's Changed` commit list: it lengthens the notes without telling users what changed for them. The commits stay visible in the git history and on the tag.
    - Follow the writing style in `AGENTS.md`: short sentences, lists, no em dashes.
 
 5. Verify `release.yml` can extract the block, then show the user the complete new section from `<!-- v0.17.1 START -->` to `<!-- v0.17.1 END -->` and wait for approval (Checkpoint 3). Apply their changes and show it again until they approve. Do not commit before that.
