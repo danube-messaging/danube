@@ -3,6 +3,8 @@ name: Edge Replication E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-edge/**'
       - 'danube-broker/src/danube_service.rs'
       - 'danube-broker/src/broker_service.rs'

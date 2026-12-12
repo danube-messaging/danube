@@ -8,6 +8,8 @@ name: Lakehouse E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-iceberg/**'
       - 'danube-broker/src/lakehouse.rs'
       - 'danube-broker/src/admin/lakehouse_admin.rs'

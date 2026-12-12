@@ -3,6 +3,8 @@ name: Rebalancing E2E Tests
 on:
   pull_request:
     paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
       - "danube-broker/src/danube_service/load_manager/**"
       - "danube-broker/src/danube_service/load_manager.rs"
       - ".github/workflows/danube-rebalance-e2e.yml"

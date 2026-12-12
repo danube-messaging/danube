@@ -3,6 +3,8 @@ name: Broker Restart E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-broker/**'
       - 'danube-raft/**'
       - 'danube-persistent-storage/**'

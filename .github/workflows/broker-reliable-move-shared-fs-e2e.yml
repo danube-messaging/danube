@@ -3,6 +3,8 @@ name: Broker Reliable Move SharedFS E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-broker/**'
       - 'danube-persistent-storage/**'
       - '.github/workflows/broker-reliable-move-shared-fs-e2e.yml'
