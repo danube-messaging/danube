@@ -252,3 +252,48 @@ fn avro_payload_corrupt_graceful() {
     // resulting batch may have 0 rows since the corrupt payload was skipped
     assert!(result.is_ok(), "corrupt Avro should not panic");
 }
+
+#[test]
+fn append_export_columns_adds_timestamp_and_partition() {
+    let msgs = vec![test_decoded_message(0, b"a"), test_decoded_message(1, b"b")];
+    let batch = messages_to_envelope_batch(&msgs).unwrap();
+    let base_cols = batch.num_columns();
+    let out = append_export_columns(batch, &msgs, Some(3)).unwrap();
+    assert_eq!(out.num_columns(), base_cols + 2);
+
+    let ts = out
+        .column_by_name(PUBLISH_TS_COLUMN)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::TimestampMicrosecondArray>()
+        .unwrap();
+    // publish_time is milliseconds; publish_ts is microseconds.
+    assert_eq!(ts.value(0), (1720000000_i64) * 1000);
+    assert_eq!(
+        out.schema()
+            .field_with_name(PUBLISH_TS_COLUMN)
+            .unwrap()
+            .data_type(),
+        &publish_ts_type()
+    );
+
+    let part = out
+        .column_by_name(PARTITION_ID_COLUMN)
+        .unwrap()
+        .as_any()
+        .downcast_ref::<arrow_array::Int32Array>()
+        .unwrap();
+    assert_eq!(part.value(1), 3);
+
+    // A second call does not duplicate the columns.
+    let again = append_export_columns(out, &msgs, Some(3)).unwrap();
+    assert_eq!(again.num_columns(), base_cols + 2);
+}
+
+#[test]
+fn partition_of_topic_parses_suffix() {
+    assert_eq!(partition_of_topic("/default/orders-part-0"), Some(0));
+    assert_eq!(partition_of_topic("/default/orders-part-12"), Some(12));
+    assert_eq!(partition_of_topic("/default/orders"), None);
+    assert_eq!(partition_of_topic("/default/orders-part-x"), None);
+}

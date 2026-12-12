@@ -19,6 +19,9 @@ pub(crate) struct DesiredStateManifest {
     pub(crate) write_buffer: Option<crate::danube_service::ClusterWriteBufferSpec>,
     #[serde(default)]
     pub(crate) load_manager: Option<crate::danube_service::load_manager::config::LoadManagerConfig>,
+    /// Lakehouse export settings; replaces the stored document as a whole.
+    #[serde(default)]
+    pub(crate) lakehouse: Option<crate::lakehouse::LakehouseSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -53,6 +56,14 @@ pub(crate) struct DesiredObjectStoreSpec {
     pub(crate) force: bool,
 }
 
+pub(crate) fn lakehouse_details(lh: &crate::lakehouse::LakehouseSpec) -> String {
+    format!(
+        "catalog={} topics=[{}]",
+        lh.catalog.type_,
+        lh.topics.keys().cloned().collect::<Vec<_>>().join(",")
+    )
+}
+
 impl DesiredStateManifest {
     /// Parse a YAML or JSON desired-state manifest.
     pub(crate) fn parse(raw: &str) -> Result<Self, Status> {
@@ -60,9 +71,17 @@ impl DesiredStateManifest {
         if trimmed.is_empty() {
             return Err(Status::invalid_argument("desired-state manifest is empty"));
         }
-        serde_json::from_str(trimmed)
+        let manifest: Self = serde_json::from_str(trimmed)
             .or_else(|_| serde_yaml::from_str(trimmed))
-            .map_err(|e| Status::invalid_argument(format!("invalid desired-state manifest: {}", e)))
+            .map_err(|e| {
+                Status::invalid_argument(format!("invalid desired-state manifest: {}", e))
+            })?;
+        if let Some(lh) = &manifest.lakehouse {
+            lh.clone().normalized().validate().map_err(|e| {
+                Status::invalid_argument(format!("invalid lakehouse section: {}", e))
+            })?;
+        }
+        Ok(manifest)
     }
 }
 
@@ -144,6 +163,14 @@ pub(crate) fn compute_plan(
                 "strategy={:?} rebalancing_enabled={}",
                 lm.assignment_strategy, lm.rebalancing.enabled
             ),
+        });
+    }
+
+    if let Some(ref lh) = manifest.lakehouse {
+        actions.push(PlannedAction {
+            kind: "update_config".to_string(),
+            resource: "cluster/lakehouse".to_string(),
+            details: lakehouse_details(lh),
         });
     }
 
@@ -298,6 +325,35 @@ topics:
             .map(|a| a.resource.as_str())
             .collect();
         assert_eq!(deletes, vec!["/default/existing-unlisted"]);
+    }
+
+    #[test]
+    fn parses_plans_and_validates_lakehouse_block() {
+        let yaml = r#"
+lakehouse:
+  catalog:
+    type: rest
+    properties:
+      uri: http://polaris:8181/api/catalog
+      warehouse: danube
+  partition: day
+  topics:
+    /default/orders: {}
+    /default/clicks:
+      table: web_clicks
+      partition: hour
+"#;
+        let manifest = DesiredStateManifest::parse(yaml).expect("parse lakehouse manifest");
+        let lh = manifest.lakehouse.clone().unwrap().normalized();
+        assert_eq!(lh.topics["/default/orders"].table, "orders");
+        assert_eq!(lh.topics["/default/clicks"].table, "web_clicks");
+        let plan = compute_plan(&manifest, &[], &[], false);
+        assert!(plan.iter().any(|a| a.kind == "update_config"
+            && a.resource == "cluster/lakehouse"
+            && a.details.contains("/default/orders")));
+
+        let bad = "lakehouse:\n  catalog:\n    type: hive\n";
+        assert!(DesiredStateManifest::parse(bad).is_err());
     }
 
     #[test]

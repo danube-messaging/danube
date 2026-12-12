@@ -65,7 +65,8 @@ docker run -p 6650:6650 ghcr.io/danube-messaging/danube:latest \
 - Reliable (WAL-backed) and in-memory topics side by side.
 - Exclusive, shared, failover and key-shared subscriptions.
 - Tiered storage on local disk, shared filesystems or S3 / GCS / Azure, so topics move between brokers in milliseconds.
-- Built-in schema registry (JSON Schema, Avro, Protobuf), edge MQTT gateway and Apache Iceberg export.
+- Built-in schema registry (JSON Schema, Avro, Protobuf) and edge MQTT gateway.
+- Apache Iceberg export run by the brokers: `danube topic lakehouse enable /default/orders` (see [`docker/lakehouse`](docker/lakehouse/README.md)).
 
 ## Connect your AI agent
 

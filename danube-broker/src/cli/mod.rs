@@ -275,6 +275,82 @@ mod tests {
     }
 
     #[test]
+    fn lakehouse_commands_parse() {
+        for args in [
+            vec!["danube", "cluster", "lakehouse", "show"],
+            vec![
+                "danube",
+                "cluster",
+                "lakehouse",
+                "status",
+                "--output",
+                "json",
+            ],
+            vec![
+                "danube",
+                "cluster",
+                "lakehouse",
+                "catalog",
+                "--type",
+                "rest",
+                "--property",
+                "uri=http://polaris:8181/api/catalog",
+                "--property",
+                "warehouse=danube",
+            ],
+            vec![
+                "danube",
+                "cluster",
+                "lakehouse",
+                "set",
+                "--partition",
+                "hour",
+            ],
+            vec!["danube", "cluster", "lakehouse", "reset", "--yes"],
+            vec![
+                "danube",
+                "topic",
+                "lakehouse",
+                "enable",
+                "/default/orders",
+                "--table",
+                "o",
+            ],
+            vec!["danube", "topic", "lakehouse", "disable", "/default/orders"],
+            vec![
+                "danube",
+                "topic",
+                "lakehouse",
+                "status",
+                "orders",
+                "--namespace",
+                "default",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(&args).is_ok(), "{args:?}");
+        }
+        let bad = [
+            "danube",
+            "cluster",
+            "lakehouse",
+            "catalog",
+            "--type",
+            "hive",
+        ];
+        assert!(Cli::try_parse_from(bad).is_err());
+        let bad = [
+            "danube",
+            "topic",
+            "lakehouse",
+            "enable",
+            "/default/o",
+            "--partition",
+            "week",
+        ];
+        assert!(Cli::try_parse_from(bad).is_err());
+    }
+
+    #[test]
     fn data_plane_commands_take_positional_topic() {
         let cli = Cli::try_parse_from([
             "danube",

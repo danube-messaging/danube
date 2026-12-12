@@ -10,6 +10,7 @@
 //! null counts, value counts, column sizes) that enable query engines (Spark, Trino,
 //! DuckDB) to perform predicate pushdown and file pruning.
 
+use iceberg::arrow::RecordBatchPartitionSplitter;
 use iceberg::spec::DataFile;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::file_writer::location_generator::{
@@ -75,24 +76,52 @@ pub async fn write_data_files(
     // Level 4: Data file writer (produces DataFile with full statistics)
     let data_file_builder = DataFileWriterBuilder::new(rolling_builder);
 
-    let mut writer = data_file_builder
-        .build(None) // No partition key (unpartitioned tables)
-        .await
-        .map_err(|e| anyhow::anyhow!("failed to build data file writer: {}", e))?;
+    // Partitioned tables: split the batch by partition value (for example
+    // `day(publish_ts)`) and write each part with its partition key, so files land
+    // under the partition path and carry the partition value.
+    let spec = metadata.default_partition_spec();
+    let parts: Vec<(
+        Option<iceberg::spec::PartitionKey>,
+        arrow_array::RecordBatch,
+    )> = if spec.is_unpartitioned() {
+        vec![(None, batch)]
+    } else {
+        let splitter = RecordBatchPartitionSplitter::try_new_with_computed_values(
+            metadata.current_schema().clone(),
+            spec.clone(),
+        )
+        .map_err(|e| anyhow::anyhow!("failed to build partition splitter: {}", e))?;
+        splitter
+            .split(&batch)
+            .map_err(|e| anyhow::anyhow!("failed to split batch by partition: {}", e))?
+            .into_iter()
+            .map(|(key, part)| (Some(key), part))
+            .collect()
+    };
 
-    debug!(rows = num_rows, "writing data through iceberg writer");
+    debug!(
+        rows = num_rows,
+        partitions = parts.len(),
+        "writing data through iceberg writer"
+    );
 
-    // Write the batch
-    writer
-        .write(batch)
-        .await
-        .map_err(|e| anyhow::anyhow!("iceberg writer failed: {}", e))?;
-
-    // Close and get data files with full statistics
-    let data_files = writer
-        .close()
-        .await
-        .map_err(|e| anyhow::anyhow!("iceberg writer close failed: {}", e))?;
+    let mut data_files = Vec::new();
+    for (partition_key, part) in parts {
+        let mut writer = data_file_builder
+            .build(partition_key)
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to build data file writer: {}", e))?;
+        writer
+            .write(part)
+            .await
+            .map_err(|e| anyhow::anyhow!("iceberg writer failed: {}", e))?;
+        data_files.extend(
+            writer
+                .close()
+                .await
+                .map_err(|e| anyhow::anyhow!("iceberg writer close failed: {}", e))?,
+        );
+    }
 
     for df in &data_files {
         info!(
@@ -104,4 +133,145 @@ pub async fn write_data_files(
     }
 
     Ok(data_files)
+}
+
+#[cfg(test)]
+mod partitioned_write_tests {
+    use crate::config::Partitioning;
+    use crate::schema::{self, PUBLISH_TS_COLUMN};
+    use crate::segment_reader::DecodedMessage;
+    use crate::table_manager::TableManager;
+    use danube_core::message::{MessageID, StreamMessage};
+    use iceberg::io::MemoryStorageFactory;
+    use iceberg::memory::{MemoryCatalogBuilder, MEMORY_CATALOG_WAREHOUSE};
+    use iceberg::spec::Transform;
+    use iceberg::{Catalog, CatalogBuilder};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    fn msg(offset: u64, publish_ms: u64) -> DecodedMessage {
+        DecodedMessage {
+            offset,
+            message: StreamMessage {
+                request_id: offset,
+                msg_id: MessageID {
+                    producer_id: 1,
+                    topic_name: "/default/orders-part-2".to_string(),
+                    broker_addr: String::new(),
+                    topic_offset: offset,
+                },
+                payload: bytes::Bytes::from_static(b"{}"),
+                publish_time: publish_ms,
+                producer_name: "p".to_string(),
+                subscription_name: None,
+                attributes: HashMap::new(),
+                schema_id: None,
+                schema_version: None,
+                routing_key: None,
+                delivery_count: 0,
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn day_partitioned_table_gets_one_file_per_day() {
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .with_storage_factory(Arc::new(MemoryStorageFactory))
+                .load(
+                    "c",
+                    HashMap::from([(
+                        MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        "/tmp/partitioned_write_test".to_string(),
+                    )]),
+                )
+                .await
+                .unwrap(),
+        );
+        let tm = TableManager::new(catalog);
+
+        // 2024-07-03 and 2024-07-04 (UTC), milliseconds.
+        let day1 = 1_720_000_000_000_u64;
+        let day2 = day1 + 86_400_000;
+        let msgs = vec![msg(0, day1), msg(1, day1 + 1), msg(2, day2)];
+        let batch = schema::messages_to_envelope_batch(&msgs).unwrap();
+        let batch = schema::append_export_columns(batch, &msgs, Some(2)).unwrap();
+
+        let table = tm
+            .get_or_create_partitioned_table(
+                "default",
+                "orders",
+                &batch.schema(),
+                Partitioning::Day,
+            )
+            .await
+            .unwrap();
+        let spec = table.metadata().default_partition_spec();
+        assert_eq!(spec.fields().len(), 1);
+        assert_eq!(spec.fields()[0].transform, Transform::Day);
+        let source = table
+            .metadata()
+            .current_schema()
+            .field_by_id(spec.fields()[0].source_id)
+            .unwrap();
+        assert_eq!(source.name, PUBLISH_TS_COLUMN);
+
+        let arrow_schema: arrow_schema::Schema = table
+            .metadata()
+            .current_schema()
+            .as_ref()
+            .try_into()
+            .unwrap();
+        let batch = crate::worker::project_to_schema(&batch, Arc::new(arrow_schema)).unwrap();
+        let files = super::write_data_files(&table, batch, 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 2, "one data file per day");
+        let mut rows: Vec<u64> = files.iter().map(|f| f.record_count()).collect();
+        rows.sort();
+        assert_eq!(rows, vec![1, 2]);
+        assert!(files
+            .iter()
+            .all(|f| f.file_path().contains("publish_ts_day=")));
+
+        let table = tm
+            .commit_data_files(&table, files, "/default/orders-part-2", 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::table_manager::committed_offset(&table, "/default/orders-part-2"),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn partitioning_none_creates_unpartitioned_table() {
+        let catalog: Arc<dyn Catalog> = Arc::new(
+            MemoryCatalogBuilder::default()
+                .with_storage_factory(Arc::new(MemoryStorageFactory))
+                .load(
+                    "c",
+                    HashMap::from([(
+                        MEMORY_CATALOG_WAREHOUSE.to_string(),
+                        "/tmp/unpartitioned_write_test".to_string(),
+                    )]),
+                )
+                .await
+                .unwrap(),
+        );
+        let tm = TableManager::new(catalog);
+        let msgs = vec![msg(0, 1_720_000_000_000)];
+        let batch = schema::messages_to_envelope_batch(&msgs).unwrap();
+        let batch = schema::append_export_columns(batch, &msgs, None).unwrap();
+        let table = tm
+            .get_or_create_partitioned_table(
+                "default",
+                "plain",
+                &batch.schema(),
+                Partitioning::None,
+            )
+            .await
+            .unwrap();
+        assert!(table.metadata().default_partition_spec().is_unpartitioned());
+    }
 }

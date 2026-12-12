@@ -307,8 +307,10 @@ service StorageService {
 message ListSegmentDescriptorsRequest {
     // Fully qualified topic name (e.g., "default/sensor-data")
     string topic = 1;
-    // Only return segments with start_offset > this value (for incremental polling)
-    uint64 after_offset = 2;
+    // Last offset the caller has already processed. When set, only segments with
+    // end_offset > after_offset are returned (incremental polling). When unset, all
+    // completed segments are returned, including the one starting at offset 0.
+    optional uint64 after_offset = 2;
 }
 
 message ListSegmentDescriptorsResponse {

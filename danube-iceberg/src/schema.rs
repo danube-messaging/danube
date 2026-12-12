@@ -306,3 +306,74 @@ fn decode_avro_payloads(
 #[cfg(test)]
 #[path = "schema_tests.rs"]
 mod tests;
+
+// ============================================================================
+// Export columns (appended to every batch)
+// ============================================================================
+
+/// Publish time as an Iceberg `timestamptz` (microseconds, UTC). Tables are
+/// partitioned by `day(publish_ts)` by default. `publish_time` keeps the raw
+/// milliseconds for existing queries.
+pub const PUBLISH_TS_COLUMN: &str = "publish_ts";
+
+/// Danube partition number for partitioned topics (`-part-N`), null otherwise.
+pub const PARTITION_ID_COLUMN: &str = "partition_id";
+
+/// Arrow type of [`PUBLISH_TS_COLUMN`].
+pub fn publish_ts_type() -> DataType {
+    DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some("UTC".into()))
+}
+
+/// Appends [`PUBLISH_TS_COLUMN`] and [`PARTITION_ID_COLUMN`] to `batch`.
+///
+/// `publish_time` is in milliseconds since the epoch. A column is skipped when
+/// the batch already has a field with that name (a registry schema field).
+pub fn append_export_columns(
+    batch: RecordBatch,
+    messages: &[crate::segment_reader::DecodedMessage],
+    partition_id: Option<i32>,
+) -> anyhow::Result<RecordBatch> {
+    use arrow_array::{Int32Array, TimestampMicrosecondArray};
+
+    let schema = batch.schema();
+    let mut fields: Vec<arrow_schema::FieldRef> = schema.fields().iter().cloned().collect();
+    let mut columns: Vec<Arc<dyn arrow_array::Array>> = batch.columns().to_vec();
+    let has = |name: &str| schema.fields().iter().any(|f| f.name() == name);
+
+    if !has(PUBLISH_TS_COLUMN) {
+        let values: Vec<i64> = messages
+            .iter()
+            .map(|m| (m.message.publish_time as i64).saturating_mul(1000))
+            .collect();
+        fields.push(Arc::new(Field::new(
+            PUBLISH_TS_COLUMN,
+            publish_ts_type(),
+            false,
+        )));
+        columns.push(Arc::new(
+            TimestampMicrosecondArray::from(values).with_timezone("UTC"),
+        ));
+    }
+    if !has(PARTITION_ID_COLUMN) {
+        fields.push(Arc::new(Field::new(
+            PARTITION_ID_COLUMN,
+            DataType::Int32,
+            true,
+        )));
+        columns.push(Arc::new(Int32Array::from(vec![
+            partition_id;
+            messages.len()
+        ])));
+    }
+
+    Ok(RecordBatch::try_new(
+        Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone())),
+        columns,
+    )?)
+}
+
+/// Returns the partition number of a partitioned-topic path (`/ns/orders-part-3` → 3).
+pub fn partition_of_topic(topic: &str) -> Option<i32> {
+    let (_, suffix) = topic.rsplit_once("-part-")?;
+    suffix.parse().ok()
+}

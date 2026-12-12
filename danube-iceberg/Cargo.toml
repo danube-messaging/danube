@@ -24,7 +24,7 @@ iceberg = "0.10.1"
 iceberg-catalog-rest = { version = "0.10.1", optional = true }
 iceberg-catalog-glue = { version = "0.10.1", optional = true }
 iceberg-catalog-s3tables = { version = "0.10.1", optional = true }
-iceberg-storage-opendal = { version = "0.10.1", optional = true }
+iceberg-storage-opendal = { version = "0.10.1", optional = true, features = ["opendal-gcs", "opendal-azdls"] }
 
 # Arrow/Parquet (aligned with iceberg 0.10.1's arrow 58 release train)
 arrow-array = "58"

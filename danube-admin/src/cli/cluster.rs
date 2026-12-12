@@ -12,7 +12,7 @@ use crate::core::{AdminGrpcClient, GrpcClientConfig};
 
 #[derive(Debug, Args)]
 #[command(
-    about = "Manage the Raft cluster, storage, write buffer, WAL and load manager",
+    about = "Manage the Raft cluster, storage, write buffer, WAL, load manager and lakehouse",
     long_about = "Manage the Raft cluster membership and cluster-wide configuration.\n\nCommon examples:\n  danube cluster status\n  danube cluster node add --node-addr http://new-broker:50051\n  danube cluster node promote --node-id 12345678\n  danube cluster storage show\n  danube cluster export-config --format yaml",
     subcommand_required = true,
     arg_required_else_help = true
@@ -83,6 +83,18 @@ enum ClusterCommands {
         flush_max_batch_bytes: Option<u64>,
         #[arg(long, help = "Clear retention limits (disable background deleter)")]
         clear_retention: bool,
+    },
+
+    #[command(
+        about = "Configure lakehouse export: Iceberg catalog, defaults and status",
+        long_about = "Configure lakehouse export. The broker that owns a topic converts its sealed\nsegments to Parquet and commits them to Iceberg. Settings live in Raft.\n\nEnable a topic with `danube topic lakehouse enable`.",
+        after_help = "Examples:\n  danube cluster lakehouse catalog --type rest --property uri=http://polaris:8181/api/catalog --property warehouse=danube\n  danube cluster lakehouse show\n  danube cluster lakehouse status",
+        subcommand_required = true,
+        arg_required_else_help = true
+    )]
+    Lakehouse {
+        #[command(subcommand)]
+        action: crate::cli::lakehouse::ClusterLakehouseCommands,
     },
 
     #[command(
@@ -268,6 +280,10 @@ pub async fn handle(cmd: Cluster) -> Result<()> {
         },
         ClusterCommands::Storage { action } => handle_storage(action, &conn).await,
         ClusterCommands::WriteBuffer { action } => handle_write_buffer(action, &conn).await,
+        ClusterCommands::Lakehouse { action } => {
+            let client = connect_client(&conn).await?;
+            crate::cli::lakehouse::handle_cluster(&client, action).await
+        }
         ClusterCommands::Wal {
             retention_time_minutes,
             retention_size_mb,

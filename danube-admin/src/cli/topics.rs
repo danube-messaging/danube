@@ -241,6 +241,16 @@ enum TopicsCommands {
         command: TopicSchemaCommands,
     },
     #[command(
+        about = "Export a topic to the lakehouse (Parquet + Iceberg) or show its progress",
+        after_help = "Examples:\n  danube topic lakehouse enable /default/orders\n  danube topic lakehouse status /default/orders",
+        subcommand_required = true,
+        arg_required_else_help = true
+    )]
+    Lakehouse {
+        #[command(subcommand)]
+        command: crate::cli::lakehouse::TopicLakehouseCommands,
+    },
+    #[command(
         about = "Operate on a topic's dead-letter queue",
         subcommand_required = true,
         arg_required_else_help = true
@@ -1066,6 +1076,9 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 "Sought {} ({}) -> offset {}: {}",
                 resp.topic, resp.subscription, resp.resolved_offset, resp.message
             );
+        }
+        TopicsCommands::Lakehouse { command } => {
+            crate::cli::lakehouse::handle_topic(&client, command, normalize_topic).await?;
         }
         TopicsCommands::Dlq {
             command:

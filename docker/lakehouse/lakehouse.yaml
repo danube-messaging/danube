@@ -1,0 +1,24 @@
+# Applied by `danube apply -f lakehouse.yaml` (the danube-setup service).
+# Creates the topic and turns on its export to the Iceberg REST catalog.
+
+namespaces:
+  - default
+
+topics:
+  - name: /default/orders
+    partitions: 2
+    dispatch_strategy: reliable
+
+lakehouse:
+  catalog:
+    type: rest
+    properties:
+      uri: http://iceberg-rest:8181
+      warehouse: s3://warehouse/
+      # s3.* file IO settings default to the cluster object-store options.
+  partition: day
+  flush_interval_seconds: 30
+  poll_interval_seconds: 5
+  topics:
+    /default/orders:
+      table: orders

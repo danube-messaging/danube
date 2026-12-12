@@ -82,6 +82,15 @@ service ClusterAdmin {
 
   // Export live cluster (and optional node) configuration as a valid RecoveryConfig YAML/JSON.
   rpc ExportClusterConfig(ExportClusterConfigRequest) returns (ExportClusterConfigResponse);
+
+  // Lakehouse export settings stored in Raft (/cluster/config/lakehouse).
+  rpc GetLakehouseConfig(Empty) returns (LakehouseConfigResponse);
+
+  // Change lakehouse settings: catalog, defaults, and which topics are exported.
+  rpc UpdateLakehouseConfig(UpdateLakehouseConfigRequest) returns (LakehouseConfigResponse);
+
+  // Per-topic export status: owner broker, exported offset, latest durable offset.
+  rpc GetLakehouseStatus(LakehouseStatusRequest) returns (LakehouseStatusResponse);
 }
 
 service NamespaceAdmin {
@@ -893,4 +902,67 @@ message ExportClusterConfigResponse {
   bool success = 1;
   string format = 2;
   string content = 3;
+}
+
+// ----- Lakehouse export (ADR 0013)
+
+message LakehouseCatalog {
+  // rest, glue, s3tables or none (Parquet files only).
+  string type = 1;
+  string name = 2;
+  map<string, string> properties = 3;
+}
+
+message LakehouseTopicExport {
+  // Topic path, e.g. /default/orders. Partitioned topics export every partition.
+  string topic = 1;
+  // Iceberg table name. Empty: derived from the topic name.
+  string table = 2;
+  // day, hour or none. Unset: the cluster default.
+  optional string partition = 3;
+}
+
+message UpdateLakehouseConfigRequest {
+  // Replace the catalog settings.
+  optional LakehouseCatalog catalog = 1;
+  optional string partition = 2;
+  optional uint64 target_file_mb = 3;
+  optional uint64 flush_interval_seconds = 4;
+  optional uint64 poll_interval_seconds = 5;
+  optional string output_prefix = 6;
+  repeated LakehouseTopicExport enable_topics = 7;
+  repeated string disable_topics = 8;
+  // Remove all lakehouse settings (stops every export). Exported data stays.
+  bool reset = 9;
+}
+
+message LakehouseConfigResponse {
+  bool configured = 1;
+  // The stored settings as JSON, with secret catalog properties redacted.
+  string config_json = 2;
+  // Warnings, e.g. local-only cluster storage or a broker built without lakehouse support.
+  repeated string notes = 3;
+}
+
+message LakehouseStatusRequest {
+  // Only this topic (and its partitions). Empty: every exported topic.
+  string topic = 1;
+}
+
+message LakehouseTopicStatus {
+  // Topic or partition path.
+  string topic = 1;
+  string table = 2;
+  // Broker that owns the topic and runs its export. Empty when unassigned.
+  string broker_id = 3;
+  // Highest offset written to the lakehouse (from the export checkpoint).
+  optional uint64 exported_offset = 4;
+  // Highest offset in a sealed segment, i.e. what can be exported now.
+  optional uint64 durable_offset = 5;
+  string note = 6;
+}
+
+message LakehouseStatusResponse {
+  repeated LakehouseTopicStatus topics = 1;
+  repeated string notes = 2;
 }
