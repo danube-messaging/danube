@@ -39,7 +39,7 @@ jobs:
           cache-on-failure: true
 
       - name: Run workspace unit tests (lib + bins)
-        run: cargo test --workspace --lib --bins
+        run: cargo test --locked --workspace --lib --bins
 
       - name: Check lakehouse feature compilation
         run: cargo check --workspace --features danube-broker/lakehouse
