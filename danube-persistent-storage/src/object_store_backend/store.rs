@@ -165,7 +165,10 @@ pub async fn probe_object_store(
     cfg: &crate::storage_factory::ObjectStoreConfig,
 ) -> Result<(), PersistentStorageError> {
     let store = ObjStore::new(cfg.durable_backend())?;
-    let probe_key = ".danube_probe";
+    // Unique per probe: brokers apply a new object-store setting at the same time, and a
+    // shared key let one broker delete the probe while another was still reading it.
+    let probe_key = format!(".danube_probe-{:016x}", rand::random::<u64>());
+    let probe_key = probe_key.as_str();
     let payload = b"danube-probe";
     store.put_object_meta(probe_key, payload).await?;
     let read_back = store.get_object(probe_key).await?;
@@ -249,5 +252,32 @@ impl DurableChunkReader for ObjStoreRangeReader {
 
     async fn read_chunk(&mut self, chunk_size: usize) -> Result<Vec<u8>, PersistentStorageError> {
         ObjStoreRangeReader::read_chunk(self, chunk_size).await
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::probe_object_store;
+    use crate::storage_factory::ObjectStoreConfig;
+
+    /// Regression: every broker probed the same `.danube_probe` key when it applied a
+    /// new object-store setting. Brokers apply it at the same time, so one deleted the
+    /// probe while another was reading it ("not found"); that broker logged a warning
+    /// and kept local storage until restart. Concurrent probes must all succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_probes_on_one_store_all_succeed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = ObjectStoreConfig::filesystem_for_tests(tmp.path().to_string_lossy());
+        for _round in 0..20 {
+            let probes: Vec<_> = (0..16)
+                .map(|_| {
+                    let cfg = cfg.clone();
+                    tokio::spawn(async move { probe_object_store(&cfg).await })
+                })
+                .collect();
+            for probe in probes {
+                probe.await.unwrap().expect("concurrent probe failed");
+            }
+        }
     }
 }

@@ -128,4 +128,79 @@ mod tests {
         let fp2 = JsonHandler::compute_fingerprint(schema_compact);
         assert_eq!(fp1, fp2);
     }
+
+    // Schemas come from clients. Compiling one must never read files on the broker
+    // host or make network requests (jsonschema's resolve-file / resolve-http).
+
+    #[test]
+    fn file_ref_is_not_resolved() {
+        let target = std::env::temp_dir().join(format!(
+            "danube-schema-ref-{}-{}.json",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::write(&target, r#"{"type": "string"}"#).unwrap();
+        let schema = format!(r#"{{"$ref": "file://{}"}}"#, target.display());
+
+        let result = JsonHandler::parse(schema.as_bytes());
+        let _ = std::fs::remove_file(&target);
+        assert!(
+            result.is_err(),
+            "a file:// $ref must not be resolved from the broker's disk"
+        );
+    }
+
+    #[test]
+    fn http_ref_makes_no_request() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server_done = done.clone();
+        let server = std::thread::spawn(move || {
+            // Accept until the schema has been compiled (any fetch happens inside parse).
+            while !server_done.load(std::sync::atomic::Ordering::SeqCst) {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    stream.set_nonblocking(false).unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    let body = r#"{"type": "string"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            false
+        });
+
+        let schema = format!(r#"{{"$ref": "http://{}/schema.json"}}"#, addr);
+        let result = JsonHandler::parse(schema.as_bytes());
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        let contacted = server.join().unwrap();
+        assert!(!contacted, "compiling a schema must not make HTTP requests");
+        assert!(result.is_err(), "an http:// $ref must not be resolved");
+    }
+
+    #[test]
+    fn local_refs_still_work() {
+        let schema = r##"{
+            "definitions": { "name": { "type": "string" } },
+            "type": "object",
+            "properties": { "name": { "$ref": "#/definitions/name" } }
+        }"##;
+        JsonHandler::parse(schema.as_bytes()).expect("internal $ref must keep working");
+        let validator =
+            crate::json::json_validator::JsonValidator::new(schema.to_string()).unwrap();
+        use crate::validator::PayloadValidator;
+        assert!(validator.validate(br#"{"name": "a"}"#).is_ok());
+        assert!(validator.validate(br#"{"name": 1}"#).is_err());
+    }
 }

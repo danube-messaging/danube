@@ -32,10 +32,11 @@ arrow-schema = "58"
 arrow-cast = "58"
 arrow-json = "58"
 arrow-avro = "58"
-parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "async", "object_store"] }
+parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "async"] }
 
-# Storage (parquet 58 depends on object_store 0.13.2)
-object_store = { version = "0.13", features = ["aws", "gcp", "azure"] }
+# Storage (same object_store as danube-persistent-storage; parquet's own
+# object_store feature is not used, it would pull a second version)
+object_store = { workspace = true }
 
 # Runtime
 tokio = { workspace = true }

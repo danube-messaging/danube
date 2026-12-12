@@ -27,7 +27,7 @@ WORKDIR /app
 COPY . .
 
 # Build the unified Danube binary (broker + embedded admin CLI/MCP + lakehouse runtime)
-RUN cargo build --release --features danube-broker/lakehouse
+RUN cargo build --release --locked --features danube-broker/lakehouse
 
 # Runtime stage: single unified `danube` binary
 FROM base
