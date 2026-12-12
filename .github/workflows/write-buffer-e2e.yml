@@ -3,6 +3,8 @@ name: Tiered Storage E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-persistent-storage/**'
       - 'danube-broker/**'
       - '.github/workflows/write-buffer-e2e.yml'

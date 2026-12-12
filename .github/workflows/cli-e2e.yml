@@ -3,6 +3,8 @@ name: CLI E2E Tests
 on:
   pull_request:
     paths:
+      - "Cargo.lock"
+      - "Cargo.toml"
       - "danube-admin/**"
       - "danube-broker/**"
       - "danube-persistent-storage/**"

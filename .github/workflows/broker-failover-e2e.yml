@@ -3,6 +3,8 @@ name: Broker Failover E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-broker/**'
       - 'danube-raft/**'
       - '.github/workflows/broker-failover-e2e.yml'

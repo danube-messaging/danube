@@ -3,6 +3,8 @@ name: Security E2E
 on:
   pull_request:
     paths:
+      - 'Cargo.lock'
+      - 'Cargo.toml'
       - 'danube-broker/src/**'
       - '.github/workflows/security-e2e.yml'
   workflow_dispatch:
