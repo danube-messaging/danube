@@ -1916,6 +1916,7 @@ dependencies = [
  "futures",
  "metrics",
  "object_store",
+ "rand 0.9.4",
  "redis",
  "serde",
  "serde_json",
