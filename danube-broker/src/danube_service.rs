@@ -398,8 +398,12 @@ impl DanubeService {
 
         // 4b. Reconcile cluster object store configuration if already persisted. The
         //     applier retries a failed setting in the background while the node runs.
-        let _storage_applier = self.storage_applier();
-        self.reconcile_cluster_config(None, &_storage_applier).await;
+        //     `danube cluster storage ...` applies a change here directly; the watcher
+        //     (opened before the read) keeps this broker's reported state in step.
+        let storage_watch = self.meta_store.watch("/cluster/config/storage").await;
+        let storage_applier = self.storage_applier();
+        self.reconcile_cluster_config(None, &storage_applier).await;
+        spawn_storage_config_watcher(storage_watch, storage_applier);
 
         // 5. Broker gRPC + replicator
         let server_handle = self
@@ -1359,6 +1363,7 @@ fn spawn_dead_node_reaper(
                                 missing_secs = elapsed,
                                 "reaped dead Raft node after grace period"
                             );
+                            storage_apply::forget_broker(&meta_store, node_id).await;
                             missing_since.remove(&node_id);
                         }
                     }
@@ -1587,6 +1592,37 @@ pub(crate) fn apply_stored_load_manager_config(
         rebalance_enabled = cfg.rebalancing.enabled,
         "reconciled cluster load_manager configuration"
     );
+}
+
+/// Standalone: applies `/cluster/config/storage` changes from `watch` (the other
+/// settings are applied directly by the admin command on a single node).
+fn spawn_storage_config_watcher(
+    watch: std::result::Result<WatchStream, impl std::fmt::Display>,
+    storage_applier: storage_apply::StorageConfigApplier,
+) {
+    let mut watch_stream = match watch {
+        Ok(w) => w,
+        Err(err) => {
+            warn!(error = %err, "failed to watch /cluster/config/storage");
+            return;
+        }
+    };
+    tokio::spawn(async move {
+        while let Some(result) = watch_stream.next().await {
+            match result {
+                Ok(WatchEvent::Put { key, value, .. }) => {
+                    if key.as_slice() != b"/cluster/config/storage" {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&value) {
+                        storage_applier.submit(val);
+                    }
+                }
+                Ok(WatchEvent::Delete { .. }) => {}
+                Err(err) => warn!(error = %err, "cluster storage config watch error"),
+            }
+        }
+    });
 }
 
 /// Applies `/cluster/config/*` changes from `watch`. The caller opens the watch before
@@ -1819,6 +1855,56 @@ mod cluster_config_watch_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         panic!("storage change written before the watcher started was not applied");
+    }
+
+    /// Regression: a standalone node reported `applied (local)` at startup and had no
+    /// watcher, so after `danube cluster storage shared-fs` its status kept saying
+    /// local until restart while the configuration said shared_fs.
+    #[tokio::test]
+    async fn standalone_status_follows_a_storage_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mem = MemoryStore::new().await.unwrap();
+        let factory = StorageFactory::new(
+            StorageFactoryConfig::local(
+                WalConfig {
+                    dir: Some(tmp.path().join("wal")),
+                    ..Default::default()
+                },
+                "/danube",
+                None,
+            ),
+            Arc::new(mem.clone()),
+        );
+        let watch = mem.watch("/cluster/config/storage").await;
+        let applier = super::storage_apply::StorageConfigApplier::spawn(
+            factory.clone(),
+            super::storage_apply::StatusReporter::new(MetadataStorage::InMemory(mem.clone()), 9),
+            super::storage_apply::Backoff::default(),
+        );
+        applier.report_default().await;
+        super::spawn_storage_config_watcher(watch, applier);
+
+        let shared_root = tmp.path().join("shared");
+        mem.put(
+            "/cluster/config/storage",
+            serde_json::json!({ "mode": "shared_fs", "root": shared_root.to_string_lossy() }),
+            MetaOptions::None,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..100 {
+            let st = mem
+                .get("/cluster/storage_status/9", MetaOptions::None)
+                .await
+                .unwrap()
+                .unwrap();
+            if st["applied"] == true && st["desired"].as_str().unwrap().starts_with("shared_fs") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("standalone status did not follow the storage change");
     }
 }
 

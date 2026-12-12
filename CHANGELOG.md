@@ -33,7 +33,6 @@ danube cluster lakehouse status
 * **Memory and metrics.** `target_parquet_size_mb` defaults to 64 (was 200), all workers share a 128 MiB soft cap and flush early when it is reached, and new `danube_lakehouse_*` metrics report rows, commits, errors, offsets and buffered bytes.
 * **Topic branch:** `durable_end` is now reported when the branch holds only segment 0.
 
-<!-- v0.19.0 START -->
 ### Security and dependencies
 
 * **JSON schemas no longer load external `$ref`s.** The broker (and `danube consume`) followed `file://` and `http(s)://` references when compiling a schema, so a client registering a schema could make the broker read local files or send requests to internal addresses. External references are now rejected. References inside the schema (`"$ref": "#/definitions/..."`) work as before. If a schema relied on an external reference, copy that definition into the schema.
@@ -49,6 +48,7 @@ danube cluster lakehouse status
   The state is stored in Raft at `/cluster/storage_status/{broker_id}`, written only when it changes.
 * **TLS uses aws-lc-rs only.** Broker, CLI and the Rust client now use the `aws-lc-rs` crypto provider instead of `ring`, which rustls deprecated (no post-quantum key exchange). TLS clients that support it, for example Go 1.24+, get the hybrid post-quantum key exchange (`X25519MLKEM768`); others connect as before. Certificates, tokens and the auto-TLS CA already stored in Raft keep working. Go, Java and Python clients need no change.
 
+<!-- v0.19.0 START -->
 ## v0.19.0 - 2026-12-06
 
 **Stateless MCP `2026-07-28`, earliest subscription start, delivery attempt counts, and cleaner consumer fail-over and topic deletion.**

@@ -152,10 +152,21 @@ impl StatusReporter {
     }
 }
 
+/// A setting waiting for the background task, with the attempts already made.
+#[derive(Debug, Clone)]
+struct Pending {
+    val: Value,
+    /// Attempts already made (the startup attempt counts): the task waits the
+    /// backoff for this many before its next try.
+    attempts: u32,
+    /// Error already reported, so the same one is not written to Raft again.
+    last_error: Option<String>,
+}
+
 /// Applies storage settings on this broker, retrying failures in the background.
 #[derive(Clone)]
 pub(crate) struct StorageConfigApplier {
-    tx: watch::Sender<Option<Value>>,
+    tx: watch::Sender<Option<Pending>>,
     factory: StorageFactory,
     reporter: StatusReporter,
 }
@@ -192,7 +203,12 @@ impl StorageConfigApplier {
             Err(ApplyError::Failed(e)) => {
                 warn!(error = %e, storage = %desired, "failed to apply cluster storage config, retrying in the background");
                 self.reporter.report(&desired, false, Some(&e), 1).await;
-                self.submit(val);
+                // Continue from this attempt: wait the backoff first, keep counting.
+                self.tx.send_replace(Some(Pending {
+                    val,
+                    attempts: 1,
+                    last_error: Some(e),
+                }));
             }
         }
     }
@@ -204,70 +220,86 @@ impl StorageConfigApplier {
 
     /// Applies `val` in the background (a newer value replaces an older one).
     pub(crate) fn submit(&self, val: Value) {
-        self.tx.send_replace(Some(val));
+        self.tx.send_replace(Some(Pending {
+            val,
+            attempts: 0,
+            last_error: None,
+        }));
     }
 }
 
 async fn run(
-    mut rx: watch::Receiver<Option<Value>>,
+    mut rx: watch::Receiver<Option<Pending>>,
     factory: StorageFactory,
     reporter: StatusReporter,
     backoff: Backoff,
 ) {
     while rx.changed().await.is_ok() {
-        let Some(val) = rx.borrow_and_update().clone() else {
+        let Some(pending) = rx.borrow_and_update().clone() else {
             continue;
         };
-        apply_with_retry(&mut rx, &factory, &reporter, &val, backoff).await;
+        apply_with_retry(&mut rx, &factory, &reporter, pending, backoff).await;
     }
 }
 
 /// Retries `val` until it is applied, found invalid, or replaced by a newer value
 /// (then the caller's loop picks the newer one up).
 async fn apply_with_retry(
-    rx: &mut watch::Receiver<Option<Value>>,
+    rx: &mut watch::Receiver<Option<Pending>>,
     factory: &StorageFactory,
     reporter: &StatusReporter,
-    val: &Value,
+    pending: Pending,
     backoff: Backoff,
 ) {
-    let desired = describe(val);
-    let mut last_error: Option<String> = None;
-    let mut attempt: u32 = 0;
+    let Pending {
+        val,
+        mut attempts,
+        mut last_error,
+    } = pending;
+    let desired = describe(&val);
     loop {
-        attempt += 1;
-        match try_apply(factory, val).await {
+        if attempts > 0 {
+            let delay = backoff.delay(attempts);
+            debug!(storage = %desired, attempts, retry_in = ?delay, "retrying cluster storage config");
+            tokio::select! {
+                _ = tokio::time::sleep(delay) => {}
+                changed = rx.changed() => {
+                    if changed.is_ok() {
+                        // A newer setting arrived: let the caller apply it instead.
+                        rx.mark_changed();
+                    }
+                    return;
+                }
+            }
+        }
+        attempts += 1;
+        match try_apply(factory, &val).await {
             Ok(()) => {
-                info!(storage = %desired, attempts = attempt, "reconciled cluster storage configuration");
-                reporter.report(&desired, true, None, attempt).await;
+                info!(storage = %desired, attempts, "reconciled cluster storage configuration");
+                reporter.report(&desired, true, None, attempts).await;
                 return;
             }
             Err(ApplyError::Invalid(e)) => {
                 warn!(error = %e, storage = %desired, "ignoring invalid /cluster/config/storage");
-                reporter.report(&desired, false, Some(&e), attempt).await;
+                reporter.report(&desired, false, Some(&e), attempts).await;
                 return;
             }
             Err(ApplyError::Failed(e)) => {
-                let delay = backoff.delay(attempt);
                 if last_error.as_deref() != Some(e.as_str()) {
-                    warn!(error = %e, storage = %desired, attempt, retry_in = ?delay, "failed to apply cluster storage config, will retry");
-                    reporter.report(&desired, false, Some(&e), attempt).await;
+                    warn!(error = %e, storage = %desired, attempts, "failed to apply cluster storage config, will retry");
+                    reporter.report(&desired, false, Some(&e), attempts).await;
                     last_error = Some(e);
-                } else {
-                    debug!(storage = %desired, attempt, retry_in = ?delay, "cluster storage config still failing");
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    changed = rx.changed() => {
-                        if changed.is_ok() {
-                            // A newer setting arrived: let the caller apply it instead.
-                            rx.mark_changed();
-                        }
-                        return;
-                    }
                 }
             }
         }
+    }
+}
+
+/// Removes a broker's storage status (the broker left the cluster).
+pub(crate) async fn forget_broker(store: &impl MetadataStore, broker_id: u64) {
+    let key = format!("{STORAGE_STATUS_PREFIX}/{broker_id}");
+    if let Err(e) = store.delete(&key).await {
+        debug!(broker_id, error = %e, "could not remove storage status");
     }
 }
 
@@ -406,6 +438,61 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("good"));
+    }
+
+    /// After a failed startup attempt the background task waits the backoff before
+    /// trying again and keeps counting, instead of retrying at once as attempt 1.
+    #[tokio::test]
+    async fn retry_after_startup_failure_waits_and_keeps_counting() {
+        let (tmp, mem, factory, reporter) = setup().await;
+        let blocker = tmp.path().join("blocked");
+        std::fs::write(&blocker, b"not a directory").unwrap();
+        let root = blocker.join("shared");
+        let val = serde_json::json!({ "mode": "shared_fs", "root": root.to_string_lossy() });
+        let slow = Backoff {
+            initial: Duration::from_millis(300),
+            max: Duration::from_millis(300),
+        };
+
+        let applier = StorageConfigApplier::spawn(factory.clone(), reporter, slow);
+        applier.apply_now(val).await;
+        let first = status(&mem).await;
+        assert_eq!(first["attempts"], 1);
+        // Unblock right away: an immediate retry would apply it within a few ms.
+        std::fs::remove_file(&blocker).unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!factory.has_shared_storage(), "retried before the backoff");
+        assert_eq!(
+            status(&mem).await,
+            first,
+            "status rewritten without a new result"
+        );
+
+        assert!(wait_until(|| factory.has_shared_storage()).await);
+        let mut done = Value::Null;
+        for _ in 0..100 {
+            done = status(&mem).await;
+            if done["applied"] == true {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(done["applied"], true);
+        assert_eq!(done["attempts"], 2);
+    }
+
+    #[tokio::test]
+    async fn forget_broker_removes_its_status() {
+        let (_tmp, mem, factory, reporter) = setup().await;
+        let applier = StorageConfigApplier::spawn(factory, reporter, fast());
+        applier.report_default().await;
+        status(&mem).await;
+        forget_broker(&mem, 7).await;
+        assert!(mem
+            .get("/cluster/storage_status/7", MetaOptions::None)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

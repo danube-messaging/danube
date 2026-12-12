@@ -279,6 +279,8 @@ impl ClusterAdmin for DanubeAdminImpl {
             .map_err(|e| Status::internal(format!("failed to remove node: {}", e)))?;
 
         info!(node_id = req.node_id, "node removed from cluster");
+        crate::danube_service::storage_apply::forget_broker(&self.resources.store, req.node_id)
+            .await;
 
         let _ = crate::audit::record_audit_event(
             &self.resources.store,
