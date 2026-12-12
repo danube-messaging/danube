@@ -34,6 +34,12 @@ danube cluster lakehouse status
 * **Topic branch:** `durable_end` is now reported when the branch holds only segment 0.
 
 <!-- v0.19.0 START -->
+### Security and dependencies
+
+* **JSON schemas no longer load external `$ref`s.** The broker (and `danube consume`) followed `file://` and `http(s)://` references when compiling a schema, so a client registering a schema could make the broker read local files or send requests to internal addresses. External references are now rejected. References inside the schema (`"$ref": "#/definitions/..."`) work as before. If a schema relied on an external reference, copy that definition into the schema.
+* `Cargo.lock` is now committed, and releases and the Docker image build with `--locked`: a release contains exactly the tested dependency versions.
+* The lakehouse export uses the same `object_store` version as segment storage (0.14), and writes Parquet-only files as a stream.
+
 ## v0.19.0 - 2026-12-06
 
 **Stateless MCP `2026-07-28`, earliest subscription start, delivery attempt counts, and cleaner consumer fail-over and topic deletion.**

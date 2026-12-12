@@ -1,7 +1,7 @@
 //! # Parquet Format Mechanics Tests
 //!
 //! These tests validate low-level Parquet file writing and reading using
-//! `AsyncArrowWriter` + `ParquetObjectWriter` directly.
+//! `AsyncArrowWriter` + `object_store::buffered::BufWriter` directly.
 //!
 //! **Note:** In production, `danube-iceberg` writes through iceberg's
 //! `DataFileWriter` pipeline (see `iceberg_writer.rs` tests). These tests
@@ -10,7 +10,7 @@
 //!
 //! ## What we test
 //!
-//! 1. **File creation** — verifies that `AsyncArrowWriter` + `ParquetObjectWriter`
+//! 1. **File creation** — verifies that `AsyncArrowWriter` + `object_store::buffered::BufWriter`
 //!    produces a non-empty file in object storage
 //! 2. **Read-back roundtrip** — writes 20 rows, reads them back, and verifies
 //!    every column value matches the original data
@@ -28,7 +28,6 @@ use arrow_schema::{DataType, Field, Schema};
 use common::build_local_storage;
 use futures_util::StreamExt;
 use object_store::ObjectStoreExt;
-use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use std::sync::Arc;
 
@@ -63,10 +62,10 @@ fn make_test_batch(num_rows: usize) -> (Arc<Schema>, RecordBatch) {
     (schema, batch)
 }
 
-/// Verifies that writing a RecordBatch via `AsyncArrowWriter` + `ParquetObjectWriter`
+/// Verifies that writing a RecordBatch via `AsyncArrowWriter` + `object_store::buffered::BufWriter`
 /// produces a non-empty file in the object store.
 ///
-/// This is the most basic "does it work at all" test. The `ParquetObjectWriter`
+/// This is the most basic "does it work at all" test. The `object_store::buffered::BufWriter`
 /// handles multipart upload internally, which involves buffering data and then
 /// committing it atomically. If the writer fails to close properly or the
 /// object store doesn't receive the data, `head()` will fail or return size 0.
@@ -83,8 +82,7 @@ async fn write_parquet_creates_file() {
         .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
         .build();
 
-    let object_writer =
-        parquet::arrow::async_writer::ParquetObjectWriter::new(storage.store.clone(), path.clone());
+    let object_writer = object_store::buffered::BufWriter::new(storage.store.clone(), path.clone());
     let mut writer =
         parquet::arrow::async_writer::AsyncArrowWriter::try_new(object_writer, schema, Some(props))
             .expect("create writer");
@@ -98,7 +96,7 @@ async fn write_parquet_creates_file() {
 }
 
 /// Writes 20 rows to a Parquet file, then reads them back using
-/// `ParquetObjectReader` and verifies every column and row value.
+/// `an in-memory reader` and verifies every column and row value.
 ///
 /// This is the critical data fidelity test. It catches bugs like:
 /// - Column reordering during write
@@ -121,8 +119,7 @@ async fn write_parquet_read_back() {
         .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
         .build();
 
-    let object_writer =
-        parquet::arrow::async_writer::ParquetObjectWriter::new(storage.store.clone(), path.clone());
+    let object_writer = object_store::buffered::BufWriter::new(storage.store.clone(), path.clone());
     let mut writer = parquet::arrow::async_writer::AsyncArrowWriter::try_new(
         object_writer,
         schema.clone(),
@@ -133,8 +130,8 @@ async fn write_parquet_read_back() {
     writer.write(&batch).await.expect("write batch");
     writer.close().await.expect("close writer");
 
-    // Read back using ParquetObjectReader (takes store + path, not ObjectMeta)
-    let reader = ParquetObjectReader::new(storage.store.clone(), path.clone());
+    // Read back using an in-memory reader (takes store + path, not ObjectMeta)
+    let reader = read_object(&storage, &path).await;
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .expect("builder");
@@ -193,8 +190,7 @@ async fn write_parquet_zstd_compression() {
         .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
         .build();
 
-    let object_writer =
-        parquet::arrow::async_writer::ParquetObjectWriter::new(storage.store.clone(), path.clone());
+    let object_writer = object_store::buffered::BufWriter::new(storage.store.clone(), path.clone());
     let mut writer =
         parquet::arrow::async_writer::AsyncArrowWriter::try_new(object_writer, schema, Some(props))
             .expect("create writer");
@@ -203,7 +199,7 @@ async fn write_parquet_zstd_compression() {
     writer.close().await.expect("close");
 
     // Verify we can still read it (compression is transparent to reader)
-    let reader = ParquetObjectReader::new(storage.store.clone(), path);
+    let reader = read_object(&storage, &path).await;
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .expect("builder");
@@ -217,4 +213,20 @@ async fn write_parquet_zstd_compression() {
         parquet::basic::Compression::ZSTD(Default::default()),
         "should use ZSTD compression"
     );
+}
+
+/// Reads a whole object into memory for parquet's async reader (tests only).
+async fn read_object(
+    storage: &common::TestStorageHandle,
+    path: &object_store::path::Path,
+) -> std::io::Cursor<bytes::Bytes> {
+    let bytes = storage
+        .store
+        .get(path)
+        .await
+        .expect("get parquet object")
+        .bytes()
+        .await
+        .expect("read parquet object");
+    std::io::Cursor::new(bytes)
 }

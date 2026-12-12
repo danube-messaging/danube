@@ -38,7 +38,6 @@ use common::{
 use danube_persistent_storage::frames::decode_next_frame;
 use futures_util::StreamExt;
 use object_store::{ObjectStoreExt, PutPayload};
-use parquet::arrow::async_reader::ParquetObjectReader;
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use std::sync::Arc;
 
@@ -143,10 +142,8 @@ async fn segment_to_parquet_envelope() {
     let props = parquet::file::properties::WriterProperties::builder()
         .set_compression(parquet::basic::Compression::ZSTD(Default::default()))
         .build();
-    let object_writer = parquet::arrow::async_writer::ParquetObjectWriter::new(
-        storage.store.clone(),
-        parquet_path.clone(),
-    );
+    let object_writer =
+        object_store::buffered::BufWriter::new(storage.store.clone(), parquet_path.clone());
     let mut writer = parquet::arrow::async_writer::AsyncArrowWriter::try_new(
         object_writer,
         envelope_schema.clone(),
@@ -157,7 +154,7 @@ async fn segment_to_parquet_envelope() {
     writer.close().await.expect("close");
 
     // 6. Read Parquet back and verify ALL data
-    let reader = ParquetObjectReader::new(storage.store.clone(), parquet_path.clone());
+    let reader = read_object(&storage, &parquet_path).await;
     let builder = ParquetRecordBatchStreamBuilder::new(reader)
         .await
         .expect("builder");
@@ -429,4 +426,20 @@ async fn checkpoint_continuity() {
     let final_cp: Checkpoint = serde_json::from_slice(&bytes).expect("deserialize");
     assert_eq!(final_cp.last_offset, 19);
     assert_eq!(final_cp.files_written, 2);
+}
+
+/// Reads a whole object into memory for parquet's async reader (tests only).
+async fn read_object(
+    storage: &common::TestStorageHandle,
+    path: &object_store::path::Path,
+) -> std::io::Cursor<bytes::Bytes> {
+    let bytes = storage
+        .store
+        .get(path)
+        .await
+        .expect("get parquet object")
+        .bytes()
+        .await
+        .expect("read parquet object");
+    std::io::Cursor::new(bytes)
 }
