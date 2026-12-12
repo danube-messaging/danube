@@ -27,6 +27,9 @@ pub struct MetricsClient {
 
 impl MetricsClient {
     pub fn new(cfg: MetricsConfig) -> Result<Self> {
+        // reqwest is built without its own TLS provider: use aws-lc-rs, the one the
+        // `danube` binary installs at startup (a no-op when it is already set).
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http = reqwest::Client::builder()
             .timeout(Duration::from_millis(cfg.timeout_ms))
             .build()?;

@@ -40,7 +40,7 @@ tokio = { version = "1.52", features = ["full"] }
 tokio-stream = "0.1.18"
 tokio-util = "0.7"
 async-trait = "0.1.89"
-tonic = { version = "0.14" , features = ["tls-ring"] }
+tonic = { version = "0.14" , features = ["tls-aws-lc"] }
 tonic-prost = "0.14"
 prost = "0.14"
 bytes = { version = "1.11", features = ["serde"] }
@@ -63,7 +63,9 @@ base64 = "0.22"
 rand = "0.9"
 metrics = "0.24"
 anyhow = "1.0"
-rustls = "0.23"
+# TLS crypto: aws-lc-rs only (rustls deprecated its ring provider in 0.23.48:
+# no post-quantum key exchange).
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "prefer-post-quantum", "std", "tls12"] }
 tempfile = "3.27"
 assert_cmd = "2.2"
 predicates = "3.1"

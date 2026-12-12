@@ -42,7 +42,7 @@ base64 = { workspace = true }
 metrics = { workspace = true }
 rustls = { workspace = true }
 jsonwebtoken = { workspace = true }
-ring = "0.17"
+aws-lc-rs = "1"
 # Only the /metrics HTTP listener; push-gateway is never used.
 metrics-exporter-prometheus = { version = "0.17", default-features = false, features = ["http-listener"] }
 serde_yaml = "0.9.34"

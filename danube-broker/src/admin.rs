@@ -173,7 +173,7 @@ impl DanubeAdminImpl {
 
     async fn configure_tls(&self, server: Server) -> Server {
         // Install crypto provider if not already installed (ignore AlreadyInstalled errors)
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
         let tls_config = self.auth.tls.as_ref().expect("TLS config required");
         let cert = tokio::fs::read(&tls_config.cert_file).await.unwrap();

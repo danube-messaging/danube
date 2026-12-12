@@ -39,6 +39,7 @@ danube cluster lakehouse status
 * **JSON schemas no longer load external `$ref`s.** The broker (and `danube consume`) followed `file://` and `http(s)://` references when compiling a schema, so a client registering a schema could make the broker read local files or send requests to internal addresses. External references are now rejected. References inside the schema (`"$ref": "#/definitions/..."`) work as before. If a schema relied on an external reference, copy that definition into the schema.
 * `Cargo.lock` is now committed, and releases and the Docker image build with `--locked`: a release contains exactly the tested dependency versions.
 * The lakehouse export uses the same `object_store` version as segment storage (0.14), and writes Parquet-only files as a stream.
+* **TLS uses aws-lc-rs only.** Broker, CLI and the Rust client now use the `aws-lc-rs` crypto provider instead of `ring`, which rustls deprecated (no post-quantum key exchange). TLS clients that support it, for example Go 1.24+, get the hybrid post-quantum key exchange (`X25519MLKEM768`); others connect as before. Certificates, tokens and the auto-TLS CA already stored in Raft keep working. Go, Java and Python clients need no change.
 
 ## v0.19.0 - 2026-12-06
 
