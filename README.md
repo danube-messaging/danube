@@ -65,8 +65,28 @@ docker run -p 6650:6650 ghcr.io/danube-messaging/danube:latest \
 - Reliable (WAL-backed) and in-memory topics side by side.
 - Exclusive, shared, failover and key-shared subscriptions.
 - Tiered storage on local disk, shared filesystems or S3 / GCS / Azure, so topics move between brokers in milliseconds.
-- Built-in schema registry (JSON Schema, Avro, Protobuf) and edge MQTT gateway.
-- Apache Iceberg export run by the brokers: `danube topic lakehouse enable /default/orders` (see [`docker/lakehouse`](docker/lakehouse/README.md)).
+- Built-in schema registry (JSON Schema, Avro, Protobuf).
+
+## Edge and lakehouse
+
+Danube also covers both ends of a data pipeline, with no extra services.
+
+**Edge gateway: MQTT in, survives network outages.** Devices publish over MQTT to `danube up edge`, which keeps every message on local disk and replicates it to your cluster, in order, when the link is up.
+
+```bash
+danube up edge --data-dir ./edge --name plant-7 \
+  --cloud-endpoint https://danube.example.com:6650
+# devices publish to port 1883, the cluster reads /plant-7/ingest
+```
+
+**Lakehouse: topics become Apache Iceberg tables.** On a cluster with object or shared-filesystem storage, the broker that owns a topic writes it to Iceberg, so Spark, Trino, DuckDB, Snowflake or Athena can query it. No Kafka Connect, no Flink job.
+
+```bash
+danube cluster lakehouse catalog --type rest --property uri=http://iceberg-rest:8181
+danube topic lakehouse enable /default/orders
+```
+
+Try the lakehouse locally with [`docker/lakehouse`](docker/lakehouse/README.md), and read more in the [Edge gateway](https://danube-messaging.com/edge/overview/) and [Lakehouse with Iceberg](https://danube-messaging.com/lakehouse/overview/) guides.
 
 ## Connect your AI agent
 
@@ -113,6 +133,8 @@ Ready-made setups: [Docker Compose](docker/README.md) · [Kubernetes](https://da
 - 📖 [Documentation](https://danube-messaging.com/): quickstart, concepts and guides
 - 🤖 [Danube for AI agents](https://danube-messaging.com/ai-agents/overview/)
 - 🧰 [The danube CLI](https://danube-messaging.com/getting-started/the-danube-cli/)
+- 📡 [Edge gateway](https://danube-messaging.com/edge/overview/): MQTT devices, offline buffering, replication
+- 🧊 [Lakehouse with Iceberg](https://danube-messaging.com/lakehouse/overview/): query topics as Iceberg tables
 - 🧭 [Positioning and architecture](danube_positioning.md)
 
 ## Build from source

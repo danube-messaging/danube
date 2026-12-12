@@ -94,10 +94,14 @@ services:
           --option access_key=lakehouse --option secret_key=lakehouse-secret
         # Small WAL files so segments seal quickly in a demo.
         danube cluster wal --rotate-max-bytes 65536
+        # JSON Schema for the orders: the export turns it into typed columns.
+        danube schema register orders-value --schema-type json_schema \
+          --file /setup/orders.schema.json
         danube apply -f /setup/lakehouse.yaml
         danube cluster lakehouse show
     volumes:
       - ./lakehouse.yaml:/setup/lakehouse.yaml:ro
+      - ./orders.schema.json:/setup/orders.schema.json:ro
     networks: [lakehouse]
 
 networks:

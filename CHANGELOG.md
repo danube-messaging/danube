@@ -18,6 +18,7 @@ danube cluster lakehouse status
 * `DANUBE_LAKEHOUSE_CONFIG` still works and takes precedence on the node where it is set. A token or `https://` address without `broker.tls_ca` is now refused at startup.
 * A registry schema with its own non-timestamp `publish_ts` field gets an unpartitioned table instead of failing table creation.
 * Parquet-only output (`catalog.type: none`) now goes to `{prefix}/{namespace}/{table}/` instead of `{prefix}/{namespace}/{topic}/`.
+* **The `docker/lakehouse` demo shows typed columns.** It registers the JSON Schema `orders-value` and publishes with it, so `default.orders` has `id`, `item` and `qty` columns instead of a raw `payload`.
 
 ### Lakehouse export (`danube-iceberg`) fixes
 

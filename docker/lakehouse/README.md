@@ -6,7 +6,8 @@ Stream into Danube, query the same data as an Iceberg table.
 cd docker/lakehouse
 docker compose up -d --build
 docker exec lakehouse-danube danube produce /default/orders \
-  -m '{"id":1,"item":"book","qty":2}' --count 1000 --interval 10
+  -m '{"id":1,"item":"book","qty":2}' --schema-subject orders-value \
+  --count 1000 --interval 10
 docker exec lakehouse-danube danube cluster lakehouse status
 ```
 
@@ -15,7 +16,7 @@ What runs:
 - `s3`: S3 storage on http://localhost:9000 ([versitygw](https://github.com/versity/versitygw), keys `lakehouse` / `lakehouse-secret`). Bucket `danube` holds Danube segments, bucket `warehouse` the Iceberg tables.
 - `iceberg-rest`: an Iceberg REST catalog on http://localhost:8181.
 - `danube`: a standalone node built with `--features lakehouse`.
-- `danube-setup`: runs once. It sets object-store cluster storage and applies [`lakehouse.yaml`](lakehouse.yaml): the partitioned topic `/default/orders` and its export to the table `default.orders`.
+- `danube-setup`: runs once. It sets object-store cluster storage, registers the JSON Schema [`orders.schema.json`](orders.schema.json) as subject `orders-value` and applies [`lakehouse.yaml`](lakehouse.yaml): the partitioned topic `/default/orders` and its export to the table `default.orders`.
 
 All settings live in Raft. No YAML is mounted into the broker.
 
@@ -42,11 +43,19 @@ CREATE SECRET (TYPE s3, KEY_ID 'lakehouse', SECRET 'lakehouse-secret',
                ENDPOINT 'localhost:9000', URL_STYLE 'path', USE_SSL false, REGION 'us-east-1');
 ATTACH 'warehouse' AS lake (TYPE iceberg, ENDPOINT 'http://localhost:8181', AUTHORIZATION_TYPE 'none');
 
-SELECT partition_id, count(*), min(publish_ts), max(publish_ts)
+SELECT partition_id, count(*) AS orders, sum(qty) AS total_qty
 FROM lake.default.orders GROUP BY partition_id;
+-- 0 | 500 | 1000
+-- 1 | 500 | 1000
 ```
 
-Schema-less topics land in an envelope: `offset`, `publish_time`, `producer_name`, `routing_key`, `payload`, `attributes_json`, plus `publish_ts` and `partition_id`. Register a JSON Schema or Avro subject for the topic to get typed columns.
+The messages were published with the JSON Schema `orders-value`, so its fields are real columns:
+
+- `id` (BIGINT), `item` (VARCHAR), `qty` (BIGINT) from the schema;
+- `offset`, `publish_time`, `producer_name`, `routing_key` from the message;
+- `publish_ts` (timestamp, the table's day partition) and `partition_id`.
+
+Messages without a schema land in an envelope instead: the same message columns plus `payload` (the raw bytes) and `attributes_json`.
 
 ## Change what is exported
 

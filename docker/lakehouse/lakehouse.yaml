@@ -1,5 +1,7 @@
 # Applied by `danube apply -f lakehouse.yaml` (the danube-setup service).
 # Creates the topic and turns on its export to the Iceberg REST catalog.
+# The schema subject `orders-value` (orders.schema.json) is registered first:
+# messages published with it become typed columns id, item and qty.
 
 namespaces:
   - default
@@ -8,6 +10,7 @@ topics:
   - name: /default/orders
     partitions: 2
     dispatch_strategy: reliable
+    schema_subject: orders-value
 
 lakehouse:
   catalog:

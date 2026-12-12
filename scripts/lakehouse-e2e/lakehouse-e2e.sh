@@ -189,6 +189,7 @@ cmd_test() {
   sed -e 's|http://iceberg-rest:8181|http://127.0.0.1:8181|' \
     -e 's|flush_interval_seconds: 30|flush_interval_seconds: 3|' \
     -e 's|poll_interval_seconds: 5|poll_interval_seconds: 2|' \
+    -e '/schema_subject:/d' \
     docker/lakehouse/lakehouse.yaml >"$manifest"
 
   log "1. settings: invalid catalog is rejected, manifest is applied"
