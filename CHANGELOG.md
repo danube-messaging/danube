@@ -1,53 +1,34 @@
-## Unreleased
+<!-- v0.20.0 START -->
+## v0.20.0 - 2026-12-12
 
-### Lakehouse export managed by the cluster
+**Topics become Apache Iceberg tables with two commands, managed by the cluster. Plus storage settings that every broker reliably applies, and a security refresh.**
+
+### 🧊 Iceberg export, managed by the cluster
 
 ```bash
-danube cluster lakehouse catalog --type rest --property uri=http://polaris:8181/api/catalog --property warehouse=danube
+danube cluster lakehouse catalog --type rest --property uri=http://polaris:8181/api/catalog
 danube topic lakehouse enable /default/orders
-danube cluster lakehouse status
 ```
 
-* **Settings in Raft, no YAML.** `danube cluster lakehouse catalog|set|show|status|reset` and `danube topic lakehouse enable|disable|status` store the catalog, defaults and exported topics at `/cluster/config/lakehouse`. `danube apply` accepts a `lakehouse:` section.
-* **The owner broker exports.** Each broker with `--role all` exports the topics it owns, through its own storage, and hands the export over when a topic moves. Needs shared-fs or object-store cluster storage and a broker built with `--features lakehouse`.
-* **Partitioned topics** export every partition into one table, with a `partition_id` column.
-* **Time partitioning.** Every row gets a `publish_ts` timestamp column, and new tables are partitioned by `day(publish_ts)` by default (`--partition hour|none`).
-* **Status.** Per topic or partition: owner broker, exported offset, durable offset and lag.
-* **Settings are checked when you set them.** A catalog without its required property (`uri` for rest, `warehouse` for glue, `table_bucket_arn` for s3tables) is rejected by the CLI and `danube apply`.
-* `danube topic lakehouse status` accepts a partition path (`/default/orders-part-0`).
-* `DANUBE_LAKEHOUSE_CONFIG` still works and takes precedence on the node where it is set. A token or `https://` address without `broker.tls_ca` is now refused at startup.
-* A registry schema with its own non-timestamp `publish_ts` field gets an unpartitioned table instead of failing table creation.
-* Parquet-only output (`catalog.type: none`) now goes to `{prefix}/{namespace}/{table}/` instead of `{prefix}/{namespace}/{topic}/`.
-* **The `docker/lakehouse` demo shows typed columns.** It registers the JSON Schema `orders-value` and publishes with it, so `default.orders` has `id`, `item` and `qty` columns instead of a raw `payload`.
+* **Configure once, no YAML.** `danube cluster lakehouse` and `danube topic lakehouse` set up the export for the whole cluster. The broker that owns a topic exports it, and topics with a schema get typed columns you can query from Spark, Trino, DuckDB or Snowflake.
+* **Correct export.** No duplicate or missing rows, and the export resumes where it stopped after a restart or a topic move.
+* **Try it locally** with [`docker/lakehouse`](docker/lakehouse/README.md).
 
-### Lakehouse export (`danube-iceberg`) fixes
+### 💾 Storage settings every broker applies
 
-* **No more duplicate rows.** Segments were buffered again on every poll until the next flush (default 30s polls, 300s flushes), so a message could be exported up to ~10 times. Each segment is now buffered once.
-* **Segment 0 is exported.** The first segment of every topic was skipped. `ListSegmentDescriptorsRequest.after_offset` is now `optional`: unset lists every segment, set returns segments with `end_offset > after_offset`. Topics already exported with older versions are not backfilled.
-* **No startup panic.** Setting `DANUBE_LAKEHOUSE_CONFIG` panicked the node at startup (`block_on` inside the broker runtime). Start and shutdown are now async, and shutdown waits for workers to flush.
-* **No silent segment loss.** A segment read error now retries that segment on the next poll instead of skipping it. A failed flush keeps its buffer and pauses reading until a retry succeeds.
-* **Offsets committed with the data.** Each Iceberg commit records the exported offset in the snapshot summary (`danube.offset.<topic>`), and workers resume from it, so a crash between commit and checkpoint no longer duplicates a batch.
-* **Glue and S3 Tables can create tables.** `format-version` was passed as a reserved table property and rejected.
-* **Secured clusters.** New `broker.tls_ca`, `tls_cert`, `tls_key` and `token` settings (or `DANUBE_LAKEHOUSE_TOKEN`) for `--auth tls` / `auto-tls` clusters.
-* **REST catalogs on GCS, Azure and local fs.** The REST catalog file IO now follows `storage.backend` instead of always using S3.
-* **No idle threads.** Nodes without `DANUBE_LAKEHOUSE_CONFIG` no longer start a 2-thread lakehouse runtime.
-* **Memory and metrics.** `target_parquet_size_mb` defaults to 64 (was 200), all workers share a 128 MiB soft cap and flush early when it is reached, and new `danube_lakehouse_*` metrics report rows, commits, errors, offsets and buffered bytes.
-* **Topic branch:** `durable_end` is now reported when the branch holds only segment 0.
+* A broker could silently stay on local storage after `danube cluster storage object-store`. This is fixed, failed settings are retried, and `danube cluster storage show` lists each broker's state.
 
-### Security and dependencies
+### 🔒 Security
 
-* **JSON schemas no longer load external `$ref`s.** The broker (and `danube consume`) followed `file://` and `http(s)://` references when compiling a schema, so a client registering a schema could make the broker read local files or send requests to internal addresses. External references are now rejected. References inside the schema (`"$ref": "#/definitions/..."`) work as before. If a schema relied on an external reference, copy that definition into the schema.
-* `Cargo.lock` is now committed, and releases and the Docker image build with `--locked`: a release contains exactly the tested dependency versions.
-* The lakehouse export uses the same `object_store` version as segment storage (0.14), and writes Parquet-only files as a stream.
-* **Fix: a broker could ignore a new object-store setting.** When `danube cluster storage object-store` was applied, every broker tested access with the same object key at the same time; one broker could delete the test object while another was reading it. That broker kept local storage until restarted, so it did not tier or export its topics. Each test now uses its own key. Brokers also start watching cluster settings before reading them at startup, so a setting written while a broker starts is no longer missed.
-* **Brokers retry a cluster storage setting they could not apply.** Before, a broker that failed to apply `danube cluster storage ...` (object store unreachable, a network error) logged a warning and kept its old storage until restarted. It now retries with backoff (1s, doubling up to every 30s) until it succeeds, and a newer setting replaces one that is still failing. `danube cluster storage show` now lists each broker's state:
-  ```
-  brokers:
-    5950899738403714118: applied (object_store s3 s3://lake/segments)
-    8810190730090080547: retrying (object_store s3 s3://lake/segments), attempts 4, last error: ...
-  ```
-  The state is stored in Raft at `/cluster/storage_status/{broker_id}`, written only when it changes.
-* **TLS uses aws-lc-rs only.** Broker, CLI and the Rust client now use the `aws-lc-rs` crypto provider instead of `ring`, which rustls deprecated (no post-quantum key exchange). TLS clients that support it, for example Go 1.24+, get the hybrid post-quantum key exchange (`X25519MLKEM768`); others connect as before. Certificates, tokens and the auto-TLS CA already stored in Raft keep working. Go, Java and Python clients need no change.
+* Schemas can no longer make the broker read local files or call internal URLs through external `$ref`s.
+* TLS now uses `aws-lc-rs`, with post-quantum key exchange for clients that support it, and dependencies are updated to patched versions.
+
+### ⚠️ Upgrade notes
+
+* **Rust client:** building `danube-client` now needs a C compiler (for `aws-lc-rs`). Go, Java and Python clients need no change.
+* **Schemas with external `$ref`s** are rejected: copy the referenced definition into the schema.
+* **Lakehouse YAML (`DANUBE_LAKEHOUSE_CONFIG`):** a token or `https://` address now needs `broker.tls_ca`, and Parquet-only output moves to `{prefix}/{namespace}/{table}/`.
+<!-- v0.20.0 END -->
 
 <!-- v0.19.0 START -->
 ## v0.19.0 - 2026-12-06
