@@ -27,6 +27,7 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 ## Pitfalls
 
 - The cloud namespace for the edge must exist before replication starts.
+- The cloud client trusts no system roots: a TLS cluster needs `--cloud-ca-cert` (`CloudTls` in `src/config.rs`, applied in `replicator/cluster_client.rs` before the token, since `with_token` keeps an existing TLS config). Test client certificates must be X.509 v3; rustls rejects v1 (`UnsupportedCertVersion`).
 - An edge node uses the same default ports as a broker (6650, 7650), so pick others when running next to a local cluster.
 - With an enforce schema policy, invalid messages get reason code 0x99 on MQTT v5. On v3.1.1 they get a normal PUBACK and are dropped.
 

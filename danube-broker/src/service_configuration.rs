@@ -267,6 +267,22 @@ impl ServiceConfiguration {
         }
     }
 
+    /// Each cloud TLS flag that is set wins over the config's value (a
+    /// `--recovery-config` `edge.tls`).
+    pub(crate) fn override_cloud_tls(
+        edge: &mut danube_edge::config::EdgeConfig,
+        flags: &danube_edge::config::CloudTls,
+    ) {
+        let tls = &mut edge.edge.tls;
+        if flags.ca_cert.is_some() {
+            tls.ca_cert = flags.ca_cert.clone();
+        }
+        if flags.cert.is_some() {
+            tls.cert = flags.cert.clone();
+            tls.key = flags.key.clone();
+        }
+    }
+
     /// Apply a local break-glass `--recovery-config` JSON or YAML file.
     pub(crate) fn apply_recovery_config(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path)
@@ -471,6 +487,35 @@ mod tests {
             Some(DiskReserve::Percent(10.0)),
         );
         assert_eq!(reserve(&flagged), DiskReserve::Percent(10.0), "flag wins");
+    }
+
+    #[test]
+    fn cloud_tls_flags_win_over_recovery_config_field_by_field() {
+        use danube_edge::config::{CloudTls, EdgeConfig};
+        let mut edge = EdgeConfig::from_str(
+            "edge:\n  edge_name: e1\n  cluster_url: https://cloud:6650\n  tls:\n    ca_cert: /etc/yaml-ca.pem\n    cert: /etc/yaml.pem\n    key: /etc/yaml-key.pem\n",
+        )
+        .unwrap();
+        ServiceConfiguration::override_cloud_tls(&mut edge, &CloudTls::default());
+        assert_eq!(
+            edge.edge.tls.ca_cert.as_deref(),
+            Some("/etc/yaml-ca.pem"),
+            "no flag: YAML kept"
+        );
+
+        let flags = CloudTls {
+            ca_cert: Some("/flag-ca.pem".into()),
+            cert: None,
+            key: None,
+        };
+        ServiceConfiguration::override_cloud_tls(&mut edge, &flags);
+        assert_eq!(edge.edge.tls.ca_cert.as_deref(), Some("/flag-ca.pem"));
+        assert_eq!(
+            edge.edge.tls.cert.as_deref(),
+            Some("/etc/yaml.pem"),
+            "unset flag: YAML kept"
+        );
+        assert_eq!(edge.edge.tls.key.as_deref(), Some("/etc/yaml-key.pem"));
     }
 
     #[test]

@@ -161,7 +161,8 @@ The node accepts MQTT publishes on --mqtt-listen, stores them locally and \
 replicates them to the cloud Danube cluster at --cloud-endpoint.",
         after_help = "Examples:
   danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
-                 --cloud-endpoint https://danube.example.com:6650
+                 --cloud-endpoint https://danube.example.com:6650 \\
+                 --cloud-ca-cert /etc/danube/ca.pem --cloud-token \"$EDGE_TOKEN\"
   danube up edge --data-dir ./edge --name dev-edge --cloud-endpoint http://127.0.0.1:6650 \\
                  --mqtt-listen 0.0.0.0:1884
   danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
@@ -393,6 +394,41 @@ pub(crate) struct EdgeArgs {
     )]
     pub(crate) cloud_token: Option<String>,
 
+    /// CA certificate (PEM) that signed the cloud cluster's certificate.
+    /// Needed to reach a TLS cluster (--auth tls or auto-tls); for a public
+    /// CA, pass the system bundle, e.g. /etc/ssl/certs/ca-certificates.crt
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "DANUBE_CLOUD_CA_CERT",
+        value_hint = ValueHint::FilePath,
+        help_heading = "Edge"
+    )]
+    pub(crate) cloud_ca_cert: Option<String>,
+
+    /// Client certificate (PEM) sent to the cloud cluster (mTLS). Needs
+    /// --cloud-tls-key and a cluster CA
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "DANUBE_CLOUD_TLS_CERT",
+        value_hint = ValueHint::FilePath,
+        requires = "cloud_tls_key",
+        help_heading = "Edge"
+    )]
+    pub(crate) cloud_tls_cert: Option<String>,
+
+    /// Private key (PEM) of --cloud-tls-cert
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "DANUBE_CLOUD_TLS_KEY",
+        value_hint = ValueHint::FilePath,
+        requires = "cloud_tls_cert",
+        help_heading = "Edge"
+    )]
+    pub(crate) cloud_tls_key: Option<String>,
+
     /// MQTT listen address [default: 0.0.0.0:1883]
     #[arg(long, value_name = "ADDR", help_heading = "Edge")]
     pub(crate) mqtt_listen: Option<String>,
@@ -477,6 +513,8 @@ pub(crate) struct UpOptions {
     pub(crate) edge_name: Option<String>,
     pub(crate) cloud_token: Option<String>,
     pub(crate) cloud_endpoint: Option<String>,
+    /// Cloud TLS files from the flags; a set field wins over the config.
+    pub(crate) cloud_tls: danube_edge::config::CloudTls,
     pub(crate) mqtt_addr: Option<String>,
     pub(crate) mqtt_durability: MqttDurability,
     /// `None`: keep the config's value (default 5%).
@@ -520,6 +558,7 @@ impl UpOptions {
             edge_name: None,
             cloud_token: None,
             cloud_endpoint: None,
+            cloud_tls: Default::default(),
             mqtt_addr: None,
             mqtt_durability: MqttDurability::default(),
             min_free_disk: None,
@@ -601,6 +640,11 @@ impl From<UpArgs> for UpOptions {
                 opts.edge_name = Some(a.name);
                 opts.cloud_endpoint = a.cloud_endpoint;
                 opts.cloud_token = a.cloud_token;
+                opts.cloud_tls = danube_edge::config::CloudTls {
+                    ca_cert: a.cloud_ca_cert,
+                    cert: a.cloud_tls_cert,
+                    key: a.cloud_tls_key,
+                };
                 opts.mqtt_addr = a.mqtt_listen;
                 opts.mqtt_durability = a.mqtt_durability;
                 opts.min_free_disk = a.min_free_disk;
@@ -770,6 +814,7 @@ pub(crate) fn render_summary(
                 .as_deref()
                 .unwrap_or("(from recovery config)"),
         );
+        line(&mut out, "cloud tls", &cloud_tls_summary(&opts.cloud_tls));
         line(
             &mut out,
             "mqtt",
@@ -801,6 +846,16 @@ pub(crate) fn render_summary(
         out.push_str(&format!("\n  warning: {}\n", warning));
     }
     out
+}
+
+/// One dry-run line for the edge's TLS to the cloud cluster.
+fn cloud_tls_summary(tls: &danube_edge::config::CloudTls) -> String {
+    match (&tls.ca_cert, &tls.cert) {
+        (Some(ca), Some(cert)) => format!("mTLS, CA {ca}, client cert {cert}"),
+        (Some(ca), None) => format!("TLS, CA {ca}"),
+        (None, Some(_)) => "invalid: a client certificate needs --cloud-ca-cert".to_string(),
+        _ => "no CA set (plain, or from --recovery-config)".to_string(),
+    }
 }
 
 /// Safety warnings shown before the node starts.
@@ -979,6 +1034,41 @@ mod tests {
             Some(danube_edge::disk::DiskReserve::Percent(10.0))
         );
         assert!(up(&[&base[..], &["lots"]].concat()).is_err());
+    }
+
+    #[test]
+    fn edge_cloud_tls_flags() {
+        let base = [
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+        ];
+        let o = up(&base).unwrap();
+        assert_eq!(o.cloud_tls, Default::default());
+        let o = up(&[&base[..], &["--cloud-ca-cert", "ca.pem"]].concat()).unwrap();
+        assert_eq!(o.cloud_tls.ca_cert.as_deref(), Some("ca.pem"));
+        assert!(o.cloud_tls.cert.is_none());
+        let mtls = [
+            "--cloud-ca-cert",
+            "ca.pem",
+            "--cloud-tls-cert",
+            "edge.pem",
+            "--cloud-tls-key",
+            "edge-key.pem",
+        ];
+        let o = up(&[&base[..], &mtls[..]].concat()).unwrap();
+        assert_eq!(o.cloud_tls.cert.as_deref(), Some("edge.pem"));
+        assert_eq!(o.cloud_tls.key.as_deref(), Some("edge-key.pem"));
+        assert!(o.cloud_tls.validate().is_ok());
+        // A certificate needs its key and the other way round.
+        let err = up(&[&base[..], &["--cloud-tls-cert", "edge.pem"]].concat()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        let err = up(&[&base[..], &["--cloud-tls-key", "k.pem"]].concat()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
     }
 
     #[test]

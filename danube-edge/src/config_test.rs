@@ -258,3 +258,59 @@ fn validate_namespaces_no_mqtt_section() {
     let config = EdgeConfig::from_str(MINIMAL_CONFIG).unwrap();
     assert!(config.validate_namespaces().is_empty());
 }
+
+#[test]
+fn cloud_tls_defaults_to_none_and_parses_from_yaml() {
+    let config = EdgeConfig::from_str(MINIMAL_CONFIG).unwrap();
+    assert_eq!(config.edge.tls, CloudTls::default());
+    let yaml = r##"
+edge:
+  edge_name: "factory-01"
+  cluster_url: "https://cloud:6650"
+  tls:
+    ca_cert: "/etc/danube/ca.pem"
+"##;
+    let config = EdgeConfig::from_str(yaml).unwrap();
+    assert_eq!(
+        config.edge.tls.ca_cert.as_deref(),
+        Some("/etc/danube/ca.pem")
+    );
+    assert!(config.edge.tls.validate().is_ok());
+}
+
+#[test]
+fn cloud_tls_client_certificate_needs_key_and_ca() {
+    let s = |v: &str| Some(v.to_string());
+    let ok = CloudTls {
+        ca_cert: s("ca"),
+        cert: s("c"),
+        key: s("k"),
+    };
+    assert!(ok.validate().is_ok());
+    let no_key = CloudTls {
+        ca_cert: s("ca"),
+        cert: s("c"),
+        key: None,
+    };
+    assert!(no_key
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("needs its key"));
+    let no_cert = CloudTls {
+        ca_cert: s("ca"),
+        cert: None,
+        key: s("k"),
+    };
+    assert!(no_cert
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("needs its certificate"));
+    let no_ca = CloudTls {
+        ca_cert: None,
+        cert: s("c"),
+        key: s("k"),
+    };
+    assert!(no_ca.validate().unwrap_err().to_string().contains("CA"));
+}

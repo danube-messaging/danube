@@ -37,6 +37,11 @@
 * **Edge replication no longer resends offset 0 after a restart.** A checkpoint at offset 0 was read as "nothing replicated yet".
 * `mqtt_messages_dropped_total` reports `reason="not_ready"` for topics that are not ready yet (was `transient_error`).
 * **Edge MQTT metrics no longer grow with the number of devices.** `mqtt_messages_received_total` and `mqtt_messages_dropped_total` were labeled with each device's MQTT topic, one time series per device. The `topic` label is now the mapped Danube topic, `_unmapped` or `_session`. The MQTT topic stays on each message (`mqtt.topic`).
+* **Edges can reach TLS clusters.** The edge trusted no CA, so it could not connect to a cluster started with `--auth tls` or `auto-tls`. New `danube up edge` flags: `--cloud-ca-cert` (the CA that signed the cluster certificate; for a public CA, the system bundle), and `--cloud-tls-cert` with `--cloud-tls-key` for mTLS. Env: `DANUBE_CLOUD_CA_CERT`, `DANUBE_CLOUD_TLS_CERT`, `DANUBE_CLOUD_TLS_KEY`; a `--recovery-config` can set `edge.tls`. Connection errors now name their cause (for example an unsupported certificate) instead of a bare "transport error".
+  ```bash
+  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
+    --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
+  ```
 * Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
 
 <!-- v0.20.0 START -->

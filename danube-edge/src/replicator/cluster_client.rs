@@ -29,7 +29,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_stream::StreamExt;
 use tonic::metadata::MetadataValue;
 use tonic::Request;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use danube_client::DanubeClient;
 use danube_core::edge_proto::edge_replicator_service_client::EdgeReplicatorServiceClient;
@@ -39,6 +39,7 @@ use danube_core::edge_proto::{
 use danube_core::message::StreamMessage;
 use danube_core::proto::StreamMessage as ProtoStreamMessage;
 
+use crate::config::CloudTls;
 use crate::edge_service::{
     EdgeChangeType, HeartbeatChange, HeartbeatResponse, RegisterEdgeResult, ResolvedSchemaInfo,
     TopicRegistrationInfo,
@@ -77,8 +78,39 @@ impl EdgeCloudClient {
     /// The `cloud_url` is the initial entry point for topic lookups and
     /// `RegisterEdge`/`EdgeHeartbeat` calls. Data connections may go to
     /// different brokers depending on topic assignment.
-    pub async fn new(cloud_url: &str, edge_name: &str, token: &str) -> Result<Self> {
+    ///
+    /// `tls` sets the cluster CA and an optional client certificate (mTLS);
+    /// it is applied before the token so the token keeps that TLS config.
+    pub async fn new(
+        cloud_url: &str,
+        edge_name: &str,
+        token: &str,
+        tls: &CloudTls,
+    ) -> Result<Self> {
+        tls.validate()?;
         let mut builder = DanubeClient::builder().service_url(cloud_url);
+
+        builder = match (&tls.ca_cert, &tls.cert, &tls.key) {
+            (Some(ca), Some(cert), Some(key)) => builder.with_mtls(ca, cert, key).map_err(|e| {
+                anyhow!("cannot read the cloud TLS files ({ca}, {cert}, {key}): {e}")
+            })?,
+            (Some(ca), _, _) => builder
+                .with_tls(ca)
+                .map_err(|e| anyhow!("cannot read the cloud CA certificate {ca}: {e}"))?,
+            _ => {
+                if cloud_url.starts_with("https://") {
+                    // The client trusts no system roots: without a CA no
+                    // cluster certificate verifies, and the only error is
+                    // a bare "transport error".
+                    warn!(
+                        cloud_url,
+                        "no cloud CA certificate: the cluster's TLS certificate cannot be \
+                         verified; set --cloud-ca-cert (for a public CA, the system bundle)"
+                    );
+                }
+                builder
+            }
+        };
 
         if !token.is_empty() {
             builder = builder.with_token(token);
@@ -302,7 +334,7 @@ impl EdgeCloudClient {
             .client
             .get_broker_channel(&broker)
             .await
-            .map_err(|e| anyhow!("connection to broker failed: {}", e))?;
+            .map_err(|e| anyhow!("connection to broker failed: {}", error_chain(&e)))?;
 
         let edge_client = EdgeReplicatorServiceClient::new(channel);
 
@@ -397,7 +429,7 @@ impl EdgeCloudClient {
                 proxy: false,
             })
             .await
-            .map_err(|e| anyhow!("failed to connect to cloud cluster: {}", e))?;
+            .map_err(|e| anyhow!("failed to connect to cloud cluster: {}", error_chain(&e)))?;
 
         Ok(EdgeReplicatorServiceClient::new(channel))
     }
@@ -415,5 +447,83 @@ impl EdgeCloudClient {
     /// Get the edge name.
     pub fn edge_name(&self) -> &str {
         &self.edge_name
+    }
+}
+
+/// An error and its sources, so a TLS failure names its cause (for example
+/// an unsupported certificate) instead of a bare "transport error".
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut source = err.source();
+    while let Some(e) = source {
+        let text = e.to_string();
+        if !out.ends_with(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = e.source();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_missing_ca_file_is_named_in_the_error() {
+        let tls = CloudTls {
+            ca_cert: Some("/nonexistent/danube-ca.pem".into()),
+            ..Default::default()
+        };
+        let err = EdgeCloudClient::new("https://cloud:6650", "e1", "", &tls)
+            .await
+            .err()
+            .expect("missing CA must fail")
+            .to_string();
+        assert!(err.contains("/nonexistent/danube-ca.pem"), "{err}");
+    }
+
+    #[test]
+    fn error_chain_names_the_cause_once() {
+        #[derive(Debug)]
+        struct Leaf;
+        impl std::fmt::Display for Leaf {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "UnsupportedCertVersion")
+            }
+        }
+        impl std::error::Error for Leaf {}
+        #[derive(Debug)]
+        struct Top(Leaf);
+        impl std::fmt::Display for Top {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "transport error")
+            }
+        }
+        impl std::error::Error for Top {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        assert_eq!(
+            error_chain(&Top(Leaf)),
+            "transport error: UnsupportedCertVersion"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_certificate_without_a_ca_is_refused() {
+        let tls = CloudTls {
+            ca_cert: None,
+            cert: Some("c.pem".into()),
+            key: Some("k.pem".into()),
+        };
+        let err = EdgeCloudClient::new("https://cloud:6650", "e1", "", &tls)
+            .await
+            .err()
+            .expect("mTLS without a CA must fail")
+            .to_string();
+        assert!(err.contains("CA"), "{err}");
     }
 }

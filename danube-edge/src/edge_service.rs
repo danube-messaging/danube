@@ -90,9 +90,14 @@ impl EdgeService {
 
         // --- Replicator ---
         let cloud_client = Arc::new(
-            EdgeCloudClient::new(&config.edge.cluster_url, &config.edge.edge_name, &token)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to create edge cloud client: {}", e))?,
+            EdgeCloudClient::new(
+                &config.edge.cluster_url,
+                &config.edge.edge_name,
+                &token,
+                &config.edge.tls,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to create edge cloud client: {}", e))?,
         );
 
         let replicator_config = EdgeReplicatorConfig {

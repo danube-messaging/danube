@@ -75,7 +75,8 @@ Danube also covers both ends of a data pipeline, with no extra services.
 
 ```bash
 danube up edge --data-dir ./edge --name plant-7 \
-  --cloud-endpoint https://danube.example.com:6650
+  --cloud-endpoint https://danube.example.com:6650 \
+  --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
 # devices publish to port 1883, the cluster reads /plant-7/ingest
 ```
 

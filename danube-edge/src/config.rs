@@ -42,6 +42,40 @@ pub struct EdgeIdentity {
     /// Default: 30000 (30 seconds).
     #[serde(default = "default_heartbeat_interval_ms")]
     pub heartbeat_interval_ms: u64,
+
+    /// TLS settings for the connection to the cluster.
+    #[serde(default)]
+    pub tls: CloudTls,
+}
+
+/// TLS to the cloud cluster. With a CA, the cluster certificate is verified
+/// against it (a private CA, as `--auth tls` and `auto-tls` clusters use).
+/// A client certificate and key, given together, are sent for mTLS.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct CloudTls {
+    /// CA certificate (PEM) that signed the cluster certificate.
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+    /// Client certificate (PEM) for mTLS.
+    #[serde(default)]
+    pub cert: Option<String>,
+    /// Client private key (PEM) for mTLS.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+impl CloudTls {
+    /// A client certificate needs its key and a CA; a key needs a certificate.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        match (&self.cert, &self.key) {
+            (Some(_), None) => anyhow::bail!("a cloud client certificate needs its key"),
+            (None, Some(_)) => anyhow::bail!("a cloud client key needs its certificate"),
+            (Some(_), Some(_)) if self.ca_cert.is_none() => {
+                anyhow::bail!("a cloud client certificate (mTLS) needs the cluster CA certificate")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 impl EdgeIdentity {
@@ -228,6 +262,7 @@ impl EdgeConfig {
                 cluster_url,
                 token,
                 heartbeat_interval_ms: default_heartbeat_interval_ms(),
+                tls: CloudTls::default(),
             },
             replicator: ReplicatorConfig::default(),
             mqtt: Some(MqttSection {
