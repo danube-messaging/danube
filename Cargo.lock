@@ -1684,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "danube-admin"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -1718,7 +1718,7 @@ dependencies = [
 
 [[package]]
 name = "danube-broker"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1759,7 +1759,7 @@ dependencies = [
 
 [[package]]
 name = "danube-client"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "danube-core"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1802,7 +1802,7 @@ dependencies = [
 
 [[package]]
 name = "danube-edge"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "danube-iceberg"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "apache-avro",
@@ -1872,7 +1872,7 @@ dependencies = [
 
 [[package]]
 name = "danube-persistent-storage"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -1900,7 +1900,7 @@ dependencies = [
 
 [[package]]
 name = "danube-raft"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1923,7 +1923,7 @@ dependencies = [
 
 [[package]]
 name = "danube-schema"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "apache-avro",
