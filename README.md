@@ -46,65 +46,46 @@ docker run -p 6650:6650 ghcr.io/danube-messaging/danube:latest \
 
 ## Why Danube
 
+### ⚙️ Serious streaming, nothing extra to run
+
+- **Durable or fast, per topic.** Reliable topics write every message to a WAL for data you cannot lose; in-memory topics skip the disk for the lowest latency. Both run side by side.
+- **Scales in seconds.** Messages tier to a shared filesystem or S3 / GCS / Azure, so moving a topic to another broker is a metadata change, not a data copy. The built-in load manager places new topics on the least loaded broker and can rebalance the rest.
+- **No external dependencies.** Metadata lives in embedded Raft: no ZooKeeper, no BookKeeper, no etcd, no JVM.
+- **Every delivery pattern.** Exclusive, shared, failover and key-shared subscriptions, with retries and dead-letter queues.
+- **Data with a contract.** A built-in schema registry (JSON Schema, Avro, Protobuf) can reject bad messages before they are stored.
+- **Secure in one flag.** `--auth auto-tls` gives TLS, tokens and role-based access control.
+
 ### 🧑‍💻 Simple for humans
 
 - **One binary, one port.** Broker, CLI, web console backend and MCP server all ship as `danube`. Clients, schemas and admin share port `6650`.
 - **Say what a topic is for, not how to tune it.** `--intent realtime | event_stream | task_queue | audit_log` picks delivery, durability, retries and dead-letter handling for you.
 - **Zero config files.** Start with flags, then change cluster settings live (`danube cluster ...`) or declaratively (`danube apply -f state.yaml --dry-run`).
-- **Safe by default.** `--dry-run` shows what a node or manifest will do before it does it, and Danube refuses to start a data directory in the wrong mode.
+- **Safe by default.** `--dry-run` shows what a node or manifest will do before it does it.
 
 ### 🤖 Ready for AI agents
 
-- **Agents operate Danube out of the box:** `danube mcp` exposes 73 admin, schema, RBAC and diagnostic tools to Claude Code, Cursor, VS Code or Antigravity, with dry-run defaults, confirmation guardrails and secret redaction.
-- **Add bootstrap and messaging skills:** run `npx skills add danube-messaging/danube-agent-skills` ([danube-agent-skills](https://github.com/danube-messaging/danube-agent-skills)) so agents can also start nodes and produce/consume messages.
-- **Agent workloads run natively:** task queues with leases, progress checkpoints, retries and DLQs, request/reply, and cascading cancellation of task trees.
-- **Replay and branch history:** fork any topic at an offset into a new topic (`danube topic branch`) to replay or evaluate agent runs.
+- **Agents operate Danube out of the box.** `danube mcp` gives Claude Code, Cursor, VS Code or Antigravity 73 admin, schema, security and diagnostic tools, with dry-run defaults, confirmation guardrails and secret redaction.
+- **Agents can start and use it too.** `npx skills add danube-messaging/danube-agent-skills` ([danube-agent-skills](https://github.com/danube-messaging/danube-agent-skills)) teaches them to start nodes and produce and consume messages.
+- **Agent workloads run natively.** Task queues with leases, progress checkpoints, retries and DLQs, request/reply, and cancellation of whole task trees.
+- **Replay any run.** Branch a topic at an offset into a new topic to replay or evaluate agent runs.
 
-### ⚙️ Serious streaming underneath
+### 📡 Edge gateway for MQTT
 
-- Reliable (WAL-backed) and in-memory topics side by side.
-- Exclusive, shared, failover and key-shared subscriptions.
-- Tiered storage on local disk, shared filesystems or S3 / GCS / Azure, so topics move between brokers in milliseconds.
-- Built-in schema registry (JSON Schema, Avro, Protobuf).
+- **Devices in, nothing lost.** `danube up edge` keeps every MQTT message on the gateway's disk and delivers it to your cluster, in order, through network outages and reboots.
+- **No extra MQTT broker or bridge.** The same binary runs on the gateway, with the same security model.
+- **Many devices, few topics.** Device traffic is consolidated into a few Danube topics, so one cluster serves hundreds of sites.
+- **Secure devices.** TLS, and a token or certificate per device, each limited to its own topics.
 
-### 📡 Edge gateway: MQTT in, nothing lost offline
+See the [Edge gateway](https://danube-messaging.com/edge/overview/) guide.
 
-- **One binary at the edge too.** `danube up edge` turns a gateway box into an MQTT v3.1.1 / v5 endpoint that streams into your cluster. No separate MQTT broker or bridge.
-- **Survives network outages and reboots.** Every message is written to the edge's local disk first and replicated to the cluster, in order, when the link is up. A QoS 1 `PUBACK` means the message is on disk.
-- **Gentle on the cluster.** Edges send few, large batches and rarely touch cluster metadata, so one cluster can serve hundreds of edges.
-- **Few topics, not one per device.** Everything goes to `/{edge}/ingest` with the MQTT topic kept as an attribute, or route patterns to topics of your own with a mapping file (`--edge-config`), with schema validation at the edge.
-- **Secure devices.** TLS, token or certificate authentication, and each device limited to its own topics (`--mqtt-allowed-topics 'devices/{id}/#'`).
-- **Safe on small disks.** Replicated data is trimmed automatically; unreplicated data is never deleted, and a full disk refuses new messages instead.
-- **See the fleet from the cluster.** `danube edge list` shows which edges are online, `danube edge status <name>` their topics and schemas.
+### 🧊 Lakehouse with Apache Iceberg
 
-```bash
-danube up edge --data-dir ./edge --name plant-7 \
-  --cloud-endpoint https://danube.example.com:6650 \
-  --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
-# devices publish to port 1883, the cluster reads /plant-7/ingest
-
-danube edge list                     # on the cluster: which edges are online
-danube edge status plant-7           # the topics plant-7 registered
-```
-
-More in the [Edge gateway](https://danube-messaging.com/edge/overview/) guide.
-
-### 🧊 Lakehouse: topics become Iceberg tables
-
-- **Zero ETL.** The broker that owns a topic writes it to Apache Iceberg, so Spark, Trino, DuckDB, Snowflake or Athena can query it. No Kafka Connect, no Flink job.
-- **Never slows delivery.** Export reads sealed segments on a separate runtime, away from the path that serves producers and consumers.
+- **Query your streams with SQL.** Topics become Iceberg tables that Spark, Trino, DuckDB, Snowflake or Athena can read.
+- **Zero ETL.** No Kafka Connect, no Flink job, no extra service: the brokers write the tables.
+- **Never slows delivery.** Export runs apart from the path that serves producers and consumers.
 - **Your catalog.** Iceberg REST (Polaris, Lakekeeper, Nessie, ...), AWS Glue, S3 Tables, or plain Parquet files.
-- **Typed columns.** Topics with a schema become typed tables; schema-less topics get a fixed envelope. Tables are partitioned by day (or hour) and written as compressed Parquet.
-- **Follows the topic.** When a topic moves to another broker, its export moves with it and resumes from the last committed offset.
-- **Configured once, for the whole cluster.** Settings live in the cluster, changed with the CLI or `danube apply`; no config files. Needs shared-filesystem or object storage.
 
-```bash
-danube cluster lakehouse catalog --type rest --property uri=http://iceberg-rest:8181
-danube topic lakehouse enable /default/orders
-danube topic lakehouse status /default/orders   # exported and durable offsets
-```
-
-Try it locally with [`docker/lakehouse`](docker/lakehouse/README.md), and read more in the [Lakehouse with Iceberg](https://danube-messaging.com/lakehouse/overview/) guide.
+See the [Lakehouse with Iceberg](https://danube-messaging.com/lakehouse/overview/) guide, or try it locally with [`docker/lakehouse`](docker/lakehouse/README.md).
 
 ## Connect your AI agent
 
