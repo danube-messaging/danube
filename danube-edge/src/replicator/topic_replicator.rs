@@ -1,7 +1,8 @@
 //! Per-topic replication task.
 //!
 //! Tails the local WAL from the last checkpoint offset, collects messages into
-//! batches (by count or timeout), and sends them to the cloud cluster.
+//! batches (deadline, count or bytes: see `replicator::batch`), and sends them
+//! to the cloud cluster.
 //! On successful ack, checkpoints the last replicated offset.
 //!
 //! Resilience:
@@ -19,6 +20,7 @@ use danube_core::storage::{PersistentStorage, StartPosition};
 use tokio_stream::StreamExt;
 use tracing::{debug, error, info, warn};
 
+use crate::replicator::batch::{BatchBuilder, BatchLimits};
 use crate::replicator::checkpoint::CheckpointStore;
 use crate::replicator::cluster_client::EdgeCloudClient;
 
@@ -37,7 +39,7 @@ impl TopicReplicator {
     /// This function runs indefinitely until cancelled. It:
     /// 1. Loads the last checkpoint offset
     /// 2. Creates a WAL reader from that offset
-    /// 3. Collects messages into batches (by size or timeout)
+    /// 3. Collects messages into batches (deadline, count or bytes)
     /// 4. Sends each batch to the cloud with retry
     /// 5. Checkpoints the last acked offset
     /// 6. On persistent failure, resets reader to checkpoint and retries
@@ -46,31 +48,29 @@ impl TopicReplicator {
         storage: Arc<dyn PersistentStorage>,
         cloud_client: Arc<EdgeCloudClient>,
         checkpoint: Arc<CheckpointStore>,
-        batch_size: usize,
-        batch_timeout: Duration,
+        limits: BatchLimits,
     ) {
         let retry = RetryManager::new(0, 0, 0); // defaults: 5 retries, 200ms→5s
 
         info!(
             topic = %topic_name,
-            batch_size,
-            batch_timeout_ms = batch_timeout.as_millis() as u64,
+            max_messages = limits.max_messages,
+            max_bytes = limits.max_bytes,
+            max_wait_ms = limits.max_wait.as_millis() as u64,
             "starting topic replicator"
         );
 
         loop {
             // Load last checkpoint (resume from where we left off)
-            let start_offset = checkpoint.load(&topic_name).await.unwrap_or(0);
-            let start_pos = if start_offset > 0 {
-                StartPosition::Offset(start_offset + 1)
-            } else {
-                // First run (no checkpoint): start from the very beginning of the WAL
-                // so we don't miss messages written before the replicator attached.
-                StartPosition::Offset(0)
-            };
+            // No checkpoint: start at the beginning of the WAL, so messages
+            // written before the replicator attached are not missed.
+            let last_replicated = checkpoint.load(&topic_name).await;
+            let start_offset = CheckpointStore::resume_offset(last_replicated);
+            let start_pos = StartPosition::Offset(start_offset);
 
             info!(
                 topic = %topic_name,
+                ?last_replicated,
                 start_offset,
                 "resuming replication from checkpoint"
             );
@@ -90,36 +90,47 @@ impl TopicReplicator {
                 }
             };
 
-            let mut batch: Vec<StreamMessage> = Vec::with_capacity(batch_size);
-            let mut last_offset: u64 = start_offset;
+            let mut batch = BatchBuilder::new(limits);
             #[allow(unused_assignments)]
             let mut reader_failed = false;
 
             // Inner loop: read and replicate until failure
             loop {
-                let msg = tokio::time::timeout(batch_timeout, reader.next()).await;
+                // Empty batch: wait for the next message as long as it takes.
+                // Otherwise wait until the batch deadline at most.
+                let next = match batch.deadline() {
+                    None => Ok(reader.next().await),
+                    Some(deadline) => tokio::time::timeout_at(deadline, reader.next()).await,
+                };
 
-                match msg {
-                    // Got a message within timeout
+                match next {
                     Ok(Some(Ok(stream_msg))) => {
-                        last_offset = stream_msg.msg_id.topic_offset;
-                        batch.push(stream_msg);
-
-                        if batch.len() >= batch_size {
-                            let success = Self::flush_batch_with_retry(
+                        if batch.must_send_before(&stream_msg)
+                            && !Self::flush_batch_with_retry(
                                 &topic_name,
                                 &cloud_client,
                                 &checkpoint,
-                                &mut batch,
-                                last_offset,
+                                batch.take(),
                                 &retry,
                             )
-                            .await;
-
-                            if !success {
-                                reader_failed = true;
-                                break; // exit inner loop → reset reader
-                            }
+                            .await
+                        {
+                            reader_failed = true;
+                            break; // exit inner loop → reset reader
+                        }
+                        batch.push(stream_msg);
+                        if batch.is_full()
+                            && !Self::flush_batch_with_retry(
+                                &topic_name,
+                                &cloud_client,
+                                &checkpoint,
+                                batch.take(),
+                                &retry,
+                            )
+                            .await
+                        {
+                            reader_failed = true;
+                            break;
                         }
                     }
                     // WAL reader error
@@ -141,8 +152,7 @@ impl TopicReplicator {
                                 &topic_name,
                                 &cloud_client,
                                 &checkpoint,
-                                &mut batch,
-                                last_offset,
+                                batch.take(),
                                 &retry,
                             )
                             .await;
@@ -150,23 +160,19 @@ impl TopicReplicator {
                         reader_failed = true;
                         break; // re-create reader
                     }
-                    // Timeout — flush partial batch if non-empty
+                    // Deadline of the oldest message reached: send the batch.
                     Err(_) => {
-                        if !batch.is_empty() {
-                            let success = Self::flush_batch_with_retry(
-                                &topic_name,
-                                &cloud_client,
-                                &checkpoint,
-                                &mut batch,
-                                last_offset,
-                                &retry,
-                            )
-                            .await;
-
-                            if !success {
-                                reader_failed = true;
-                                break; // exit inner loop → reset reader
-                            }
+                        if !Self::flush_batch_with_retry(
+                            &topic_name,
+                            &cloud_client,
+                            &checkpoint,
+                            batch.take(),
+                            &retry,
+                        )
+                        .await
+                        {
+                            reader_failed = true;
+                            break;
                         }
                     }
                 }
@@ -193,20 +199,19 @@ impl TopicReplicator {
         topic_name: &str,
         cloud_client: &EdgeCloudClient,
         checkpoint: &CheckpointStore,
-        batch: &mut Vec<StreamMessage>,
-        last_offset: u64,
+        messages: Vec<StreamMessage>,
         retry: &RetryManager,
     ) -> bool {
-        let batch_len = batch.len();
+        let Some(last_offset) = messages.last().map(|m| m.msg_id.topic_offset) else {
+            return true;
+        };
+        let batch_len = messages.len();
         debug!(
             topic = %topic_name,
             batch_size = batch_len,
             last_offset,
             "sending batch to cloud"
         );
-
-        // Clone messages for potential retries (batch.drain() consumes them)
-        let messages: Vec<StreamMessage> = batch.drain(..).collect();
 
         for attempt in 0..retry.max_retries() {
             match cloud_client

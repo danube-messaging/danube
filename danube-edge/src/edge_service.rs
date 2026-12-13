@@ -9,19 +9,25 @@
 //! The broker creates an `EdgeService` once at startup and calls `start()`
 //! to spin up all background tasks.
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use danube_core::metadata::MetadataStore;
 use danube_persistent_storage::StorageFactory;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::config::EdgeConfig;
+use crate::disk::DiskGuard;
 use crate::mqtt::bridge::TopicRouter;
 use crate::mqtt::ingester::{MqttIngester, MqttIngesterConfig};
-use crate::readiness::{CachedSchema, TopicReadiness};
+use crate::readiness::TopicReadiness;
+use crate::registration::{ReadinessCache, Registrar, TopicPolicy};
 use crate::replicator::checkpoint::CheckpointStore;
 use crate::replicator::cluster_client::EdgeCloudClient;
 use crate::replicator::replicator::{EdgeReplicator, EdgeReplicatorConfig};
@@ -38,12 +44,18 @@ pub struct EdgeService {
     router: Option<Arc<TopicRouter>>,
     /// Per-topic readiness tracker (shared with ingester).
     readiness: TopicReadiness,
+    /// Applies registration results and the local readiness cache.
+    registrar: Arc<Registrar>,
     /// Current config version from the cluster (set by RegisterEdge, updated by heartbeat).
     config_version: Arc<AtomicU64>,
     /// Shutdown signal for MQTT tasks. The sender is kept alive here so
     /// the watch::Receivers in the server and flush loop don't fire.
     /// Send `true` to trigger graceful shutdown of all MQTT tasks.
     mqtt_shutdown: watch::Sender<bool>,
+    /// The MQTT listener task; it returns once its sessions have finished.
+    mqtt_listener: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// Free-space guard of the WAL disk (MQTT only, and only with a WAL dir).
+    disk_guard: Option<Arc<DiskGuard>>,
 }
 
 impl std::fmt::Debug for EdgeService {
@@ -63,11 +75,15 @@ impl EdgeService {
     ///
     /// `token_override` allows the `--cloud-token` CLI arg to take precedence
     /// over the config file's `edge.token` field.
+    ///
+    /// `wal_dir` is the local WAL root: MQTT ingest is refused while its disk
+    /// is below `mqtt.min_free_disk`. `None` disables the check.
     pub async fn new(
         config: EdgeConfig,
         storage_factory: StorageFactory,
         metadata_store: Arc<dyn MetadataStore>,
         token_override: Option<String>,
+        wal_dir: Option<PathBuf>,
     ) -> Result<Self> {
         // Resolve token: CLI override > config file
         let token = token_override.unwrap_or_else(|| config.edge.token.clone());
@@ -82,9 +98,10 @@ impl EdgeService {
         let replicator_config = EdgeReplicatorConfig {
             batch_size: config.replicator.batch_size,
             batch_timeout: config.replicator.batch_timeout(),
+            max_batch_bytes: config.replicator.max_batch_bytes,
         };
 
-        let checkpoint = Arc::new(CheckpointStore::new(metadata_store));
+        let checkpoint = Arc::new(CheckpointStore::new(metadata_store.clone()));
 
         let replicator = Arc::new(EdgeReplicator::new(
             cloud_client,
@@ -97,17 +114,23 @@ impl EdgeService {
         let readiness = TopicReadiness::new();
 
         // --- MQTT (if configured) ---
+        let disk_guard = match (&config.mqtt, wal_dir) {
+            (Some(mqtt), Some(dir)) => Some(DiskGuard::new(dir, mqtt.min_free_disk)),
+            _ => None,
+        };
+
         let (ingester, router) = if let Some(ref mqtt) = config.mqtt {
             let ingester_config = MqttIngesterConfig {
                 batch_size: mqtt.ingestion.batch_size,
                 batch_timeout: mqtt.ingestion.batch_timeout(),
             };
 
-            let ingester = Arc::new(MqttIngester::new(
-                storage_factory.clone(),
-                ingester_config,
-                readiness.clone(),
-            ));
+            let mut ingester =
+                MqttIngester::new(storage_factory.clone(), ingester_config, readiness.clone());
+            if let Some(guard) = &disk_guard {
+                ingester = ingester.with_disk_guard(guard.clone());
+            }
+            let ingester = Arc::new(ingester);
 
             let router = Arc::new(
                 TopicRouter::new(&mqtt.topic_mappings).with_edge_node_id(&config.edge.edge_name),
@@ -118,6 +141,27 @@ impl EdgeService {
             (None, None)
         };
 
+        // --- Registration (retry + local readiness cache) ---
+        let mut policies = HashMap::new();
+        if let Some(ref mqtt) = config.mqtt {
+            for m in &mqtt.topic_mappings {
+                policies
+                    .entry(m.danube_topic.clone())
+                    .or_insert(TopicPolicy {
+                        schema_subject: m.schema_subject.clone(),
+                        enforce: m
+                            .validation_policy
+                            .as_deref()
+                            .is_some_and(|p| p.eq_ignore_ascii_case("enforce")),
+                    });
+            }
+        }
+        let registrar = Arc::new(Registrar::new(
+            readiness.clone(),
+            ReadinessCache::new(metadata_store),
+            policies,
+        ));
+
         let (shutdown_tx, _) = watch::channel(false);
 
         Ok(Self {
@@ -126,9 +170,36 @@ impl EdgeService {
             ingester,
             router,
             readiness,
+            registrar,
             config_version: Arc::new(AtomicU64::new(0)),
             mqtt_shutdown: shutdown_tx,
+            mqtt_listener: std::sync::Mutex::new(None),
+            disk_guard,
         })
+    }
+
+    /// Graceful MQTT shutdown, before local storage is closed:
+    ///
+    /// 1. Stop accepting connections; sessions stop reading.
+    /// 2. Flush every buffered message to the WAL and refuse new ones.
+    /// 3. Wait (up to `timeout`) for sessions to send the `PUBACK`s of the
+    ///    flushed messages and close.
+    ///
+    /// Messages that never got a `PUBACK` are retried by QoS 1 devices after
+    /// the restart. No-op without MQTT.
+    pub async fn shutdown(&self, timeout: Duration) {
+        let _ = self.mqtt_shutdown.send(true);
+        let Some(ingester) = &self.ingester else {
+            return;
+        };
+        ingester.flush_all().await;
+        let listener = self.mqtt_listener.lock().ok().and_then(|mut l| l.take());
+        if let Some(handle) = listener {
+            if tokio::time::timeout(timeout, handle).await.is_err() {
+                warn!("MQTT sessions did not close in time");
+            }
+        }
+        info!("MQTT gateway stopped");
     }
 
     /// Start all edge background tasks.
@@ -210,78 +281,41 @@ impl EdgeService {
                 "MQTT ingester: local topics provisioned"
             );
 
-            // Phase 3: Register with cluster (single RPC)
+            // Phase 3: Register with the cluster. Without the cloud, topics are
+            // made ready from the local cache and registration is retried in
+            // the background (heartbeat loop).
             let declarations = self.config.topic_declarations();
-            match self
+            let registered = match self
                 .replicator
                 .cloud_client()
-                .register_edge(edge_name, declarations)
+                .register_edge(edge_name, declarations.clone())
                 .await
             {
                 Ok(response) => {
                     self.config_version
                         .store(response.config_version, Ordering::Relaxed);
-
                     // Phase 4: Process registration results
-                    for result in &response.topics {
-                        if !result.error.is_empty() {
-                            error!(
-                                topic = %result.topic_name,
-                                error = %result.error,
-                                "cluster rejected topic registration"
-                            );
-                            continue;
-                        }
-
-                        self.readiness
-                            .mark_cluster_registered(&result.topic_name)
-                            .await;
-
-                        if result.schema_resolved {
-                            let cached = result.schema.as_ref().map(|s| CachedSchema {
-                                subject: s.subject.clone(),
-                                schema_id: s.schema_id,
-                                schema_version: s.schema_version,
-                                schema_type: s.schema_type.clone(),
-                                fingerprint: s.fingerprint.clone(),
-                                schema_definition: s.schema_definition.clone(),
-                            });
-
-                            // Look up validation_policy from config for this topic
-                            let enforce = mqtt_config
-                                .topic_mappings
-                                .iter()
-                                .find(|m| m.danube_topic == result.topic_name)
-                                .and_then(|m| m.validation_policy.as_deref())
-                                .map(|p| p.eq_ignore_ascii_case("enforce"))
-                                .unwrap_or(false);
-
-                            self.readiness
-                                .mark_schema_resolved(&result.topic_name, cached, enforce)
-                                .await;
-                        } else {
-                            warn!(
-                                topic = %result.topic_name,
-                                "schema not resolved on cluster — topic NOT READY"
-                            );
-                        }
-
-                        info!(
-                            topic = %result.topic_name,
-                            created = result.topic_created,
-                            schema_resolved = result.schema_resolved,
-                            "topic registered on cluster"
+                    self.registrar.apply_registration(&response).await;
+                    let failed = response.failed_topics();
+                    if !failed.is_empty() {
+                        warn!(
+                            failed = ?failed,
+                            "the cluster rejected some topics (does namespace '{}' exist?); retrying registration in the background",
+                            edge_name
                         );
                     }
+                    failed.is_empty()
                 }
                 Err(e) => {
-                    error!(
+                    warn!(
                         error = %e,
-                        "failed to register edge with cluster — \
-                         topics will stay NOT READY until heartbeat succeeds"
+                        "cloud unreachable at boot: accepting MQTT from the local readiness cache, \
+                         retrying registration in the background"
                     );
+                    self.registrar.hydrate_offline().await;
+                    false
                 }
-            }
+            };
 
             // Log readiness summary
             let not_ready = self.readiness.not_ready_topics().await;
@@ -305,6 +339,11 @@ impl EdgeService {
             // and stays alive as long as this EdgeService exists.
             let shutdown_rx = self.mqtt_shutdown.subscribe();
 
+            // Sample the WAL disk before the listener accepts a message.
+            if let Some(guard) = &self.disk_guard {
+                guard.clone().spawn_sampler(shutdown_rx.clone());
+            }
+
             // Spawn background flush loop (shutdown-aware)
             let ingester_flush = ingester.clone();
             let flush_shutdown = shutdown_rx.clone();
@@ -319,7 +358,7 @@ impl EdgeService {
             let router_clone = router.clone();
             let ingester_clone = ingester.clone();
             let listener_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            let listener = tokio::spawn(async move {
                 crate::mqtt::server::start_listener(
                     &listener_addr,
                     router_clone,
@@ -330,6 +369,9 @@ impl EdgeService {
                 )
                 .await;
             });
+            if let Ok(mut slot) = self.mqtt_listener.lock() {
+                *slot = Some(listener);
+            }
 
             info!(
                 edge_name = %edge_name,
@@ -342,7 +384,7 @@ impl EdgeService {
             // Spawn heartbeat loop
             let heartbeat_interval = self.config.edge.heartbeat_interval();
             let cloud_client = self.replicator.cloud_client().clone();
-            let readiness = self.readiness.clone();
+            let registrar = self.registrar.clone();
             let edge_name_owned = edge_name.to_string();
             let config_version = self.config_version.clone();
 
@@ -351,8 +393,10 @@ impl EdgeService {
                     &edge_name_owned,
                     heartbeat_interval,
                     cloud_client,
-                    readiness,
+                    registrar,
+                    declarations,
                     config_version,
+                    registered,
                 )
                 .await;
             });
@@ -363,27 +407,70 @@ impl EdgeService {
 
     /// Background heartbeat loop.
     ///
-    /// Periodically pings the cluster with our `config_version`. If the
-    /// cluster reports changes (schema updates, topic removals), updates
-    /// the local readiness state accordingly.
+    /// While not registered (cloud unreachable at boot, or the cloud no longer
+    /// knows this edge), retries `RegisterEdge` with backoff (1 s doubling up
+    /// to `interval`). Once registered, pings the cluster every `interval`
+    /// with our `config_version` and applies reported changes.
     async fn run_heartbeat_loop(
         edge_name: &str,
         interval: std::time::Duration,
         cloud_client: Arc<EdgeCloudClient>,
-        readiness: TopicReadiness,
+        registrar: Arc<Registrar>,
+        declarations: Vec<(String, Option<String>)>,
         config_version: Arc<AtomicU64>,
+        mut registered: bool,
     ) {
         info!(
             edge_name = %edge_name,
             interval_ms = interval.as_millis() as u64,
+            registered,
             "starting edge heartbeat loop"
         );
+        const FIRST_RETRY: Duration = Duration::from_secs(1);
+        let mut backoff = FIRST_RETRY;
 
         loop {
+            if !registered {
+                tokio::time::sleep(backoff.min(interval)).await;
+                match cloud_client
+                    .register_edge(edge_name, declarations.clone())
+                    .await
+                {
+                    Ok(response) => {
+                        config_version.store(response.config_version, Ordering::Relaxed);
+                        registrar.apply_registration(&response).await;
+                        let failed = response.failed_topics();
+                        if failed.is_empty() {
+                            registered = true;
+                            backoff = FIRST_RETRY;
+                            info!(edge_name = %edge_name, "registered with the cloud, replication can start");
+                        } else {
+                            // Keep retrying: heartbeats never revisit a topic
+                            // the cluster rejected.
+                            backoff = (backoff * 2).min(interval);
+                            warn!(
+                                failed = ?failed,
+                                retry_in_ms = backoff.as_millis() as u64,
+                                "the cluster rejected some topics (does namespace '{}' exist?), retrying registration",
+                                edge_name
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        backoff = (backoff * 2).min(interval);
+                        warn!(
+                            error = %e,
+                            retry_in_ms = backoff.as_millis() as u64,
+                            "edge registration failed, retrying"
+                        );
+                    }
+                }
+                continue;
+            }
+
             tokio::time::sleep(interval).await;
 
             let current_version = config_version.load(Ordering::Relaxed);
-
             match cloud_client
                 .edge_heartbeat(edge_name, current_version)
                 .await
@@ -398,45 +485,20 @@ impl EdgeService {
                         changes = response.changes.len(),
                         "heartbeat detected changes from cluster"
                     );
-
-                    for change in &response.changes {
-                        match change.change_type {
-                            EdgeChangeType::SchemaUpdated => {
-                                if let Some(ref schema) = change.schema {
-                                    let cached = CachedSchema {
-                                        subject: schema.subject.clone(),
-                                        schema_id: schema.schema_id,
-                                        schema_version: schema.schema_version,
-                                        schema_type: schema.schema_type.clone(),
-                                        fingerprint: schema.fingerprint.clone(),
-                                        schema_definition: schema.schema_definition.clone(),
-                                    };
-                                    readiness.update_schema(&change.topic_name, cached).await;
-                                }
-                            }
-                            EdgeChangeType::SchemaRemoved => {
-                                warn!(
-                                    topic = %change.topic_name,
-                                    "schema removed on cluster — topic now NOT READY"
-                                );
-                                readiness.mark_schema_unresolved(&change.topic_name).await;
-                            }
-                            EdgeChangeType::TopicRemoved => {
-                                warn!(
-                                    topic = %change.topic_name,
-                                    "topic removed from cluster — topic now NOT READY"
-                                );
-                                readiness.mark_schema_unresolved(&change.topic_name).await;
-                            }
-                        }
-                    }
-
+                    registrar.apply_heartbeat_changes(&response.changes).await;
                     config_version.store(response.config_version, Ordering::Relaxed);
+                }
+                Err(e) if is_not_found(&e) => {
+                    warn!(
+                        error = %e,
+                        "the cloud no longer knows this edge, registering again"
+                    );
+                    registered = false;
                 }
                 Err(e) => {
                     warn!(
                         error = %e,
-                        "heartbeat failed — will retry next interval"
+                        "heartbeat failed, will retry next interval"
                     );
                 }
             }
@@ -453,8 +515,7 @@ impl EdgeService {
         &self.config.edge.edge_name
     }
 
-    /// Get the list of Danube topics required by MQTT mappings.
-    /// The broker uses this to pre-ensure topics exist locally.
+    /// The Danube topics of the MQTT mappings.
     pub fn mqtt_danube_topics(&self) -> Vec<String> {
         self.config.mqtt_danube_topics()
     }
@@ -463,6 +524,12 @@ impl EdgeService {
     pub fn readiness(&self) -> &TopicReadiness {
         &self.readiness
     }
+}
+
+/// `true` if `err` is a gRPC `NotFound` (e.g. the cloud lost this edge's state).
+fn is_not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<tonic::Status>()
+        .is_some_and(|s| s.code() == tonic::Code::NotFound)
 }
 
 /// Change types returned by the cluster heartbeat.
@@ -507,6 +574,19 @@ pub struct ResolvedSchemaInfo {
 pub struct RegisterEdgeResult {
     pub config_version: u64,
     pub topics: Vec<TopicRegistrationInfo>,
+}
+
+impl RegisterEdgeResult {
+    /// Topics the cluster could not register (for example its namespace did
+    /// not exist yet). Heartbeats never retry them, so the edge keeps calling
+    /// `RegisterEdge` until this is empty.
+    pub fn failed_topics(&self) -> Vec<&str> {
+        self.topics
+            .iter()
+            .filter(|t| !t.error.is_empty())
+            .map(|t| t.topic_name.as_str())
+            .collect()
+    }
 }
 
 /// Per-topic result from RegisterEdge.

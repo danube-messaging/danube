@@ -540,11 +540,7 @@ async fn handle_heartbeat(
     window: &mut InFlightWindow,
     inactive_ticks: &mut std::collections::HashMap<u64, u32>,
 ) {
-    if state.is_empty() {
-        inactive_ticks.clear();
-        return;
-    }
-
+    // Report lag also while no consumer is connected (as in exclusive).
     let lag_info = engine.get_lag_info();
 
     gauge!(
@@ -553,6 +549,11 @@ async fn handle_heartbeat(
         "subscription" => engine._subscription_name.clone()
     )
     .set(lag_info.lag_messages as f64);
+
+    if state.is_empty() {
+        inactive_ticks.clear();
+        return;
+    }
 
     // --- Phase 1: Ack timeouts ---
     let now = Instant::now();

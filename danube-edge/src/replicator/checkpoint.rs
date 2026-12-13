@@ -36,7 +36,7 @@ impl CheckpointStore {
         }
     }
 
-    /// Save a checkpoint for a topic.
+    /// Save a checkpoint for a topic: `offset` is the last replicated offset.
     pub async fn save(&self, topic_name: &str, offset: u64) -> Result<()> {
         let key = Self::key_for(topic_name);
         let value = serde_json::Value::from(offset);
@@ -46,7 +46,17 @@ impl CheckpointStore {
             .map_err(|e| anyhow::anyhow!("checkpoint save failed: {}", e))?;
 
         debug!(topic = %topic_name, offset, "saved replication checkpoint");
+        // With `edge_wal_head_offset`: unreplicated messages = head - this.
+        metrics::gauge!("edge_replicated_offset", "topic" => topic_name.to_string())
+            .set(offset as f64);
         Ok(())
+    }
+
+    /// First WAL offset to replicate: the one after the checkpoint, or `0`
+    /// when nothing was replicated yet. `Some(0)` means offset 0 is already
+    /// in the cloud, so it is not sent again.
+    pub fn resume_offset(last_replicated: Option<u64>) -> u64 {
+        last_replicated.map_or(0, |o| o + 1)
     }
 
     /// Build the metadata store key for a topic checkpoint.
@@ -54,5 +64,29 @@ impl CheckpointStore {
     /// E.g., topic `/edge1/sensors` → key `/edge/checkpoints/edge1/sensors`
     fn key_for(topic_name: &str) -> String {
         format!("{}{}", CHECKPOINT_PREFIX, topic_name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use danube_core::metadata::MemoryStore;
+
+    #[tokio::test]
+    async fn offset_zero_is_a_real_checkpoint() {
+        let store = CheckpointStore::new(Arc::new(MemoryStore::new().await.unwrap()));
+        let topic = "/edge1/raw";
+
+        // Nothing replicated: start at the first offset.
+        assert_eq!(store.load(topic).await, None);
+        assert_eq!(CheckpointStore::resume_offset(store.load(topic).await), 0);
+
+        // Only offset 0 replicated: resume at 1, not resend 0.
+        store.save(topic, 0).await.unwrap();
+        assert_eq!(store.load(topic).await, Some(0));
+        assert_eq!(CheckpointStore::resume_offset(store.load(topic).await), 1);
+
+        store.save(topic, 41).await.unwrap();
+        assert_eq!(CheckpointStore::resume_offset(store.load(topic).await), 42);
     }
 }

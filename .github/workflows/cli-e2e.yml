@@ -217,7 +217,13 @@ jobs:
             [ "${LAG%.*}" = "0" ] || { echo "FAIL $TYPE: lag metric is '$LAG', expected 0"; exit 1; }
             AGAIN=$(timeout 8 $D consume $T -s behind -t $TYPE -n same -o jsonl 2> /dev/null | grep -c '"n"' || true)
             [ "$AGAIN" = "0" ] || { echo "FAIL $TYPE: $AGAIN messages delivered again"; exit 1; }
-            echo "OK $TYPE: lag 0, nothing delivered again"
+            # With no consumer attached, the lag metric must still follow the backlog
+            # (shared and key-shared used to freeze it at the last connected value).
+            $D produce $T -m late -c 5 -i 10 -r > /dev/null
+            sleep 3
+            LAG=$(curl -s 127.0.0.1:9040/metrics | grep "danube_subscription_lag_messages{" | grep "topic=\"$T\"" | grep -o '[0-9.]*$')
+            [ "${LAG%.*}" = "5" ] || { echo "FAIL $TYPE: lag with no consumer is '$LAG', expected 5"; exit 1; }
+            echo "OK $TYPE: lag 0, nothing delivered again, lag 5 with no consumer"
           done
           echo "✅ Far-behind subscriptions deliver every message for every type"
 

@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 /// Cached schema information resolved from the cluster registry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CachedSchema {
     /// Schema subject name (e.g. `"telemetry-events"`).
     pub subject: String,
@@ -176,6 +176,14 @@ impl TopicReadiness {
         }
     }
 
+    /// The cluster rejected the topic: not ready until a registration accepts it.
+    pub async fn mark_cluster_unregistered(&self, topic_name: &str) {
+        let mut topics = self.topics.write().await;
+        if let Some(state) = topics.get_mut(topic_name) {
+            state.cluster_registered = false;
+        }
+    }
+
     /// Mark a topic's schema as resolved. Pass `None` for raw-bytes topics.
     ///
     /// If `enforce` is true and the schema has a definition, a payload validator
@@ -206,27 +214,6 @@ impl TopicReadiness {
                 "topic schema resolved"
             );
             state.schema_info = schema;
-        }
-    }
-
-    /// Update the cached schema for a topic (called on heartbeat schema change).
-    /// Recompiles the validator if enforce mode is active.
-    pub async fn update_schema(&self, topic_name: &str, schema: CachedSchema) {
-        let mut topics = self.topics.write().await;
-        if let Some(state) = topics.get_mut(topic_name) {
-            info!(
-                topic = %topic_name,
-                subject = %schema.subject,
-                version = schema.schema_version,
-                "schema updated from cluster"
-            );
-
-            // Recompile validator if enforce mode
-            if state.enforce_validation {
-                state.validator = compile_validator(&schema);
-            }
-
-            state.schema_info = Some(schema);
         }
     }
 

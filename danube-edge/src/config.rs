@@ -54,16 +54,23 @@ fn default_heartbeat_interval_ms() -> u64 {
     30_000
 }
 
-/// WAL-to-cloud replication batching.
+/// WAL-to-cloud replication batching. Edges send few, large batches so a
+/// cluster can serve many of them; cloud freshness is in seconds (ADR 0012).
+/// A batch is sent at the first limit reached.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReplicatorConfig {
-    /// Number of messages per batch before sending to cloud.
+    /// Most messages per batch.
     #[serde(default = "default_replicator_batch_size")]
     pub batch_size: usize,
 
-    /// Maximum time (ms) to wait before sending a partial batch.
+    /// Longest time (ms) the oldest message of a batch waits before the
+    /// batch is sent: a deadline from its first message, not an idle timer.
     #[serde(default = "default_replicator_batch_timeout_ms")]
     pub batch_timeout_ms: u64,
+
+    /// Approximate maximum batch size in bytes (payloads plus attributes).
+    #[serde(default = "default_replicator_max_batch_bytes")]
+    pub max_batch_bytes: usize,
 }
 
 impl ReplicatorConfig {
@@ -77,16 +84,22 @@ impl Default for ReplicatorConfig {
         Self {
             batch_size: default_replicator_batch_size(),
             batch_timeout_ms: default_replicator_batch_timeout_ms(),
+            max_batch_bytes: default_replicator_max_batch_bytes(),
         }
     }
 }
 
 fn default_replicator_batch_size() -> usize {
-    100
+    1000
 }
 
 fn default_replicator_batch_timeout_ms() -> u64 {
-    1000
+    2000
+}
+
+/// 1 MiB: well under the 4 MiB default gRPC message limit.
+fn default_replicator_max_batch_bytes() -> usize {
+    1024 * 1024
 }
 
 /// MQTT gateway section.
@@ -112,6 +125,12 @@ pub struct MqttSection {
     /// Maximum concurrent MQTT connections. Default: 10000.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+
+    /// Free space to keep on the WAL disk (`"5%"`, `"2GiB"`). Below it, new
+    /// messages are refused: QoS 1 gets no PUBACK, QoS 0 is dropped.
+    /// Unreplicated data is never deleted to make room. Default: `5%`.
+    #[serde(default)]
+    pub min_free_disk: crate::disk::DiskReserve,
 }
 
 /// A single MQTT-to-Danube topic mapping rule.
@@ -146,11 +165,13 @@ pub struct TopicMapping {
 /// Batching parameters for MQTT WAL ingestion.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IngestionConfig {
-    /// Flush when this many messages accumulate for a single topic.
+    /// Most messages written to the WAL in one batch. Writes start as soon
+    /// as a message arrives; messages that arrive during a write form the
+    /// next batch.
     #[serde(default = "default_ingestion_batch_size")]
     pub batch_size: usize,
 
-    /// Flush after this timeout (ms) even if `batch_size` is not reached.
+    /// Fallback interval (ms) at which buffers are checked without a wake-up.
     #[serde(default = "default_ingestion_batch_timeout_ms")]
     pub batch_timeout_ms: u64,
 }
@@ -221,6 +242,7 @@ impl EdgeConfig {
                 ingestion: IngestionConfig::default(),
                 max_payload_size: default_max_payload_size(),
                 max_connections: default_max_connections(),
+                min_free_disk: Default::default(),
             }),
         }
     }

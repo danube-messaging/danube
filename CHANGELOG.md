@@ -1,3 +1,44 @@
+## Unreleased
+
+### Edge MQTT gateway
+
+* **MQTT v5 devices can connect.** The gateway's v5 `CONNACK` was missing a required field, so v5 clients (for example `rumqttc`, `mosquitto_pub -V 5`) hung at connect; only v3.1.1 worked. Fixed by moving to `mqtt-frame` 0.2, which also rejects malformed packets with an error instead of a panic.
+* A real-MQTT test (v3.1.1 and v5.0, device to edge to cluster) now runs in the edge CI workflow.
+* **Edge nodes need the `Replicate` permission on clusters with auth.** Before, any valid token could register any edge name and write into any topic through edge replication. Now registration and heartbeats need `Replicate` on namespace `/{edge-name}`, and replicated data needs it on each topic, which must be one the edge registered. Clusters without auth are not affected.
+  ```bash
+  danube auth role create edge-replicator --permissions Replicate
+  danube auth binding create plant-7-edge --principal-type service_account \
+    --principal-name plant-7 --roles edge-replicator --scope namespace --resource plant-7
+  ```
+* A replicated batch with a malformed message is refused instead of ending the replication stream with a panic.
+* **QoS 1 `PUBACK` now means the message is on the edge disk.** Before, the edge acknowledged a message as soon as it was buffered in memory, so a crash or power loss could lose acknowledged messages. Now `PUBACK` follows the WAL write and its `fdatasync`. If the write fails, no `PUBACK` is sent and the device retries. For slow disks, `--mqtt-durability os-cache` acknowledges after the OS cache write (survives a crash, not a power loss).
+  ```bash
+  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint http://cloud:6650 \
+    --mqtt-durability os-cache
+  ```
+* Writes start as soon as a message arrives and batch up under load, so `PUBACK` latency stays low (about 1.5 ms per message one at a time in local tests), instead of waiting for a batch timer. `mqtt.ingestion.batch_timeout_ms` is now only a fallback.
+* On SIGTERM the edge writes buffered MQTT messages and sends their `PUBACK`s before it exits. Before, nothing triggered that flush.
+* **Edges send fewer, larger batches to the cluster**, so one cluster can serve many edges. A batch now goes out at 1000 messages, about 1 MiB, or 2 s after its oldest message, whichever comes first (was 100 messages, or 1 s without a new message). 20,000 MQTT messages now reach the cluster in 20 batches instead of 200, and a slow, steady stream no longer waits for a full batch: it arrives within about 2 s. Tune with `replicator.batch_size`, `replicator.batch_timeout_ms` and the new `replicator.max_batch_bytes`.
+* **Replicated batches no longer write to Raft.** The cluster wrote a dedup marker to Raft for every edge batch. Now the topic's owner keeps it in memory and rebuilds it from the new `edge.offset` attribute of the topic's last message. Resent messages are filtered one by one, so a resend with different batch boundaries no longer writes duplicates.
+* **An edge that starts without the cloud now works.** Before, if the cloud was unreachable at boot, every MQTT topic stayed not ready until a restart, even after the WAN came back, because nothing retried the registration. Now the edge retries in the background, and caches the last confirmed registration locally, so a reboot during an outage keeps accepting MQTT into the edge WAL and replicates once the cloud is back. A topic without a schema is accepted offline even on a first boot.
+* **MQTT protocol fixes in the edge gateway:**
+  * A connection must send `CONNECT` within 10 s, so idle sockets cannot use up `max_connections`.
+  * A device that reconnects with the same client id replaces its old session instead of running next to it.
+  * MQTT v5 `CONNACK` now tells clients what the gateway supports (QoS 1, no retained messages, the maximum packet size, 64 topic aliases), and assigns a client id when the client sent none.
+  * MQTT v5 topic aliases work.
+  * QoS 2 publishes are refused (v5 `DISCONNECT 0x9B`) instead of leaving the device waiting forever. A v5 retained publish is refused too (`0x9A`); on v3.1.1 the retain flag is ignored, as before.
+  * `UNSUBSCRIBE` gets an `UNSUBACK`, and an oversized packet gets v5 `DISCONNECT 0x95`. On v5, every close by the gateway now sends `DISCONNECT` with a reason code.
+  * Payloads are no longer copied on the way to the WAL.
+* **A full edge disk refuses new messages instead of failing.** Below a free-space reserve on the WAL disk, QoS 1 publishes get no `PUBACK` (devices retry) and QoS 0 publishes are dropped and counted (`reason="disk_full"`). Unreplicated data is never deleted. Set the reserve with `danube up edge --min-free-disk 2GiB` (or a percentage, default `5%`, env `DANUBE_EDGE_MIN_FREE_DISK`; without the flag, `mqtt.min_free_disk` of a `--recovery-config` applies). New metrics: `edge_wal_disk_free_bytes`, `edge_wal_disk_total_bytes`, `edge_wal_disk_low`, and `edge_wal_head_offset` / `edge_replicated_offset` per topic (their difference is the unreplicated backlog).
+* **Edge nodes refuse Danube producers and consumers.** MQTT is the only way into an edge, and the cluster the only way out; the edge's port answers producer, consumer and topic-lookup calls with "edge nodes ingest MQTT only". This removes the start-up warning about local MQTT topics and the "No topics found" error local consumers used to get.
+* **`danube_subscription_lag_messages` keeps updating when no consumer is connected.** For shared and key-shared subscriptions the metric froze at its last value once the last consumer left, so a backlog building up with nobody consuming was invisible (exclusive and fail-over were already right).
+* **Edge registration recovers without a restart.** An edge started before its cloud namespace existed kept the rejected topics not ready until restarted; it now retries registration until every topic is accepted. A schema registered (or removed and re-created, even with the same content) after the edge registered now makes the topic ready at the next heartbeat.
+* **Edge shutdown no longer waits for idle sockets.** A connection that had not sent `CONNECT` held SIGTERM up for 10 s.
+* **Edge replication no longer resends offset 0 after a restart.** A checkpoint at offset 0 was read as "nothing replicated yet".
+* `mqtt_messages_dropped_total` reports `reason="not_ready"` for topics that are not ready yet (was `transient_error`).
+* **Edge MQTT metrics no longer grow with the number of devices.** `mqtt_messages_received_total` and `mqtt_messages_dropped_total` were labeled with each device's MQTT topic, one time series per device. The `topic` label is now the mapped Danube topic, `_unmapped` or `_session`. The MQTT topic stays on each message (`mqtt.topic`).
+* Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
+
 <!-- v0.20.0 START -->
 ## v0.20.0 - 2026-12-12
 

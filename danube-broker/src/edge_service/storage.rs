@@ -1,148 +1,220 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+//! Broker-side storage for edge replication.
+//!
+//! Replicated batches are written through the topic this broker owns and has
+//! loaded (its `TopicStore`), never through a handle of its own: a broker that
+//! does not own the topic answers `Unavailable` and the edge looks up the
+//! owner again (one owner per topic, ADR 0002).
+//!
+//! **Deduplication without Raft (ADR 0001).** An edge resends a batch when
+//! its ack is lost, and after a reconnect its batch boundaries can differ. So
+//! duplicates are filtered per message by edge WAL offset (the `msg_id` offset
+//! the edge sends): messages at or below the topic's watermark are dropped.
+//! The watermark lives in memory on the owner. Each written message carries
+//! its edge offset in the `edge.offset` attribute, so a new owner (or this one
+//! after a restart or reload) rebuilds the watermark from the topic's last
+//! message instead of reading Raft.
 
-use anyhow::Result;
-use tokio::sync::Mutex;
-use tracing::debug;
+use std::any::Any;
+use std::collections::HashMap;
+use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use danube_core::message::StreamMessage;
-use danube_core::metadata::{MetaOptions, MetadataStore};
-use danube_core::storage::PersistentStorage;
-use danube_persistent_storage::StorageFactory;
+use danube_core::storage::StartPosition;
+use tokio::sync::Mutex;
+use tokio_stream::StreamExt;
+use tonic::Status;
+use tracing::{debug, warn};
 
-use crate::metadata_storage::MetadataStorage;
+use crate::broker_service::BrokerService;
+use crate::topic::TopicStore;
 
-/// Raft key prefix for tracking the last replicated edge offset per topic.
-const EDGE_REPLICATED_PREFIX: &str = "/edge/replicated";
+/// Attribute holding a replicated message's offset in its edge's WAL.
+pub(crate) const EDGE_OFFSET_ATTR: &str = "edge.offset";
 
-/// Broker-side storage for edge replication.
-///
-/// Caches per-topic storage handles to avoid repeated `StorageFactory`
-/// lookups on every batch (same pattern as the normal producer's `TopicStore`).
+/// How long rebuilding a watermark may take to read the topic's last message.
+const REBUILD_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What happened to a replicated batch.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct IngestOutcome {
+    pub(crate) written: usize,
+    pub(crate) skipped: usize,
+}
+
 pub(crate) struct EdgeReplicationStorage {
-    storage_factory: StorageFactory,
-    meta_store: MetadataStorage,
-    /// Cached storage handles per topic. Resolved once, reused for all batches.
-    storage_cache: Mutex<HashMap<String, Arc<dyn PersistentStorage>>>,
+    broker: Arc<BrokerService>,
+    dedup: DedupTable,
 }
 
 impl EdgeReplicationStorage {
-    pub(crate) fn new(storage_factory: StorageFactory, meta_store: MetadataStorage) -> Self {
+    pub(crate) fn new(broker: Arc<BrokerService>) -> Self {
         Self {
-            storage_factory,
-            meta_store,
-            storage_cache: Mutex::new(HashMap::new()),
+            broker,
+            dedup: DedupTable::default(),
         }
     }
 
-    /// Get or create a cached storage handle for a topic.
-    async fn get_storage(&self, topic_name: &str) -> Result<Arc<dyn PersistentStorage>> {
-        {
-            let cache = self.storage_cache.lock().await;
-            if let Some(storage) = cache.get(topic_name) {
-                return Ok(storage.clone());
-            }
-        }
-
-        let storage = self
-            .storage_factory
-            .for_topic(topic_name)
-            .await
-            .map_err(|e| anyhow::anyhow!("failed to get storage: {}", e))?;
-
-        let mut cache = self.storage_cache.lock().await;
-        cache.insert(topic_name.to_string(), storage.clone());
-        Ok(storage)
-    }
-
-    /// Write a batch of messages directly to the topic's WAL.
-    ///
-    /// Uses `edge_batch_offset` as an idempotency key to prevent duplicate writes.
-    /// Returns the last WAL offset written on the cluster side.
+    /// Write a replicated batch to the topic, skipping messages already
+    /// written. `Unavailable` if another broker owns the topic.
     pub(crate) async fn ingest_batch(
         &self,
         topic_name: &str,
-        edge_batch_offset: u64,
         messages: Vec<StreamMessage>,
-    ) -> Result<u64> {
-        // --- Deduplication check ---
-        let replicated_key = Self::replicated_key(topic_name);
-        if let Ok(Some(val)) = self
-            .meta_store
-            .get(&replicated_key, MetaOptions::None)
-            .await
-        {
-            if let Some(last_ingested) = val.as_u64() {
-                if edge_batch_offset <= last_ingested {
-                    debug!(
-                        topic = %topic_name,
-                        edge_batch_offset,
-                        last_replicated = last_ingested,
-                        "batch already replicated, skipping WAL write"
-                    );
-                    return Ok(last_ingested);
-                }
+    ) -> Result<IngestOutcome, Status> {
+        let topic = match self.broker.topic_registry.get_topic(topic_name) {
+            Some(topic) => topic,
+            None => {
+                // Loads the topic if it is assigned to this broker; otherwise
+                // Unavailable ("redo the Lookup") or NotFound.
+                self.broker.get_topic(topic_name, None, None, false).await?;
+                self.broker
+                    .topic_registry
+                    .get_topic(topic_name)
+                    .ok_or_else(|| {
+                        Status::unavailable(format!(
+                            "topic {topic_name} is not served by this broker, redo the Lookup request"
+                        ))
+                    })?
             }
-        }
-
-        // --- Write batch to WAL (cached handle) ---
-        let storage = self.get_storage(topic_name).await?;
-        let count = messages.len();
-
-        let (_first, last) = storage
-            .append_batch(topic_name, &messages)
+        };
+        let store = topic.topic_store().cloned().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "topic {topic_name} is not reliable; edge replication needs a reliable topic"
+            ))
+        })?;
+        let owner: Arc<dyn Any + Send + Sync> = topic;
+        self.dedup
+            .ingest(topic_name, &owner, &store, messages)
             .await
-            .map_err(|e| anyhow::anyhow!("batch append failed: {}", e))?;
-
-        // --- Update dedup marker ---
-        if let Err(e) = self
-            .meta_store
-            .put(
-                &replicated_key,
-                serde_json::Value::from(edge_batch_offset),
-                MetaOptions::None,
-            )
-            .await
-        {
-            debug!(
-                topic = %topic_name,
-                error = %e,
-                "failed to update replicated offset marker (non-fatal)"
-            );
-        }
-
-        debug!(
-            topic = %topic_name,
-            count,
-            last_offset = last,
-            edge_batch_offset,
-            "ingested replicated batch into WAL"
-        );
-
-        Ok(last)
-    }
-
-    /// Remove cached WAL handle and dedup marker for a deleted topic.
-    #[allow(dead_code)]
-    pub(crate) async fn delete_replicated_marker(&self, topic_name: &str) {
-        // Remove cached storage handle
-        {
-            let mut cache = self.storage_cache.lock().await;
-            cache.remove(topic_name);
-        }
-
-        let replicated_key = Self::replicated_key(topic_name);
-        if let Err(e) = self.meta_store.delete(&replicated_key).await {
-            debug!(
-                topic = %topic_name,
-                error = %e,
-                "failed to delete replicated offset marker (non-fatal)"
-            );
-        }
-    }
-
-    /// Build the Raft key for a topic's replicated offset marker.
-    fn replicated_key(topic_name: &str) -> String {
-        format!("{}{}", EDGE_REPLICATED_PREFIX, topic_name)
     }
 }
+
+/// The dedup watermark of one loaded topic.
+struct TopicDedup {
+    /// The loaded topic it belongs to. A reloaded topic is a new object, so
+    /// its watermark is rebuilt (another broker may have written meanwhile).
+    /// Holding the `Weak` keeps the address from being reused.
+    owner: Weak<dyn Any + Send + Sync>,
+    /// Highest edge offset written; `None` if nothing replicated is retained.
+    watermark: Option<u64>,
+}
+
+/// Watermarks per topic. Batches of one topic are serialized; different
+/// topics proceed in parallel.
+#[derive(Default)]
+pub(crate) struct DedupTable {
+    slots: std::sync::Mutex<HashMap<String, Arc<Mutex<Option<TopicDedup>>>>>,
+}
+
+impl DedupTable {
+    fn slot(&self, topic_name: &str) -> Arc<Mutex<Option<TopicDedup>>> {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.entry(topic_name.to_string()).or_default().clone()
+    }
+
+    pub(crate) async fn ingest(
+        &self,
+        topic_name: &str,
+        owner: &Arc<dyn Any + Send + Sync>,
+        store: &TopicStore,
+        mut messages: Vec<StreamMessage>,
+    ) -> Result<IngestOutcome, Status> {
+        let slot = self.slot(topic_name);
+        let mut state = slot.lock().await;
+
+        let watermark = match state.as_ref() {
+            Some(d) if Weak::ptr_eq(&d.owner, &Arc::downgrade(owner)) => d.watermark,
+            _ => {
+                let rebuilt = rebuild_watermark(topic_name, store).await?;
+                debug!(topic = %topic_name, watermark = ?rebuilt, "edge dedup watermark rebuilt from the topic");
+                rebuilt
+            }
+        };
+
+        let total = messages.len();
+        messages.retain(|m| watermark.map_or(true, |w| m.msg_id.topic_offset > w));
+        let skipped = total - messages.len();
+        if skipped > 0 {
+            debug!(topic = %topic_name, skipped, ?watermark, "skipped already replicated messages");
+        }
+
+        let Some(last_edge_offset) = messages.last().map(|m| m.msg_id.topic_offset) else {
+            *state = Some(TopicDedup {
+                owner: Arc::downgrade(owner),
+                watermark,
+            });
+            return Ok(IngestOutcome {
+                written: 0,
+                skipped,
+            });
+        };
+
+        for m in &mut messages {
+            m.attributes.insert(
+                EDGE_OFFSET_ATTR.to_string(),
+                m.msg_id.topic_offset.to_string(),
+            );
+        }
+
+        if let Err(e) = store.append_batch(&messages).await {
+            // Unknown whether it was written: rebuild from the topic next time.
+            *state = None;
+            return Err(Status::internal(format!("batch append failed: {e}")));
+        }
+
+        *state = Some(TopicDedup {
+            owner: Arc::downgrade(owner),
+            watermark: Some(last_edge_offset),
+        });
+        Ok(IngestOutcome {
+            written: messages.len(),
+            skipped,
+        })
+    }
+}
+
+/// The edge offset of the topic's last retained message, from its
+/// `edge.offset` attribute. `None` if the topic is empty, its history is gone,
+/// or the last message did not come from an edge.
+async fn rebuild_watermark(topic_name: &str, store: &TopicStore) -> Result<Option<u64>, Status> {
+    let next = store.current_offset();
+    let earliest = store
+        .earliest_offset()
+        .await
+        .map_err(|e| Status::unavailable(format!("cannot read topic {topic_name}: {e}")))?;
+    if next == 0 || earliest >= next {
+        return Ok(None);
+    }
+
+    let read_last = async {
+        let mut reader = store.create_reader(StartPosition::Offset(next - 1)).await?;
+        match reader.next().await {
+            Some(msg) => Ok::<_, anyhow::Error>(Some(msg?)),
+            None => Ok(None),
+        }
+    };
+    let last = tokio::time::timeout(REBUILD_READ_TIMEOUT, read_last)
+        .await
+        .map_err(|_| {
+            Status::unavailable(format!(
+                "timed out reading the last message of {topic_name}"
+            ))
+        })?
+        .map_err(|e| {
+            Status::unavailable(format!("cannot read the last message of {topic_name}: {e}"))
+        })?;
+
+    let watermark = last
+        .as_ref()
+        .and_then(|m| m.attributes.get(EDGE_OFFSET_ATTR))
+        .and_then(|v| v.parse::<u64>().ok());
+    if watermark.is_none() && last.is_some() {
+        warn!(topic = %topic_name, "last message has no edge.offset: replicated messages are not deduplicated against it");
+    }
+    Ok(watermark)
+}
+
+#[cfg(test)]
+#[path = "storage_test.rs"]
+mod tests;

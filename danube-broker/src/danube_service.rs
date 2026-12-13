@@ -175,10 +175,7 @@ impl DanubeService {
         // Edge brokers are the *client* side — they don't host this service.
         // Auth is handled by the standard gRPC interceptor.
         let edge_service = if self.mode != BrokerMode::Edge {
-            let storage = Arc::new(EdgeReplicationStorage::new(
-                self.broker.topic_manager.storage_factory.clone(),
-                self.meta_store.clone(),
-            ));
+            let storage = Arc::new(EdgeReplicationStorage::new(Arc::clone(&self.broker)));
             let topic_cluster =
                 crate::topic_cluster::TopicCluster::new(self.broker.resources.clone());
             Some(EdgeReplicatorServiceImpl::new(
@@ -186,6 +183,7 @@ impl DanubeService {
                 topic_cluster,
                 self.meta_store.clone(),
                 self.broker.resources.schema.clone(),
+                self.broker.resources.security.clone(),
             ))
         } else {
             None
@@ -467,25 +465,22 @@ impl DanubeService {
         // 3–4. Namespaces + auth cache
         self.initialize_metadata_and_auth().await?;
 
-        // 5. Broker gRPC (local producers/consumers for edge MQTT/client usage)
+        // 5. Broker gRPC: health, discovery, schema and admin. Producer and
+        //    consumer RPCs are refused on edge nodes (MQTT is the only ingest).
+        //    MQTT topics need no broker-side topic: the ingester writes the
+        //    WAL directly.
         let server_handle = self
             .start_broker_grpc(schema_registry, edge_service, Some(admin_impl))
             .await?;
-        spawn_shutdown_keep_topics(self.broker_id, Arc::clone(&self.broker));
+        spawn_shutdown_edge(
+            self.broker_id,
+            Arc::clone(&self.broker),
+            Arc::clone(&edge_svc),
+        );
 
-        // 6. Ensure MQTT-mapped topics exist locally in the broker
         let mqtt_topics = edge_svc.mqtt_danube_topics();
-        for topic_name in &mqtt_topics {
-            if let Err(e) = self.broker.topic_manager.ensure_local(topic_name).await {
-                warn!(
-                    topic = %topic_name,
-                    error = %e,
-                    "failed to ensure local topic for MQTT mapping"
-                );
-            }
-        }
 
-        // 7. Start all edge background tasks (replicator + MQTT gateway).
+        // 6. Start all edge background tasks (replicator + MQTT gateway).
         // EdgeService handles: topic reconciliation, MQTT provisioning,
         // flush loop, and TCP listener — all in one call.
         let existing_topics = self.broker.topic_registry.get_all_topics();
@@ -1210,6 +1205,27 @@ fn spawn_shutdown_keep_topics(broker_id: u64, broker: Arc<BrokerService>) {
             "shutdown signal received: saving progress and keeping topics"
         );
         run_shutdown(broker_id, async move {
+            broker.topic_manager.shutdown_keep_topics().await;
+        })
+        .await
+    });
+}
+
+/// Time the edge gives MQTT sessions to send their last `PUBACK`s on
+/// shutdown, within `SHUTDOWN_TIME_LIMIT`.
+const EDGE_MQTT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Edge: on SIGTERM / SIGINT, stop the MQTT gateway first (flush buffered
+/// messages to the WAL, send their `PUBACK`s), then keep topics like standalone.
+fn spawn_shutdown_edge(broker_id: u64, broker: Arc<BrokerService>, edge: Arc<EdgeService>) {
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!(
+            broker_id,
+            "shutdown signal received: stopping MQTT, saving progress and keeping topics"
+        );
+        run_shutdown(broker_id, async move {
+            edge.shutdown(EDGE_MQTT_DRAIN_LIMIT).await;
             broker.topic_manager.shutdown_keep_topics().await;
         })
         .await

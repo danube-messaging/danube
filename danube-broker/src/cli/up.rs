@@ -48,6 +48,26 @@ impl NodeRole {
     }
 }
 
+/// When an edge node acknowledges a QoS 1 MQTT publish (`PUBACK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub(crate) enum MqttDurability {
+    /// After the WAL batch is synced to disk (fdatasync): survives power loss
+    #[default]
+    Fsync,
+    /// After the WAL batch is written to the OS page cache: survives a process
+    /// crash, not a power loss. For disks where fsync is too slow
+    OsCache,
+}
+
+impl MqttDurability {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            MqttDurability::Fsync => "fsync",
+            MqttDurability::OsCache => "os-cache",
+        }
+    }
+}
+
 /// Startup authentication mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AuthMode {
@@ -143,7 +163,9 @@ replicates them to the cloud Danube cluster at --cloud-endpoint.",
   danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
                  --cloud-endpoint https://danube.example.com:6650
   danube up edge --data-dir ./edge --name dev-edge --cloud-endpoint http://127.0.0.1:6650 \\
-                 --mqtt-listen 0.0.0.0:1884"
+                 --mqtt-listen 0.0.0.0:1884
+  danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
+                 --cloud-endpoint https://danube.example.com:6650 --min-free-disk 2GiB"
     )]
     Edge(EdgeArgs),
 }
@@ -375,6 +397,30 @@ pub(crate) struct EdgeArgs {
     #[arg(long, value_name = "ADDR", help_heading = "Edge")]
     pub(crate) mqtt_listen: Option<String>,
 
+    /// When a QoS 1 publish is acknowledged: after fsync (default), or after
+    /// the OS page cache write (os-cache: crash-safe, not power-loss-safe)
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        default_value_t = MqttDurability::Fsync,
+        env = "DANUBE_MQTT_DURABILITY",
+        help_heading = "Edge"
+    )]
+    pub(crate) mqtt_durability: MqttDurability,
+
+    /// Free space to keep on the WAL disk, as a percentage or a size (5%,
+    /// 2GiB, 500MB). Below it, MQTT messages are refused (QoS 1 gets no
+    /// PUBACK, QoS 0 is dropped); unreplicated data is never deleted
+    /// [default: 5%, or mqtt.min_free_disk of --recovery-config]
+    #[arg(
+        long,
+        value_name = "SIZE",
+        env = "DANUBE_EDGE_MIN_FREE_DISK",
+        help_heading = "Edge"
+    )]
+    pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
+
     /// Raft transport port of the local metadata log
     #[arg(
         long,
@@ -432,6 +478,9 @@ pub(crate) struct UpOptions {
     pub(crate) cloud_token: Option<String>,
     pub(crate) cloud_endpoint: Option<String>,
     pub(crate) mqtt_addr: Option<String>,
+    pub(crate) mqtt_durability: MqttDurability,
+    /// `None`: keep the config's value (default 5%).
+    pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
     pub(crate) auth: Option<AuthMode>,
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
@@ -472,6 +521,8 @@ impl UpOptions {
             cloud_token: None,
             cloud_endpoint: None,
             mqtt_addr: None,
+            mqtt_durability: MqttDurability::default(),
+            min_free_disk: None,
             auth: security.auth,
             tls_cert: security.tls_cert,
             tls_key: security.tls_key,
@@ -551,6 +602,8 @@ impl From<UpArgs> for UpOptions {
                 opts.cloud_endpoint = a.cloud_endpoint;
                 opts.cloud_token = a.cloud_token;
                 opts.mqtt_addr = a.mqtt_listen;
+                opts.mqtt_durability = a.mqtt_durability;
+                opts.min_free_disk = a.min_free_disk;
                 opts
             }
         }
@@ -722,6 +775,19 @@ pub(crate) fn render_summary(
             "mqtt",
             opts.mqtt_addr.as_deref().unwrap_or("0.0.0.0:1883"),
         );
+        line(
+            &mut out,
+            "mqtt durability",
+            &format!("PUBACK after {}", opts.mqtt_durability.as_str()),
+        );
+        line(
+            &mut out,
+            "min free disk",
+            &match opts.min_free_disk {
+                Some(r) => format!("{r} (refuse MQTT below it)"),
+                None => "5% (refuse MQTT below it; a --recovery-config value wins)".to_string(),
+            },
+        );
     }
     if let Some(rc) = &opts.recovery_config {
         line(
@@ -887,6 +953,65 @@ mod tests {
         assert_eq!(o.edge_name.as_deref(), Some("e1"));
         assert_eq!(o.mqtt_addr.as_deref(), Some("0.0.0.0:1884"));
         assert_eq!(o.cloud_token.as_deref(), Some("t"));
+        assert_eq!(o.mqtt_durability, MqttDurability::Fsync);
+    }
+
+    #[test]
+    fn edge_min_free_disk() {
+        let base = [
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--min-free-disk",
+        ];
+        let o = up(&[&base[..], &["2GiB"]].concat()).unwrap();
+        assert_eq!(
+            o.min_free_disk,
+            Some(danube_edge::disk::DiskReserve::Bytes(2 << 30))
+        );
+        let o = up(&[&base[..], &["10%"]].concat()).unwrap();
+        assert_eq!(
+            o.min_free_disk,
+            Some(danube_edge::disk::DiskReserve::Percent(10.0))
+        );
+        assert!(up(&[&base[..], &["lots"]].concat()).is_err());
+    }
+
+    #[test]
+    fn edge_mqtt_durability_os_cache() {
+        let o = up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--mqtt-durability",
+            "os-cache",
+        ])
+        .unwrap();
+        assert_eq!(o.mqtt_durability, MqttDurability::OsCache);
+        assert_eq!(
+            o.min_free_disk, None,
+            "unset: the config's value (default 5%) stays"
+        );
+        assert!(up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--mqtt-durability",
+            "none",
+        ])
+        .is_err());
     }
 
     #[test]

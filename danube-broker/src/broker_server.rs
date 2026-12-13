@@ -45,6 +45,10 @@ pub(crate) struct DanubeServerImpl {
     admin_impl: Option<DanubeAdminImpl>,
 }
 
+/// Error returned to Danube producers and consumers on an edge node.
+pub(crate) const EDGE_NO_LOCAL_CLIENTS: &str =
+    "edge nodes ingest MQTT only: publish over MQTT, and produce or consume on the Danube cluster";
+
 impl DanubeServerImpl {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -96,19 +100,32 @@ impl DanubeServerImpl {
         );
         let interceptor = move |request| authenticate_request(request, &auth, &jwt_cache);
 
+        // Edge nodes ingest MQTT only (ADR 0012): every producer, consumer and
+        // discovery (topic lookup / partitions, which only route those) RPC is
+        // refused here, so no handler can be missed. Health, schema and admin
+        // stay available.
+        let edge_node = self.service.is_edge_node();
+        let data_interceptor = {
+            let interceptor = interceptor.clone();
+            move |request| {
+                if edge_node {
+                    Err(tonic::Status::failed_precondition(EDGE_NO_LOCAL_CLIENTS))
+                } else {
+                    interceptor(request)
+                }
+            }
+        };
+
         let server_builder = server_builder
             .add_service(InterceptedService::new(
                 producer_service,
-                interceptor.clone(),
+                data_interceptor.clone(),
             ))
             .add_service(InterceptedService::new(
                 consumer_service,
-                interceptor.clone(),
+                data_interceptor.clone(),
             ))
-            .add_service(InterceptedService::new(
-                discovery_service,
-                interceptor.clone(),
-            ))
+            .add_service(InterceptedService::new(discovery_service, data_interceptor))
             .add_service(InterceptedService::new(
                 health_check_service,
                 interceptor.clone(),

@@ -1,271 +1,194 @@
-//! Edge Replication — Basic Topic Creation & Message Flow
+//! Edge Replication — MQTT in, cloud out
 //!
-//! Tests that the edge broker can produce messages on pre-registered topics,
-//! replicate them to the cloud cluster, and cloud consumers receive them.
+//! Devices publish over MQTT to the edge node; the edge writes its WAL and
+//! replicates to the cloud cluster, where a Danube consumer reads.
+//! An edge node has no local Danube producers or consumers (ADR 0012), so
+//! MQTT is the only way in and the cloud is the only way out.
 //!
-//! **Architecture**: Topics are declared in `edge.yaml` and registered on the
-//! cluster via `RegisterEdge` at edge startup. These tests use the fixed
-//! topic names from the E2E edge config.
+//! Uses the mappings of the `edge-replication-e2e.yml` workflow:
+//! `device/+/raw` -> `/edge1/raw` (no schema) and `device/+/telemetry` ->
+//! `/edge1/telemetry` (schema `telemetry-events`). Other tests share these
+//! topics, so each test only looks at payloads tagged with its run id.
 //!
-//! **Key ordering**: Because the cloud topic is created by `RegisterEdge`
-//! at edge startup (not at produce time), the topic should already exist
-//! on the cloud when we subscribe. We still poll briefly to handle timing.
-//!
-//! Requires: edge-replication-e2e workflow (3 cluster brokers + 1 edge broker).
+//! Requires: edge-replication-e2e workflow (3 cluster brokers + 1 edge node).
 
 extern crate danube_client;
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 use danube_client::SubType;
-use tokio::time::{sleep, timeout, Duration};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::time::{sleep, timeout, Duration, Instant};
 
 #[path = "test_utils.rs"]
 mod test_utils;
 
-/// Wait for a topic to become available on the cloud cluster.
-/// With RegisterEdge, topics should already exist, but we poll briefly
-/// to handle startup timing.
-async fn wait_for_cloud_topic(
-    cloud: &danube_client::DanubeClient,
-    topic: &str,
-    consumer_name: &str,
-    subscription: &str,
-    timeout_secs: u64,
-) -> Result<danube_client::Consumer> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+fn run_id() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis()
+}
 
+/// Subscribe on the cloud before publishing (a new subscription starts at
+/// the end of the topic). Retries while the edge has not registered yet.
+async fn cloud_consumer(topic: &str, sub: &str) -> Result<danube_client::Consumer> {
+    let cloud = test_utils::cloud_client().await?;
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let mut consumer = cloud
             .new_consumer()
             .with_topic(topic)
-            .with_consumer_name(consumer_name)
-            .with_subscription(subscription)
+            .with_consumer_name(format!("{sub}-consumer"))
+            .with_subscription(sub)
             .with_subscription_type(SubType::Exclusive)
             .build()?;
-
         match consumer.subscribe().await {
             Ok(_) => return Ok(consumer),
-            Err(_) if tokio::time::Instant::now() < deadline => {
-                sleep(Duration::from_millis(500)).await;
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "topic '{}' not available on cloud after {}s: {}",
-                    topic,
-                    timeout_secs,
-                    e
-                ))
-            }
+            Err(_) if Instant::now() < deadline => sleep(Duration::from_millis(500)).await,
+            Err(e) => return Err(anyhow!("topic '{topic}' not available on cloud: {e}")),
         }
     }
 }
 
-/// Test: Produce on edge → consume on cloud (single topic).
-///
-/// Uses `/edge1/raw` — a topic declared in the E2E edge config without
-/// a schema_subject (raw bytes). The topic is registered on the cluster
-/// by `RegisterEdge` at edge startup.
-///
-/// Validates the full edge replication pipeline:
-/// 1. Producer publishes to a pre-registered edge topic
-/// 2. EdgeReplicator tails the WAL and replicates batches to the cloud
-/// 3. Cloud consumer receives all messages
-#[tokio::test]
-#[ignore = "requires edge replication e2e workflow"]
-async fn edge_produce_cloud_consume_single_topic() -> Result<()> {
-    let edge = test_utils::edge_client().await?;
-    let cloud = test_utils::cloud_client().await?;
-
-    // Use a topic that is declared in the E2E edge config
-    let topic = "/edge1/raw";
-    let message_count = 20;
-
-    // Step 1: Producer on the edge broker (topic already exists locally from bootstrap)
-    let mut producer = edge
-        .new_producer()
-        .with_topic(topic)
-        .with_name("edge-basic-producer")
-        .with_reliable_dispatch()
-        .build()?;
-    producer.create().await?;
-
-    // Step 2: Produce messages
-    for i in 0..message_count {
-        let payload = format!("edge-msg-{}", i);
-        let _ = producer.send(payload.as_bytes().to_vec(), None).await?;
-    }
-
-    // Step 3: Wait for topic to be available on cloud (should be quick — RegisterEdge
-    // already created it), then subscribe
-    let mut consumer =
-        wait_for_cloud_topic(&cloud, topic, "cloud-basic-consumer", "cloud-basic-sub", 30).await?;
+/// Payloads from the cloud that start with `prefix`, until `count` arrived.
+async fn receive_tagged(
+    consumer: &mut danube_client::Consumer,
+    prefix: &[u8],
+    count: usize,
+) -> Result<Vec<Vec<u8>>> {
     let mut stream = consumer.receive().await?;
-
-    // Step 4: Consume from cloud — all messages should arrive
-    let receive_future = async {
-        let mut received = 0usize;
-        while received < message_count {
-            if let Some(msg) = stream.recv().await {
-                let payload = String::from_utf8_lossy(&msg.payload);
-                assert!(
-                    payload.starts_with("edge-msg-"),
-                    "unexpected payload: {}",
-                    payload
-                );
-                let _ = consumer.ack(&msg).await;
-                received += 1;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-
-    timeout(Duration::from_secs(30), receive_future)
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "timed out waiting for {} messages from cloud",
-                message_count
-            )
-        })??;
-
-    Ok(())
-}
-
-/// Test: Produce on edge with schema topic → consume on cloud.
-///
-/// Uses `/edge1/telemetry` — a topic declared in the E2E edge config with
-/// `schema_subject: "telemetry-events"`. The edge must have resolved the
-/// schema from the cluster during RegisterEdge for this topic to be READY.
-///
-/// Validates schema-aware ingestion:
-/// - Topic readiness gating (schema must be resolved)
-/// - Messages are stamped with schema_id and schema_version
-/// - Replication carries schema metadata to the cloud
-#[tokio::test]
-#[ignore = "requires edge replication e2e workflow"]
-async fn edge_schema_topic_replication() -> Result<()> {
-    let edge = test_utils::edge_client().await?;
-    let cloud = test_utils::cloud_client().await?;
-
-    // Use the schema-enabled topic from the E2E edge config
-    let topic = "/edge1/telemetry";
-    let message_count = 10;
-
-    // Step 1: Producer on the edge broker
-    let mut producer = edge
-        .new_producer()
-        .with_topic(topic)
-        .with_name("edge-schema-producer")
-        .with_reliable_dispatch()
-        .build()?;
-    producer.create().await?;
-
-    // Step 2: Produce JSON payloads matching the telemetry-events schema
-    for i in 0..message_count {
-        let payload = format!(
-            r#"{{"temperature": {:.1}, "device_id": "device-{}"}}"#,
-            20.0 + i as f64 * 0.5,
-            i
-        );
-        let _ = producer.send(payload.as_bytes().to_vec(), None).await?;
-    }
-
-    // Step 3: Subscribe on cloud
-    let mut consumer = wait_for_cloud_topic(
-        &cloud,
-        topic,
-        "cloud-schema-consumer",
-        "cloud-schema-sub",
-        30,
-    )
-    .await?;
-    let mut stream = consumer.receive().await?;
-
-    // Step 4: Consume and verify
-    let receive_future = async {
-        let mut received = 0usize;
-        while received < message_count {
-            if let Some(msg) = stream.recv().await {
-                let payload = String::from_utf8_lossy(&msg.payload);
-                assert!(
-                    payload.contains("temperature"),
-                    "unexpected payload: {}",
-                    payload
-                );
-                let _ = consumer.ack(&msg).await;
-                received += 1;
-            }
-        }
-        Ok::<(), anyhow::Error>(())
-    };
-
-    timeout(Duration::from_secs(30), receive_future)
-        .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for schema topic messages"))??;
-
-    Ok(())
-}
-
-/// Test: Payload integrity across edge → cloud replication.
-///
-/// Sends a large binary blob (100KB) from edge via `/edge1/raw` and verifies
-/// byte-exact match on the cloud consumer side.
-#[tokio::test]
-#[ignore = "requires edge replication e2e workflow"]
-async fn edge_payload_integrity() -> Result<()> {
-    let edge = test_utils::edge_client().await?;
-    let cloud = test_utils::cloud_client().await?;
-
-    // Use the raw bytes topic from the E2E edge config
-    let topic = "/edge1/raw";
-
-    // Step 1: Producer on edge
-    let mut producer = edge
-        .new_producer()
-        .with_topic(topic)
-        .with_name("edge-payload-producer")
-        .with_reliable_dispatch()
-        .build()?;
-    producer.create().await?;
-
-    // Step 2: Send a 100KB binary payload
-    let blob: Vec<u8> = (0..100_000).map(|i| (i % 256) as u8).collect();
-    let _ = producer.send(blob.clone(), None).await?;
-
-    // Step 3: Wait for topic on cloud, then subscribe
-    let mut consumer = wait_for_cloud_topic(
-        &cloud,
-        topic,
-        "cloud-payload-consumer",
-        "cloud-payload-sub",
-        30,
-    )
-    .await?;
-    let mut stream = consumer.receive().await?;
-
-    // Step 4: Verify payload integrity
-    let receive_future = async {
-        if let Some(msg) = stream.recv().await {
-            assert_eq!(
-                msg.payload.len(),
-                blob.len(),
-                "payload size mismatch: got {} expected {}",
-                msg.payload.len(),
-                blob.len()
-            );
-            assert_eq!(
-                msg.payload.as_ref(),
-                blob.as_slice(),
-                "payload content mismatch"
-            );
+    let mut out = Vec::new();
+    timeout(Duration::from_secs(30), async {
+        while out.len() < count {
+            let Some(msg) = stream.recv().await else {
+                break;
+            };
             let _ = consumer.ack(&msg).await;
+            if msg.payload.starts_with(prefix) {
+                out.push(msg.payload.to_vec());
+            }
         }
-        Ok::<(), anyhow::Error>(())
-    };
+    })
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "cloud received {} of {count} messages within 30s",
+            out.len()
+        )
+    })?;
+    Ok(out)
+}
 
-    timeout(Duration::from_secs(30), receive_future)
+/// 20 QoS 1 publishes on one connection reach the cloud, in publish order.
+#[tokio::test]
+#[ignore = "requires edge replication e2e workflow"]
+async fn mqtt_publishes_reach_cloud_in_order() -> Result<()> {
+    let id = run_id();
+    let mut consumer = cloud_consumer("/edge1/raw", &format!("basic-{id}")).await?;
+
+    let prefix = format!("basic-{id}-");
+    let messages: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|i| {
+            (
+                format!("device/basic-{id}/raw"),
+                format!("{prefix}{i:02}").into_bytes(),
+            )
+        })
+        .collect();
+    test_utils::mqtt_publish_all(&format!("basic-{id}"), &messages).await?;
+
+    let got = receive_tagged(&mut consumer, prefix.as_bytes(), messages.len()).await?;
+    let sent: Vec<Vec<u8>> = messages.into_iter().map(|(_, p)| p).collect();
+    assert_eq!(got, sent, "every message once, in publish order");
+    Ok(())
+}
+
+/// A schema topic (`telemetry-events`) is ready only after the edge resolved
+/// the schema from the cluster; valid JSON is replicated.
+#[tokio::test]
+#[ignore = "requires edge replication e2e workflow"]
+async fn mqtt_schema_topic_replication() -> Result<()> {
+    let id = run_id();
+    let mut consumer = cloud_consumer("/edge1/telemetry", &format!("schema-{id}")).await?;
+
+    let messages: Vec<(String, Vec<u8>)> = (0..10)
+        .map(|i| {
+            let payload = format!(
+                r#"{{"temperature": {:.1}, "device_id": "schema-{id}-{i}"}}"#,
+                20.0 + i as f64 * 0.5
+            );
+            (
+                format!("device/schema-{id}/telemetry"),
+                payload.into_bytes(),
+            )
+        })
+        .collect();
+    test_utils::mqtt_publish_all(&format!("schema-{id}"), &messages).await?;
+
+    let got = receive_tagged(&mut consumer, br#"{"temperature""#, messages.len()).await?;
+    let tag = format!("schema-{id}-");
+    let ours = got
+        .iter()
+        .filter(|p| String::from_utf8_lossy(p).contains(&tag))
+        .count();
+    assert_eq!(ours, messages.len(), "all telemetry messages replicated");
+    Ok(())
+}
+
+/// A 100 KB binary payload arrives byte for byte.
+#[tokio::test]
+#[ignore = "requires edge replication e2e workflow"]
+async fn mqtt_payload_integrity() -> Result<()> {
+    let id = run_id();
+    let mut consumer = cloud_consumer("/edge1/raw", &format!("blob-{id}")).await?;
+
+    let prefix = format!("blob-{id}:");
+    let mut blob = prefix.clone().into_bytes();
+    blob.extend((0..100_000u32).map(|i| (i % 256) as u8));
+    let messages = [(format!("device/blob-{id}/raw"), blob.clone())];
+    test_utils::mqtt_publish_all(&format!("blob-{id}"), &messages).await?;
+
+    let got = receive_tagged(&mut consumer, prefix.as_bytes(), 1).await?;
+    assert_eq!(got[0].len(), blob.len(), "payload size");
+    assert!(got[0] == blob, "payload content");
+    Ok(())
+}
+
+/// The edge's Danube port refuses producers and consumers with a clear
+/// error: MQTT is the only ingest path, consumers belong on the cluster.
+#[tokio::test]
+#[ignore = "requires edge replication e2e workflow"]
+async fn edge_port_refuses_danube_producers_and_consumers() -> Result<()> {
+    let edge = test_utils::edge_client().await?;
+
+    let mut producer = edge
+        .new_producer()
+        .with_topic("/edge1/raw")
+        .with_name("edge-local-producer")
+        .build()?;
+    let err = producer
+        .create()
         .await
-        .map_err(|_| anyhow::anyhow!("timed out waiting for large payload"))??;
+        .expect_err("edge must refuse producers");
+    assert!(
+        format!("{err:?}").contains("edge nodes ingest MQTT only"),
+        "producer error: {err:?}"
+    );
 
+    let mut consumer = edge
+        .new_consumer()
+        .with_topic("/edge1/raw")
+        .with_consumer_name("edge-local-consumer")
+        .with_subscription("edge-local-sub")
+        .with_subscription_type(SubType::Exclusive)
+        .build()?;
+    let err = consumer
+        .subscribe()
+        .await
+        .expect_err("edge must refuse consumers");
+    assert!(
+        format!("{err:?}").contains("edge nodes ingest MQTT only"),
+        "consumer error: {err:?}"
+    );
     Ok(())
 }

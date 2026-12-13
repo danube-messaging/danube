@@ -82,8 +82,10 @@ fn parse_minimal_config_uses_defaults() {
     assert_eq!(config.edge.heartbeat_interval_ms, 30_000); // default
 
     // Replicator uses defaults
-    assert_eq!(config.replicator.batch_size, 100);
-    assert_eq!(config.replicator.batch_timeout_ms, 1000);
+    // (few, large batches: 1000 messages, 2 s deadline, 1 MiB)
+    assert_eq!(config.replicator.batch_size, 1000);
+    assert_eq!(config.replicator.batch_timeout_ms, 2000);
+    assert_eq!(config.replicator.max_batch_bytes, 1024 * 1024);
 
     // No MQTT section
     assert!(config.mqtt.is_none());

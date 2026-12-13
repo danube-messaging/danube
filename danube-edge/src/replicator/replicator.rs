@@ -14,23 +14,27 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
+use crate::replicator::batch::BatchLimits;
 use crate::replicator::checkpoint::CheckpointStore;
 use crate::replicator::cluster_client::EdgeCloudClient;
 use crate::replicator::topic_replicator::TopicReplicator;
 
-/// Configuration for the edge replicator.
+/// Configuration for the edge replicator (see `replicator::batch`).
 pub struct EdgeReplicatorConfig {
-    /// Number of messages per batch before sending to cloud.
+    /// Most messages per batch.
     pub batch_size: usize,
-    /// Maximum time to wait before sending a partial batch.
+    /// Longest wait of a batch's oldest message before it is sent.
     pub batch_timeout: Duration,
+    /// Approximate maximum batch size in bytes.
+    pub max_batch_bytes: usize,
 }
 
 impl Default for EdgeReplicatorConfig {
     fn default() -> Self {
         Self {
-            batch_size: 100,
-            batch_timeout: Duration::from_millis(1000),
+            batch_size: 1000,
+            batch_timeout: Duration::from_millis(2000),
+            max_batch_bytes: 1024 * 1024,
         }
     }
 }
@@ -107,19 +111,14 @@ impl EdgeReplicator {
         let topic = topic_name.to_string();
         let client = self.cloud_client.clone();
         let checkpoint = self.checkpoint.clone();
-        let batch_size = self.config.batch_size;
-        let batch_timeout = self.config.batch_timeout;
+        let limits = BatchLimits {
+            max_messages: self.config.batch_size,
+            max_bytes: self.config.max_batch_bytes,
+            max_wait: self.config.batch_timeout,
+        };
 
         let handle = tokio::spawn(async move {
-            TopicReplicator::run(
-                topic,
-                storage,
-                client,
-                checkpoint,
-                batch_size,
-                batch_timeout,
-            )
-            .await;
+            TopicReplicator::run(topic, storage, client, checkpoint, limits).await;
         });
 
         tasks.insert(topic_name.to_string(), handle);
