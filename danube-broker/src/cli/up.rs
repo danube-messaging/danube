@@ -412,14 +412,14 @@ pub(crate) struct EdgeArgs {
     /// Free space to keep on the WAL disk, as a percentage or a size (5%,
     /// 2GiB, 500MB). Below it, MQTT messages are refused (QoS 1 gets no
     /// PUBACK, QoS 0 is dropped); unreplicated data is never deleted
+    /// [default: 5%, or mqtt.min_free_disk of --recovery-config]
     #[arg(
         long,
         value_name = "SIZE",
-        default_value = "5%",
         env = "DANUBE_EDGE_MIN_FREE_DISK",
         help_heading = "Edge"
     )]
-    pub(crate) min_free_disk: danube_edge::disk::DiskReserve,
+    pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
 
     /// Raft transport port of the local metadata log
     #[arg(
@@ -479,7 +479,8 @@ pub(crate) struct UpOptions {
     pub(crate) cloud_endpoint: Option<String>,
     pub(crate) mqtt_addr: Option<String>,
     pub(crate) mqtt_durability: MqttDurability,
-    pub(crate) min_free_disk: danube_edge::disk::DiskReserve,
+    /// `None`: keep the config's value (default 5%).
+    pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
     pub(crate) auth: Option<AuthMode>,
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
@@ -521,7 +522,7 @@ impl UpOptions {
             cloud_endpoint: None,
             mqtt_addr: None,
             mqtt_durability: MqttDurability::default(),
-            min_free_disk: Default::default(),
+            min_free_disk: None,
             auth: security.auth,
             tls_cert: security.tls_cert,
             tls_key: security.tls_key,
@@ -782,7 +783,10 @@ pub(crate) fn render_summary(
         line(
             &mut out,
             "min free disk",
-            &format!("{} (refuse MQTT below it)", opts.min_free_disk),
+            &match opts.min_free_disk {
+                Some(r) => format!("{r} (refuse MQTT below it)"),
+                None => "5% (refuse MQTT below it; a --recovery-config value wins)".to_string(),
+            },
         );
     }
     if let Some(rc) = &opts.recovery_config {
@@ -967,12 +971,12 @@ mod tests {
         let o = up(&[&base[..], &["2GiB"]].concat()).unwrap();
         assert_eq!(
             o.min_free_disk,
-            danube_edge::disk::DiskReserve::Bytes(2 << 30)
+            Some(danube_edge::disk::DiskReserve::Bytes(2 << 30))
         );
         let o = up(&[&base[..], &["10%"]].concat()).unwrap();
         assert_eq!(
             o.min_free_disk,
-            danube_edge::disk::DiskReserve::Percent(10.0)
+            Some(danube_edge::disk::DiskReserve::Percent(10.0))
         );
         assert!(up(&[&base[..], &["lots"]].concat()).is_err());
     }
@@ -993,8 +997,8 @@ mod tests {
         .unwrap();
         assert_eq!(o.mqtt_durability, MqttDurability::OsCache);
         assert_eq!(
-            o.min_free_disk,
-            danube_edge::disk::DiskReserve::Percent(5.0)
+            o.min_free_disk, None,
+            "unset: the config's value (default 5%) stays"
         );
         assert!(up(&[
             "edge",

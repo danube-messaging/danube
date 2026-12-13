@@ -141,7 +141,11 @@ async fn heartbeat_schema_update_keeps_topic_ready() {
 
     // Heartbeat: schema updated (new version, new fingerprint)
     readiness
-        .update_schema("/edge1/telemetry", make_schema("events", 2, "fp-v2"))
+        .mark_schema_resolved(
+            "/edge1/telemetry",
+            Some(make_schema("events", 2, "fp-v2")),
+            false,
+        )
         .await;
 
     // Topic should still be ready with updated schema
@@ -174,7 +178,11 @@ async fn fingerprint_tracks_schema_changes() {
 
     // Update schema → fingerprint changes
     readiness
-        .update_schema("/edge1/t", make_schema("events", 2, "fingerprint-bbb"))
+        .mark_schema_resolved(
+            "/edge1/t",
+            Some(make_schema("events", 2, "fingerprint-bbb")),
+            false,
+        )
         .await;
     assert_eq!(
         readiness.get_fingerprint("/edge1/t").await,
@@ -223,7 +231,11 @@ async fn full_bootstrap_to_heartbeat_lifecycle() {
 
     // Heartbeat 2: schema updated for telemetry
     readiness
-        .update_schema("/edge1/telemetry", make_schema("events", 2, "fp2"))
+        .mark_schema_resolved(
+            "/edge1/telemetry",
+            Some(make_schema("events", 2, "fp2")),
+            false,
+        )
         .await;
     assert!(readiness.is_ready("/edge1/telemetry").await);
     assert!(readiness.is_ready("/edge1/raw").await);
@@ -388,7 +400,9 @@ async fn enforce_validator_recompiles_on_schema_update() {
         fingerprint: "fp-v2".into(),
         schema_definition: new_schema_def.as_bytes().to_vec(),
     };
-    readiness.update_schema("/edge1/t", new_schema).await;
+    readiness
+        .mark_schema_resolved("/edge1/t", Some(new_schema), true)
+        .await;
 
     // Now payload with "name" should pass
     assert!(readiness

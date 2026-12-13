@@ -262,11 +262,19 @@ pub async fn run_session(
     let mut framed = Framed::new(socket, MqttCodec::with_max_packet_size(max_payload_size));
 
     // ---- Step 1: CONNECT handshake (bounded wait) ----
-    let first = match tokio::time::timeout(CONNECT_TIMEOUT, framed.next()).await {
-        Ok(first) => first,
-        Err(_) => {
-            debug!(peer = %peer, timeout_secs = CONNECT_TIMEOUT.as_secs(), "no CONNECT in time, closing");
-            metrics::message_dropped(metrics::SESSION, "connect_timeout");
+    // Also ends on shutdown: the listener waits for every session, and a
+    // socket that never sends CONNECT must not hold up SIGTERM.
+    let first = tokio::select! {
+        first = tokio::time::timeout(CONNECT_TIMEOUT, framed.next()) => match first {
+            Ok(first) => first,
+            Err(_) => {
+                debug!(peer = %peer, timeout_secs = CONNECT_TIMEOUT.as_secs(), "no CONNECT in time, closing");
+                metrics::message_dropped(metrics::SESSION, "connect_timeout");
+                return;
+            }
+        },
+        _ = shutdown_signal(&mut shutdown) => {
+            debug!(peer = %peer, "shutting down before CONNECT, closing");
             return;
         }
     };

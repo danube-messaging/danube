@@ -9,7 +9,7 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 - `src/mqtt/` (`server.rs`, `session.rs`, `bridge.rs`, `ingester.rs`): MQTT protocol handling and the bridge to Danube messages (attributes `mqtt.topic`, `edge.node_id`, `mqtt.*` for v5 properties).
 - `src/replicator/`: streams local WAL data to the cloud cluster with checkpoints (`/edge/checkpoints/...`).
 - `src/readiness.rs`: topic readiness. PUBACK is held back until a topic is provisioned.
-- `src/registration.rs`: registration retry (heartbeat loop) and the local readiness cache that makes an offline reboot work. Keep the edge usable without the cloud: never make MQTT ingest wait for a cloud call.
+- `src/registration.rs`: registration retry (heartbeat loop) and the local readiness cache that makes an offline reboot work. Registration counts as done only when no topic was rejected (`RegisterEdgeResult::failed_topics`): heartbeats never revisit a rejected topic. A heartbeat `SchemaUpdated` resolves the topic (`mark_schema_resolved`), also when it had no schema before. Keep the edge usable without the cloud: never make MQTT ingest wait for a cloud call.
 
 ## Invariants
 

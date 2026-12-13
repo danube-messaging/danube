@@ -296,7 +296,15 @@ impl EdgeService {
                         .store(response.config_version, Ordering::Relaxed);
                     // Phase 4: Process registration results
                     self.registrar.apply_registration(&response).await;
-                    true
+                    let failed = response.failed_topics();
+                    if !failed.is_empty() {
+                        warn!(
+                            failed = ?failed,
+                            "the cluster rejected some topics (does namespace '{}' exist?); retrying registration in the background",
+                            edge_name
+                        );
+                    }
+                    failed.is_empty()
                 }
                 Err(e) => {
                     warn!(
@@ -431,9 +439,22 @@ impl EdgeService {
                     Ok(response) => {
                         config_version.store(response.config_version, Ordering::Relaxed);
                         registrar.apply_registration(&response).await;
-                        registered = true;
-                        backoff = FIRST_RETRY;
-                        info!(edge_name = %edge_name, "registered with the cloud, replication can start");
+                        let failed = response.failed_topics();
+                        if failed.is_empty() {
+                            registered = true;
+                            backoff = FIRST_RETRY;
+                            info!(edge_name = %edge_name, "registered with the cloud, replication can start");
+                        } else {
+                            // Keep retrying: heartbeats never revisit a topic
+                            // the cluster rejected.
+                            backoff = (backoff * 2).min(interval);
+                            warn!(
+                                failed = ?failed,
+                                retry_in_ms = backoff.as_millis() as u64,
+                                "the cluster rejected some topics (does namespace '{}' exist?), retrying registration",
+                                edge_name
+                            );
+                        }
                     }
                     Err(e) => {
                         backoff = (backoff * 2).min(interval);
@@ -553,6 +574,19 @@ pub struct ResolvedSchemaInfo {
 pub struct RegisterEdgeResult {
     pub config_version: u64,
     pub topics: Vec<TopicRegistrationInfo>,
+}
+
+impl RegisterEdgeResult {
+    /// Topics the cluster could not register (for example its namespace did
+    /// not exist yet). Heartbeats never retry them, so the edge keeps calling
+    /// `RegisterEdge` until this is empty.
+    pub fn failed_topics(&self) -> Vec<&str> {
+        self.topics
+            .iter()
+            .filter(|t| !t.error.is_empty())
+            .map(|t| t.topic_name.as_str())
+            .collect()
+    }
 }
 
 /// Per-topic result from RegisterEdge.

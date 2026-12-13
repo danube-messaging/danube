@@ -618,9 +618,7 @@ async fn run_node(args: UpOptions) -> Result<()> {
             .expect("edge_config required in edge mode");
 
         let mut inline = edge_config.inline.clone();
-        if let Some(mqtt) = inline.mqtt.as_mut() {
-            mqtt.min_free_disk = args.min_free_disk;
-        }
+        ServiceConfiguration::override_min_free_disk(&mut inline, args.min_free_disk);
         let wal_dir = service_config
             .storage
             .local_wal_root()

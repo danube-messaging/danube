@@ -197,7 +197,11 @@ impl Registrar {
             match change.change_type {
                 EdgeChangeType::SchemaUpdated => {
                     if let Some(schema) = change.schema.as_ref().map(cached) {
-                        self.readiness.update_schema(name, schema.clone()).await;
+                        // Also resolves a topic whose schema was missing at
+                        // registration or removed since: it becomes ready.
+                        self.readiness
+                            .mark_schema_resolved(name, Some(schema.clone()), self.enforce(name))
+                            .await;
                         self.cache.save(name, Some(schema)).await;
                     }
                 }

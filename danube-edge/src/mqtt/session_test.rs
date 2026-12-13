@@ -636,3 +636,23 @@ async fn full_disk_withholds_puback_and_drops_qos0() {
     assert_eq!(read_packet(&mut c).await, Some(puback(1)));
     assert_eq!(storage.appended_count(), 1);
 }
+
+#[tokio::test]
+async fn shutdown_closes_a_socket_that_never_sent_connect() {
+    let mut server = serve(Arc::new(MockStorage::default()), None, 1 << 20).await;
+    let mut idle = TcpStream::connect(server.addr).await.unwrap();
+    let session = server.sessions.recv().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let start = std::time::Instant::now();
+    server.shutdown.send(true).unwrap();
+    session.await.unwrap();
+    // CONNECT_TIMEOUT is 300 ms in test builds (10 s in release, as long as
+    // the whole SIGTERM drain limit).
+    assert!(
+        start.elapsed() < Duration::from_millis(150),
+        "session ended only after {:?}",
+        start.elapsed()
+    );
+    assert!(closed(&mut idle).await);
+}

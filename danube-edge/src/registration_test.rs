@@ -202,3 +202,48 @@ async fn heartbeat_changes_update_the_cache() {
     offline.hydrate_offline().await;
     assert!(!readiness.is_ready(SCHEMA_TOPIC).await);
 }
+
+#[tokio::test]
+async fn schema_registered_after_boot_makes_the_topic_ready() {
+    let store = store().await;
+    let (readiness, registrar) = boot(&store).await;
+    let mut missing = accepted(SCHEMA_TOPIC, None);
+    missing.schema_resolved = false; // subject not in the registry yet
+    registrar.apply_registration(&result(vec![missing])).await;
+    assert!(!readiness.is_ready(SCHEMA_TOPIC).await);
+
+    registrar
+        .apply_heartbeat_changes(&[HeartbeatChange {
+            topic_name: SCHEMA_TOPIC.into(),
+            change_type: EdgeChangeType::SchemaUpdated,
+            schema: Some(schema(1)),
+        }])
+        .await;
+    assert!(
+        readiness.is_ready(SCHEMA_TOPIC).await,
+        "ready without a restart"
+    );
+    assert!(
+        readiness
+            .validate_payload(SCHEMA_TOPIC, br#"{"humidity": 3}"#)
+            .await
+            .is_err(),
+        "the enforce policy applies to the new schema"
+    );
+
+    // Offline reboot keeps it ready (the schema was cached).
+    let (readiness, registrar) = boot(&store).await;
+    registrar.hydrate_offline().await;
+    assert!(readiness.is_ready(SCHEMA_TOPIC).await);
+}
+
+#[test]
+fn failed_topics_lists_rejected_topics() {
+    let mut rejected = accepted(SCHEMA_TOPIC, None);
+    rejected.error = "failed to create topic: namespace not found".into();
+    let r = result(vec![rejected, accepted(RAW_TOPIC, None)]);
+    assert_eq!(r.failed_topics(), [SCHEMA_TOPIC]);
+    assert!(result(vec![accepted(RAW_TOPIC, None)])
+        .failed_topics()
+        .is_empty());
+}

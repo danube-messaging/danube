@@ -12,7 +12,7 @@
 //! replicated topic must be one its edge registered. Without auth the caller
 //! is anonymous and always allowed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -366,41 +366,33 @@ impl EdgeReplicatorService for EdgeReplicatorServiceImpl {
             "heartbeat version mismatch, computing changes"
         );
 
-        let mut changes = Vec::new();
+        // Resolve each subject once, then diff against what the edge was told.
+        let mut resolved = HashMap::new();
+        for subject in edge_state
+            .topics
+            .values()
+            .filter_map(|t| t.schema_subject.clone())
+        {
+            if !resolved.contains_key(&subject) {
+                let schema = self.resolve_schema(&subject).await;
+                resolved.insert(subject, schema);
+            }
+        }
+        let changes = schema_changes(&edge_state.topics, &resolved);
 
-        for (topic_name, topic_state) in &edge_state.topics {
-            if let Some(ref subject) = topic_state.schema_subject {
-                match self.resolve_schema(subject).await {
-                    Some(new_schema) => {
-                        // Check if fingerprint changed
-                        let old_fingerprint = topic_state.schema_fingerprint.as_deref();
-                        if old_fingerprint != Some(&new_schema.fingerprint) {
-                            changes.push(EdgeChange {
-                                topic_name: topic_name.clone(),
-                                change_type: EdgeChangeType::SchemaUpdated as i32,
-                                schema: Some(new_schema),
-                                detail: format!(
-                                    "schema '{}' updated (fingerprint changed)",
-                                    subject
-                                ),
-                            });
-                        }
-                    }
-                    None => {
-                        // Schema subject no longer exists on cluster
-                        if topic_state.schema_id.is_some() {
-                            changes.push(EdgeChange {
-                                topic_name: topic_name.clone(),
-                                change_type: EdgeChangeType::SchemaRemoved as i32,
-                                schema: None,
-                                detail: format!(
-                                    "schema subject '{}' no longer exists on cluster",
-                                    subject
-                                ),
-                            });
-                        }
-                    }
-                }
+        // Remember what the edge was told, so the next diff is against it: a
+        // schema removed and later re-created with the same content (same
+        // fingerprint) is then sent again, and a sent change is not repeated.
+        if !changes.is_empty() {
+            if let Err(e) = self
+                .edge_registry
+                .update_edge_state(edge_name, |state| {
+                    record_told(state, &changes);
+                    true
+                })
+                .await
+            {
+                warn!(edge_name = %edge_name, error = %e, "failed to record heartbeat changes");
             }
         }
 
@@ -630,3 +622,59 @@ mod tests {
         }
     }
 }
+
+/// Schema changes to send an edge: per topic with a subject, the cluster's
+/// current schema (`resolved`, by subject) against the one the edge was last
+/// told (`topics`, from registration or [`record_told`]).
+pub(crate) fn schema_changes(
+    topics: &HashMap<String, EdgeTopicState>,
+    resolved: &HashMap<String, Option<ResolvedSchema>>,
+) -> Vec<EdgeChange> {
+    let mut changes = Vec::new();
+    for (topic_name, topic_state) in topics {
+        let Some(subject) = topic_state.schema_subject.as_ref() else {
+            continue;
+        };
+        match resolved.get(subject).cloned().flatten() {
+            Some(new_schema) => {
+                if topic_state.schema_fingerprint.as_deref() != Some(&new_schema.fingerprint) {
+                    changes.push(EdgeChange {
+                        topic_name: topic_name.clone(),
+                        change_type: EdgeChangeType::SchemaUpdated as i32,
+                        schema: Some(new_schema),
+                        detail: format!("schema '{}' updated (fingerprint changed)", subject),
+                    });
+                }
+            }
+            None => {
+                // Subject gone; tell the edge once, if it had a schema.
+                if topic_state.schema_id.is_some() {
+                    changes.push(EdgeChange {
+                        topic_name: topic_name.clone(),
+                        change_type: EdgeChangeType::SchemaRemoved as i32,
+                        schema: None,
+                        detail: format!("schema subject '{}' no longer exists on cluster", subject),
+                    });
+                }
+            }
+        }
+    }
+    changes
+}
+
+/// Store in the edge's state what `changes` told it.
+pub(crate) fn record_told(state: &mut EdgeState, changes: &[EdgeChange]) {
+    for change in changes {
+        let Some(topic) = state.topics.get_mut(&change.topic_name) else {
+            continue;
+        };
+        let schema = change.schema.as_ref();
+        topic.schema_id = schema.map(|s| s.schema_id);
+        topic.schema_version = schema.map(|s| s.schema_version);
+        topic.schema_fingerprint = schema.map(|s| s.fingerprint.clone());
+    }
+}
+
+#[cfg(test)]
+#[path = "service_test.rs"]
+mod schema_diff_tests;

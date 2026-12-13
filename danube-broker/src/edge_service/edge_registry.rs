@@ -85,6 +85,41 @@ impl<S: MetadataStore> EdgeRegistry<S> {
         }
     }
 
+    /// Read-modify-write of an edge's state with compare-and-swap, so
+    /// concurrent writers (heartbeat timestamp, schema bumps from any broker,
+    /// heartbeat change tracking) never lose each other's update. `f` returns
+    /// `false` to skip the write. Returns the stored state, `None` if the edge
+    /// is not registered.
+    pub(crate) async fn update_edge_state(
+        &self,
+        edge_name: &str,
+        mut f: impl FnMut(&mut EdgeState) -> bool,
+    ) -> Result<Option<EdgeState>> {
+        let key = Self::edge_key(edge_name);
+        for _ in 0..16 {
+            let Some(current) = self.store.get(&key, MetaOptions::None).await? else {
+                return Ok(None);
+            };
+            let mut state: EdgeState = serde_json::from_value(current.clone())
+                .map_err(|e| anyhow!("failed to deserialize edge state: {}", e))?;
+            if !f(&mut state) {
+                return Ok(Some(state));
+            }
+            let new_value = serde_json::to_value(&state)
+                .map_err(|e| anyhow!("failed to serialize edge state: {}", e))?;
+            if self
+                .store
+                .compare_and_swap(&key, Some(current), new_value)
+                .await?
+            {
+                return Ok(Some(state));
+            }
+        }
+        Err(anyhow!(
+            "edge state of '{edge_name}' kept changing, update not applied"
+        ))
+    }
+
     /// Bump `config_version` for all edges that use a given schema subject.
     ///
     /// Called by schema registry post-hooks when a schema is updated or deleted.
@@ -97,16 +132,22 @@ impl<S: MetadataStore> EdgeRegistry<S> {
         let mut bumped = Vec::new();
 
         for edge_name in edge_names {
-            if let Some(mut state) = self.load_edge_state(&edge_name).await? {
-                let uses_subject = state.topics.values().any(|t| {
-                    t.schema_subject
-                        .as_deref()
-                        .map_or(false, |s| s == schema_subject)
-                });
-
-                if uses_subject {
-                    state.config_version += 1;
-                    self.store_edge_state(&edge_name, &state).await?;
+            let mut bumped_here = false;
+            let updated = self
+                .update_edge_state(&edge_name, |state| {
+                    bumped_here = state.topics.values().any(|t| {
+                        t.schema_subject
+                            .as_deref()
+                            .map_or(false, |s| s == schema_subject)
+                    });
+                    if bumped_here {
+                        state.config_version += 1;
+                    }
+                    bumped_here
+                })
+                .await?;
+            if let Some(state) = updated {
+                if bumped_here {
                     info!(
                         edge_name = %edge_name,
                         schema_subject = %schema_subject,
@@ -123,10 +164,11 @@ impl<S: MetadataStore> EdgeRegistry<S> {
 
     /// Update the last_heartbeat timestamp for an edge.
     pub(crate) async fn touch_heartbeat(&self, edge_name: &str) -> Result<()> {
-        if let Some(mut state) = self.load_edge_state(edge_name).await? {
+        self.update_edge_state(edge_name, |state| {
             state.last_heartbeat = now_secs();
-            self.store_edge_state(edge_name, &state).await?;
-        }
+            true
+        })
+        .await?;
         Ok(())
     }
 

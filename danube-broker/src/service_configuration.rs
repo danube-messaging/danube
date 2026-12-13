@@ -256,6 +256,17 @@ impl ServiceConfiguration {
         })
     }
 
+    /// `--min-free-disk` wins when given; otherwise the config's value stays
+    /// (a `--recovery-config` `mqtt.min_free_disk`, or the 5% default).
+    pub(crate) fn override_min_free_disk(
+        edge: &mut danube_edge::config::EdgeConfig,
+        flag: Option<danube_edge::disk::DiskReserve>,
+    ) {
+        if let (Some(mqtt), Some(reserve)) = (edge.mqtt.as_mut(), flag) {
+            mqtt.min_free_disk = reserve;
+        }
+    }
+
     /// Apply a local break-glass `--recovery-config` JSON or YAML file.
     pub(crate) fn apply_recovery_config(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path)
@@ -414,6 +425,52 @@ mod tests {
             config.auth.super_admins,
             vec!["break-glass-admin".to_string()]
         );
+    }
+
+    #[test]
+    fn min_free_disk_from_recovery_config_survives_an_unset_flag() {
+        use danube_edge::disk::DiskReserve;
+        let mut config = ServiceConfiguration::edge_zero_yaml(
+            Path::new("/tmp/danube-edge"),
+            Some("e1".to_string()),
+            "http://cloud:6650".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        let rec_path =
+            std::env::temp_dir().join(format!("danube_recovery_disk_{}.yaml", std::process::id()));
+        std::fs::write(
+            &rec_path,
+            "edge:\n  edge:\n    edge_name: e1\n    cluster_url: http://cloud:6650\n  mqtt:\n    topic_mappings: []\n    min_free_disk: 2GiB\n",
+        )
+        .unwrap();
+        config
+            .apply_recovery_config(&rec_path)
+            .expect("apply recovery config");
+        let _ = std::fs::remove_file(&rec_path);
+        let edge = &config.edge_config.as_ref().unwrap().inline;
+        let reserve = |e: &danube_edge::config::EdgeConfig| e.mqtt.as_ref().unwrap().min_free_disk;
+        assert_eq!(
+            reserve(edge),
+            DiskReserve::Bytes(2 << 30),
+            "parsed from YAML"
+        );
+
+        let mut unset = edge.clone();
+        ServiceConfiguration::override_min_free_disk(&mut unset, None);
+        assert_eq!(
+            reserve(&unset),
+            DiskReserve::Bytes(2 << 30),
+            "no flag: YAML value kept"
+        );
+
+        let mut flagged = edge.clone();
+        ServiceConfiguration::override_min_free_disk(
+            &mut flagged,
+            Some(DiskReserve::Percent(10.0)),
+        );
+        assert_eq!(reserve(&flagged), DiskReserve::Percent(10.0), "flag wins");
     }
 
     #[test]
