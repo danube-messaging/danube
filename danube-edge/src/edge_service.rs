@@ -86,6 +86,7 @@ impl EdgeService {
         let replicator_config = EdgeReplicatorConfig {
             batch_size: config.replicator.batch_size,
             batch_timeout: config.replicator.batch_timeout(),
+            max_batch_bytes: config.replicator.max_batch_bytes,
         };
 
         let checkpoint = Arc::new(CheckpointStore::new(metadata_store));

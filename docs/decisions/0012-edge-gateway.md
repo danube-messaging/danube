@@ -13,6 +13,7 @@
 - **QoS 1 PUBACK means synced to the edge disk.** A session sends PUBACK only after the message's WAL batch is written and synced: `fdatasync` by default (`--mqtt-durability fsync`), or the OS page cache with `--mqtt-durability os-cache` (survives a crash, not a power loss). The edge holds the only copy until it is replicated, and edge machines lose power. A failed write sends no PUBACK, so the device retries. PUBACKs keep PUBLISH order
 - writes use natural batching: the first message wakes one flusher, and messages that arrive during a write and its sync form the next batch. Low load gets about one sync per PUBACK, high load gets large batches, and there is no timer to tune
 - on SIGTERM the gateway stops reading, writes what is buffered and sends those PUBACKs before local storage closes
+- **Edges batch for the cluster's sake.** A cluster may serve hundreds of edges, and data in the cloud may be seconds old, so the replicator sends few, large batches: at most 1000 messages or about 1 MiB, and at the latest when the oldest message of the batch has waited 2 s (a deadline, not an idle timer). The fast path (device to edge disk, PUBACK) and the cloud path are separate: making PUBACK faster never adds work for the cluster
 
 ## Boundaries
 

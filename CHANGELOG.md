@@ -18,6 +18,7 @@
   ```
 * Writes start as soon as a message arrives and batch up under load, so `PUBACK` latency stays low (about 1.5 ms per message one at a time in local tests), instead of waiting for a batch timer. `mqtt.ingestion.batch_timeout_ms` is now only a fallback.
 * On SIGTERM the edge writes buffered MQTT messages and sends their `PUBACK`s before it exits. Before, nothing triggered that flush.
+* **Edges send fewer, larger batches to the cluster**, so one cluster can serve many edges. A batch now goes out at 1000 messages, about 1 MiB, or 2 s after its oldest message, whichever comes first (was 100 messages, or 1 s without a new message). 20,000 MQTT messages now reach the cluster in 20 batches instead of 200, and a slow, steady stream no longer waits for a full batch: it arrives within about 2 s. Tune with `replicator.batch_size`, `replicator.batch_timeout_ms` and the new `replicator.max_batch_bytes`.
 
 <!-- v0.20.0 START -->
 ## v0.20.0 - 2026-12-12
