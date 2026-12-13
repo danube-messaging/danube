@@ -20,7 +20,7 @@ use tokio::sync::RwLock;
 use tracing::{info, warn};
 
 /// Cached schema information resolved from the cluster registry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CachedSchema {
     /// Schema subject name (e.g. `"telemetry-events"`).
     pub subject: String,
@@ -173,6 +173,14 @@ impl TopicReadiness {
         let mut topics = self.topics.write().await;
         if let Some(state) = topics.get_mut(topic_name) {
             state.cluster_registered = true;
+        }
+    }
+
+    /// The cluster rejected the topic: not ready until a registration accepts it.
+    pub async fn mark_cluster_unregistered(&self, topic_name: &str) {
+        let mut topics = self.topics.write().await;
+        if let Some(state) = topics.get_mut(topic_name) {
+            state.cluster_registered = false;
         }
     }
 

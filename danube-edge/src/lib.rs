@@ -5,6 +5,7 @@
 //! - **`config`** — Unified configuration (edge identity, replicator, MQTT)
 //! - **`edge_service`** — Orchestrator that owns replicator + MQTT gateway
 //! - **`readiness`** — Per-topic readiness tracking (local, cluster, schema)
+//! - **`registration`**: registration retry and the local readiness cache (offline boot)
 //! - **`replicator`** — Background WAL tailing, batching, and cloud replication
 //! - **`mqtt`** — MQTT device ingestion (TCP server, session, topic mapping, batched WAL writes)
 
@@ -12,4 +13,5 @@ pub mod config;
 pub mod edge_service;
 pub mod mqtt;
 pub mod readiness;
+pub mod registration;
 pub mod replicator;
