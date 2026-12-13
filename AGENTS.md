@@ -46,6 +46,17 @@ When asked to prepare or cut a release, follow [`docs/releasing.md`](docs/releas
 
 Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/testing.md`](docs/testing.md) that match your change: how to start the brokers, which suites to run and how to clean up. Tier 1 is required for every code change. Tier 2 is required for changes to broker, client, storage, schema, Raft or core. Report the commands you ran and their results. If a tier fails or you could not run it, say so instead of committing as if it passed.
 
+## Readability (it counts, also for code written by an agent)
+
+Check the files you change, and refactor them as part of the change when you see one of these signs:
+
+- **A file over about 1,000 lines** (for example `danube-broker/src/cli/up.rs`, `admin/topics_admin.rs`, `danube_service.rs`). Split it by responsibility into a module directory (`up.rs` -> `up/mod.rs`, `up/args.rs`, `up/summary.rs`), and move inline tests to a `*_test.rs` file (`#[path = "..._test.rs"] mod tests;`, as in `danube-edge`). Put new code for a new concern in a new file instead of growing a large one.
+- **A function over about 80 lines, or nested more than three levels** (for example `run_session` in `danube-edge/src/mqtt/session.rs` before its split). Extract steps into named functions, one job each, so the top-level function reads as the outline of what happens.
+- **Repeated blocks** that differ in one value: a helper or a table.
+- **A comment explaining what a block does**: often the block wants to be a function with that name.
+
+Keep a refactor in its own commit, behavior unchanged and tests green, before the commit that changes behavior. Do not refactor files you are not otherwise touching in the same PR: list them for a later PR instead.
+
 ## Invariants (do not break)
 
 1. **Message payloads never go through Raft.** Raft holds metadata only, and per-message work must never write to it. Per-subscription progress is debounced (about 5s). See [0001](docs/decisions/0001-raft-for-metadata-only.md).
