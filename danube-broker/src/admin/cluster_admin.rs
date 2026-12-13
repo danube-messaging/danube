@@ -1541,7 +1541,7 @@ pub(crate) fn redact_object_store_options(options: &mut std::collections::HashMa
 /// object store credentials and passwords embedded in Valkey endpoint URLs.
 pub(crate) fn redact_recovery_secrets(recovery: &mut RecoveryConfig) {
     if let Some(jwt) = recovery.auth.as_mut().and_then(|a| a.jwt.as_mut()) {
-        jwt.secret_key = REDACTED.to_string();
+        jwt.secret_key = REDACTED.into();
     }
 
     let Some(storage) = recovery.storage.as_mut() else {

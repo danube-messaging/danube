@@ -65,7 +65,7 @@ pub struct EdgeCloudClient {
     /// cluster broker since these operate on Raft (not topic-specific).
     cloud_url: String,
     edge_name: String,
-    token: String,
+    token: danube_core::secret::Secret,
     /// Topics that have been successfully registered on the cloud cluster.
     registered_topics: Mutex<HashSet<String>>,
     /// Cache: topic_name → ready gRPC client for the broker that owns this topic.
@@ -122,7 +122,7 @@ impl EdgeCloudClient {
             client,
             cloud_url: cloud_url.to_string(),
             edge_name: edge_name.to_string(),
-            token: token.to_string(),
+            token: token.into(),
             registered_topics: Mutex::new(HashSet::new()),
             topic_clients: Mutex::new(HashMap::new()),
         })
@@ -437,7 +437,7 @@ impl EdgeCloudClient {
     /// Attach the JWT bearer token to a gRPC request.
     fn authenticate<T>(&self, request: &mut Request<T>) {
         if !self.token.is_empty() {
-            let bearer = format!("Bearer {}", self.token);
+            let bearer = format!("Bearer {}", self.token.expose());
             if let Ok(value) = bearer.parse::<MetadataValue<_>>() {
                 request.metadata_mut().insert("authorization", value);
             }

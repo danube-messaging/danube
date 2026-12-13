@@ -36,7 +36,7 @@ pub struct EdgeIdentity {
 
     /// Authentication token (can be overridden via `--cloud-token` CLI arg).
     #[serde(default)]
-    pub token: String,
+    pub token: danube_core::secret::Secret,
 
     /// How often (ms) the edge sends a heartbeat to the cluster.
     /// Default: 30000 (30 seconds).
@@ -234,7 +234,7 @@ pub struct MqttAuth {
     /// its own, never the cluster's: an edge holding the cluster secret
     /// could create cluster tokens.
     #[serde(default)]
-    pub jwt_secret: Option<String>,
+    pub jwt_secret: Option<danube_core::secret::Secret>,
     /// MQTT topic filter a device may publish to, `{id}` being its identity
     /// (JWT subject or certificate CN), e.g. `devices/{id}/#`. `None`: any
     /// mapped topic.
@@ -246,6 +246,11 @@ impl MqttAuth {
     /// Settings that cannot work together. TLS presence is passed in since
     /// it lives next to this section.
     pub fn validate(&self, tls: Option<&MqttTls>) -> anyhow::Result<()> {
+        if let Some(filter) = &self.allowed_topics {
+            validate_topic_filter(filter).map_err(|why| {
+                anyhow::anyhow!("invalid --mqtt-allowed-topics '{filter}': {why}")
+            })?;
+        }
         match self.mode {
             MqttAuthMode::Jwt if self.jwt_secret.as_deref().unwrap_or("").is_empty() => {
                 anyhow::bail!("--mqtt-auth jwt needs --mqtt-jwt-secret")
@@ -266,6 +271,37 @@ impl MqttAuth {
             _ => Ok(()),
         }
     }
+}
+
+/// MQTT filter syntax of `--mqtt-allowed-topics`, checked at boot: a rule
+/// that does not mean what it says (`devices/#/temp` would allow all of
+/// `devices/`) must not start. `{id}` counts as literal text.
+pub fn validate_topic_filter(filter: &str) -> Result<(), String> {
+    let bad = |why: &str| why.to_string();
+    if filter.is_empty() {
+        return Err(bad("empty"));
+    }
+    let levels: Vec<String> = filter
+        .replace("{id}", "x")
+        .split('/')
+        .map(str::to_string)
+        .collect();
+    let last = levels.len() - 1;
+    for (i, level) in levels.iter().enumerate() {
+        if level.contains('#') && (level != "#" || i != last) {
+            return Err(bad("'#' must be the last level, on its own"));
+        }
+        if level.contains('+') && level != "+" {
+            return Err(bad("'+' must be a whole level"));
+        }
+        if level.contains(['{', '}']) {
+            return Err(bad("only {id} may be used in braces"));
+        }
+        if level.contains('\0') {
+            return Err(bad("NUL character"));
+        }
+    }
+    Ok(())
 }
 
 /// A single MQTT-to-Danube topic mapping rule.
@@ -354,7 +390,7 @@ impl EdgeConfig {
         edge_name: String,
         cluster_url: String,
         mqtt_listener: String,
-        token: String,
+        token: danube_core::secret::Secret,
     ) -> Self {
         let danube_topic = format!("/{}/ingest", edge_name);
         Self {

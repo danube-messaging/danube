@@ -2,6 +2,7 @@ use super::*;
 use bytes::Bytes;
 use danube_core::jwt::{create_token, Claims};
 use mqtt_frame::ProtocolLevel;
+use std::time::Duration;
 
 const SECRET: &str = "device-secret";
 
@@ -145,7 +146,7 @@ fn config_validation() {
     };
     let cfg = |mode, secret: Option<&str>, allowed: Option<&str>| MqttAuth {
         mode,
-        jwt_secret: secret.map(str::to_string),
+        jwt_secret: secret.map(Into::into),
         allowed_topics: allowed.map(str::to_string),
     };
     assert!(cfg(MqttAuthMode::Jwt, None, None).validate(None).is_err());
@@ -164,4 +165,64 @@ fn config_validation() {
     assert!(cfg(MqttAuthMode::None, None, Some("d/#"))
         .validate(None)
         .is_ok());
+}
+
+#[test]
+fn jwt_device_carries_its_token_expiry() {
+    let t = token("press-3", SECRET, 3600);
+    let device = auth(MqttAuthMode::Jwt, None)
+        .authenticate(&connect(Some(&t)), None)
+        .unwrap();
+    let left = device.time_left().unwrap();
+    assert!(left > Duration::from_secs(3500) && left <= Duration::from_secs(3600));
+    assert!(!device.expired());
+
+    // No token, no expiry.
+    let mtls = auth(MqttAuthMode::Mtls, None)
+        .authenticate(&connect(None), Some("press-3"))
+        .unwrap();
+    assert_eq!(mtls.time_left(), None);
+    assert!(!mtls.expired());
+}
+
+#[test]
+fn a_token_inside_the_libraries_clock_skew_leeway_is_refused() {
+    // jsonwebtoken accepts up to 60 s past exp; the session would end at once.
+    let t = token("press-3", SECRET, -10);
+    assert_eq!(
+        auth(MqttAuthMode::Jwt, None).authenticate(&connect(Some(&t)), None),
+        Err(Refusal::BadCredentials)
+    );
+}
+
+#[test]
+fn an_empty_identity_is_refused_with_or_without_id_in_the_rule() {
+    for allowed in [None, Some("sensors/#"), Some("devices/{id}/#")] {
+        let jwt = auth(MqttAuthMode::Jwt, allowed);
+        for sub in ["", " "] {
+            let t = token(sub, SECRET, 3600);
+            assert_eq!(
+                jwt.authenticate(&connect(Some(&t)), None),
+                Err(Refusal::NotAuthorized),
+                "sub {sub:?}, rule {allowed:?}"
+            );
+        }
+        assert_eq!(
+            auth(MqttAuthMode::Mtls, allowed).authenticate(&connect(None), Some("")),
+            Err(Refusal::NotAuthorized),
+            "empty certificate identity, rule {allowed:?}"
+        );
+    }
+}
+
+#[test]
+fn debug_output_redacts_the_jwt_secret() {
+    let config = MqttAuth {
+        mode: MqttAuthMode::Jwt,
+        jwt_secret: Some("device-secret-value".into()),
+        allowed_topics: None,
+    };
+    let out = format!("{config:?} {:?}", DeviceAuth::new(&config));
+    assert!(!out.contains("device-secret-value"), "{out}");
+    assert!(out.contains("<redacted>"));
 }

@@ -864,6 +864,47 @@ mod device_auth {
         assert_eq!(disconnect_reason(&mut first).await, Some(0x8E));
     }
 
+    #[tokio::test]
+    async fn the_session_ends_when_the_token_expires() {
+        let server = serve_auth(Arc::new(MockStorage::default()), jwt_auth(None)).await;
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 2;
+        let claims = Claims {
+            iss: "danube-auth".into(),
+            exp,
+            sub: "short-lived".into(),
+            principal_type: "service_account".into(),
+            principal_name: "short-lived".into(),
+        };
+        let t = create_token(&claims, SECRET).unwrap();
+
+        let mut v5 = TcpStream::connect(server.addr).await.unwrap();
+        assert_eq!(connack_code(&mut v5, "c5", true, Some(&t)).await, 0);
+        let mut v3 = TcpStream::connect(server.addr).await.unwrap();
+        assert_eq!(connack_code(&mut v3, "c3", false, Some(&t)).await, 0);
+
+        // Keep-alive traffic does not extend the session past the token.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let reason = loop {
+            v5.write_all(&[0xC0, 0]).await.unwrap(); // PINGREQ
+            match read_packet(&mut v5).await {
+                Some((PINGRESP, _)) => {}
+                Some((DISCONNECT, body)) => break body.first().copied(),
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "session outlived its token"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        assert_eq!(reason, Some(0x87), "v5 DISCONNECT Not authorized");
+        assert!(closed(&mut v3).await, "v3.1.1 session closed too");
+    }
+
     // ---- TLS ----
 
     fn mqtt_tls(client_ca: bool) -> tokio_rustls::TlsAcceptor {

@@ -61,7 +61,7 @@ pub(crate) struct EdgeConfig {
     /// Inline edge config
     pub(crate) inline: danube_edge::config::EdgeConfig,
     /// Authentication token override (from the `--cloud-token` CLI arg)
-    pub(crate) token_override: Option<String>,
+    pub(crate) token_override: Option<danube_core::secret::Secret>,
 }
 
 /// Local break-glass recovery override configuration (`--recovery-config`).
@@ -191,7 +191,7 @@ impl ServiceConfiguration {
         edge_name: Option<String>,
         cloud_endpoint: String,
         mqtt_addr: Option<String>,
-        token_override: Option<String>,
+        token_override: Option<danube_core::secret::Secret>,
     ) -> Result<Self> {
         let resolved_edge_name = edge_name
             .filter(|n| !n.trim().is_empty())
@@ -213,7 +213,7 @@ impl ServiceConfiguration {
     fn edge_from_loaded(
         base_dir: &Path,
         edge_cfg: danube_edge::config::EdgeConfig,
-        token_override: Option<String>,
+        token_override: Option<danube_core::secret::Secret>,
     ) -> Result<Self> {
         let edge_name = edge_cfg.edge.edge_name.clone();
 
@@ -604,7 +604,7 @@ mod tests {
             Some("edge-custom".to_string()),
             "https://cloud.example:6650".to_string(),
             Some("0.0.0.0:1884".to_string()),
-            Some("tok".to_string()),
+            Some("tok".into()),
         )
         .expect("edge zero-YAML config");
 

@@ -86,7 +86,7 @@ impl EdgeService {
         config: EdgeConfig,
         storage_factory: StorageFactory,
         metadata_store: Arc<dyn MetadataStore>,
-        token_override: Option<String>,
+        token_override: Option<danube_core::secret::Secret>,
         wal_dir: Option<PathBuf>,
     ) -> Result<Self> {
         // Resolve token: CLI override > config file

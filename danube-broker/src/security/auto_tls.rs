@@ -20,7 +20,7 @@ pub(crate) struct ClusterCaRecord {
     pub(crate) ca_cert_pem: String,
     pub(crate) encrypted_ca_key_b64: String,
     pub(crate) nonce_b64: String,
-    pub(crate) jwt_secret_key: String,
+    pub(crate) jwt_secret_key: danube_core::secret::Secret,
     pub(crate) created_at_secs: u64,
 }
 
@@ -399,7 +399,7 @@ pub(crate) fn provision_local_auto_tls(
             key_file: key_path.to_string_lossy().to_string(),
         },
         jwt: JwtConfig {
-            secret_key: jwt_secret,
+            secret_key: jwt_secret.into(),
             issuer,
             expiration_time: 86_400,
         },
@@ -417,7 +417,7 @@ pub(crate) async fn sync_cluster_ca_with_raft(
     data_dir: &Path,
     provisioned: &AutoTlsProvisioned,
     san_hosts: &[String],
-) -> Result<Option<String>> {
+) -> Result<Option<danube_core::secret::Secret>> {
     let secret = load_or_create_cluster_secret(data_dir)?;
     if let Some(existing_val) = store.get(CLUSTER_CA_PATH, MetaOptions::None).await? {
         let record: ClusterCaRecord =

@@ -16,7 +16,7 @@ pub(crate) struct TlsConfig {
 /// Generate tokens with: `danube auth token create --subject my-app --jwt-secret <key>`
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub(crate) struct JwtConfig {
-    pub(crate) secret_key: String,
+    pub(crate) secret_key: danube_core::secret::Secret,
     pub(crate) issuer: String,
     pub(crate) expiration_time: u64,
 }

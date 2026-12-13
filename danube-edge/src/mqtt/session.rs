@@ -174,6 +174,19 @@ async fn send_disconnect(
     }
 }
 
+/// The device's token expired: v5 DISCONNECT `0x87`, then close. The device
+/// reconnects with a new token.
+async fn close_expired(
+    out_tx: &mpsc::Sender<Outgoing>,
+    peer: &std::net::SocketAddr,
+    client_id: &str,
+    protocol: ProtocolLevel,
+) {
+    info!(peer = %peer, client_id = %client_id, "device token expired, closing session");
+    metrics::message_dropped(metrics::SESSION, "token_expired");
+    send_disconnect(out_tx, protocol, reason::NOT_AUTHORIZED).await;
+}
+
 /// A packet for the writer task, sent in queue order.
 enum Outgoing {
     /// Send as is.
@@ -434,6 +447,15 @@ pub async fn run_session<S>(
                 break;
             }
             _ = async {
+                match device.time_left() {
+                    Some(left) => tokio::time::sleep(left).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                close_expired(&out_tx, &peer, &client_id, protocol_level).await;
+                break;
+            }
+            _ = async {
                 match taken_over.as_mut() {
                     Some(rx) => { let _ = rx.wait_for(|t| *t).await; }
                     None => std::future::pending::<()>().await,
@@ -485,6 +507,11 @@ pub async fn run_session<S>(
         };
 
         match packet {
+            // The timer above can lose a race with a packet already read.
+            MqttPacket::Publish(_) if device.expired() => {
+                close_expired(&out_tx, &peer, &client_id, protocol_level).await;
+                break;
+            }
             MqttPacket::Publish(publish) => {
                 let qos = publish.qos;
                 let packet_id = publish.packet_id;

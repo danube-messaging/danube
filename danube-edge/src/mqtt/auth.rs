@@ -11,6 +11,8 @@
 //! which `{id}` is the device identity (`devices/{id}/#`). Without a rule a
 //! device may publish to any mapped topic.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 use mqtt_frame::packet::Connect;
 
 use crate::config::{MqttAuth, MqttAuthMode};
@@ -50,9 +52,24 @@ pub struct Device {
     pub identity: Option<String>,
     /// The topic rule with `{id}` filled in, split into levels.
     allowed: Option<Vec<String>>,
+    /// When the device's token expires (`jwt`); the session ends then.
+    pub expires_at: Option<SystemTime>,
 }
 
 impl Device {
+    /// Whether the token has expired (never without a token).
+    pub fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| SystemTime::now() >= at)
+    }
+
+    /// Time left until the token expires; `None` without a token.
+    pub fn time_left(&self) -> Option<Duration> {
+        self.expires_at.map(|at| {
+            at.duration_since(SystemTime::now())
+                .unwrap_or(Duration::ZERO)
+        })
+    }
+
     /// Whether the device may publish to `topic`.
     pub fn may_publish(&self, topic: &str) -> bool {
         match &self.allowed {
@@ -66,7 +83,7 @@ impl Device {
 #[derive(Debug, Clone)]
 pub struct DeviceAuth {
     mode: MqttAuthMode,
-    jwt_secret: Option<String>,
+    jwt_secret: Option<danube_core::secret::Secret>,
     allowed_topics: Option<String>,
 }
 
@@ -90,6 +107,7 @@ impl DeviceAuth {
         connect: &Connect,
         cert_identity: Option<&str>,
     ) -> Result<Device, Refusal> {
+        let mut expires_at = None;
         let identity = match self.mode {
             MqttAuthMode::None => None,
             MqttAuthMode::Jwt => {
@@ -101,6 +119,13 @@ impl DeviceAuth {
                 let secret = self.jwt_secret.as_deref().ok_or(Refusal::BadCredentials)?;
                 let claims = danube_core::jwt::validate_token(token.trim(), secret)
                     .map_err(|_| Refusal::BadCredentials)?;
+                let expiry = UNIX_EPOCH + Duration::from_secs(claims.exp);
+                // validate_token allows 60 s of clock skew; a session needs
+                // time left, or it would be closed right after CONNACK.
+                if SystemTime::now() >= expiry {
+                    return Err(Refusal::BadCredentials);
+                }
+                expires_at = Some(expiry);
                 Some(claims.sub)
             }
             MqttAuthMode::Mtls => Some(
@@ -110,11 +135,22 @@ impl DeviceAuth {
             ),
         };
 
+        // An empty (or blank) subject or certificate identity names nobody:
+        // it would label messages with "" and let such devices take over
+        // each other's sessions.
+        if identity.as_deref().is_some_and(|id| id.trim().is_empty()) {
+            return Err(Refusal::NotAuthorized);
+        }
+
         let allowed = match &self.allowed_topics {
             None => None,
             Some(template) => Some(fill_template(template, identity.as_deref())?),
         };
-        Ok(Device { identity, allowed })
+        Ok(Device {
+            identity,
+            allowed,
+            expires_at,
+        })
     }
 }
 

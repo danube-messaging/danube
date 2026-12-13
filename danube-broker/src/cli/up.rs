@@ -247,7 +247,7 @@ pub(crate) struct SecurityArgs {
         hide_env_values = true,
         help_heading = "Security"
     )]
-    pub(crate) jwt_secret: Option<String>,
+    pub(crate) jwt_secret: Option<danube_core::secret::Secret>,
 
     /// JWT subject granted super-admin rights (repeatable or comma-separated)
     #[arg(
@@ -396,7 +396,7 @@ pub(crate) struct EdgeArgs {
         hide_env_values = true,
         help_heading = "Edge"
     )]
-    pub(crate) cloud_token: Option<String>,
+    pub(crate) cloud_token: Option<danube_core::secret::Secret>,
 
     /// CA certificate (PEM) that signed the cloud cluster's certificate.
     /// Needed to reach a TLS cluster (--auth tls or auto-tls); for a public
@@ -497,7 +497,7 @@ pub(crate) struct EdgeArgs {
         hide_env_values = true,
         help_heading = "Edge MQTT security"
     )]
-    pub(crate) mqtt_jwt_secret: Option<String>,
+    pub(crate) mqtt_jwt_secret: Option<danube_core::secret::Secret>,
 
     /// MQTT topic filter devices may publish to; {id} is the device
     /// identity (token subject or certificate CN), e.g. 'devices/{id}/#'
@@ -506,6 +506,9 @@ pub(crate) struct EdgeArgs {
         long,
         value_name = "FILTER",
         env = "DANUBE_MQTT_ALLOWED_TOPICS",
+        value_parser = |s: &str| {
+            danube_edge::config::validate_topic_filter(s).map(|()| s.to_string())
+        },
         help_heading = "Edge MQTT security"
     )]
     pub(crate) mqtt_allowed_topics: Option<String>,
@@ -561,7 +564,7 @@ pub(crate) struct EdgeArgs {
 pub(crate) struct MqttSecurityFlags {
     pub(crate) tls: Option<danube_edge::config::MqttTls>,
     pub(crate) auth: Option<danube_edge::config::MqttAuthMode>,
-    pub(crate) jwt_secret: Option<String>,
+    pub(crate) jwt_secret: Option<danube_core::secret::Secret>,
     pub(crate) allowed_topics: Option<String>,
 }
 
@@ -609,7 +612,7 @@ pub(crate) struct UpOptions {
     pub(crate) seed_nodes: Vec<String>,
     pub(crate) join: bool,
     pub(crate) edge_name: Option<String>,
-    pub(crate) cloud_token: Option<String>,
+    pub(crate) cloud_token: Option<danube_core::secret::Secret>,
     pub(crate) cloud_endpoint: Option<String>,
     /// Cloud TLS files from the flags; a set field wins over the config.
     pub(crate) cloud_tls: danube_edge::config::CloudTls,
@@ -623,7 +626,7 @@ pub(crate) struct UpOptions {
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
     pub(crate) ca_cert: Option<String>,
-    pub(crate) jwt_secret: Option<String>,
+    pub(crate) jwt_secret: Option<danube_core::secret::Secret>,
     pub(crate) super_admins: Vec<String>,
     pub(crate) recovery_config: Option<String>,
     pub(crate) dry_run: bool,
@@ -1283,10 +1286,51 @@ mod tests {
         assert_eq!(o.mqtt_security.jwt_secret.as_deref(), Some("s"));
 
         assert!(up(&[&base[..], &["--mqtt-auth", "password"]].concat()).is_err());
+        let err =
+            up(&[&base[..], &["--mqtt-allowed-topics", "devices/#/temp"]].concat()).unwrap_err();
+        assert!(
+            err.to_string().contains("'#' must be the last level"),
+            "{err}"
+        );
         let err = up(&[&base[..], &["--mqtt-tls-cert", "s.pem"]].concat()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
         let err = up(&[&base[..], &["--mqtt-tls-ca", "ca.pem"]].concat()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn debug_output_never_shows_secrets() {
+        let o = up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--cloud-token",
+            "cloud-token-value",
+            "--jwt-secret",
+            "cluster-secret-value",
+            "--mqtt-auth",
+            "jwt",
+            "--mqtt-jwt-secret",
+            "device-secret-value",
+        ])
+        .unwrap();
+        let out = format!("{o:?}");
+        for secret in [
+            "cloud-token-value",
+            "cluster-secret-value",
+            "device-secret-value",
+        ] {
+            assert!(!out.contains(secret), "{secret} in {out}");
+        }
+        assert_eq!(
+            o.cloud_token.as_deref(),
+            Some("cloud-token-value"),
+            "value kept"
+        );
     }
 
     #[test]

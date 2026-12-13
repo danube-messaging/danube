@@ -68,3 +68,36 @@ fn bad_files_fail_at_boot_with_the_path() {
         .to_string();
     assert!(err.contains("missing-ca.pem"), "{err}");
 }
+
+/// A Name with one RDN: `attr` = UTF8String `value`.
+fn name(oid: &[u8], value: &str) -> Vec<u8> {
+    let tlv = |tag: u8, content: &[u8]| {
+        let mut v = vec![tag, content.len() as u8];
+        v.extend_from_slice(content);
+        v
+    };
+    let attr = [tlv(0x06, oid), tlv(0x0C, value.as_bytes())].concat();
+    let rdn = tlv(0x31, &tlv(0x30, &attr));
+    rdn // the Name's content (its SEQUENCE header is not passed in)
+}
+
+#[test]
+fn an_empty_cn_is_no_identity() {
+    assert_eq!(
+        common_name(&name(OID_CN, "press-3")).as_deref(),
+        Some("press-3")
+    );
+    assert_eq!(common_name(&name(OID_CN, "")), None);
+    // Another attribute (O) is not a CN.
+    assert_eq!(common_name(&name(&[0x55, 0x04, 0x0A], "Plant 7")), None);
+}
+
+#[test]
+fn an_empty_cn_falls_back_to_the_dns_san() {
+    // Splice: take device-san.pem (no CN, SAN sensor-9) and check the SAN
+    // path still wins when the subject yields nothing.
+    assert_eq!(
+        cert_identity(&der("device-san.pem")).as_deref(),
+        Some("sensor-9")
+    );
+}

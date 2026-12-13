@@ -555,7 +555,7 @@ async fn run_node(args: UpOptions) -> Result<()> {
         .await?
         {
             if let Some(ref mut jwt_cfg) = service_config.auth.jwt {
-                jwt_cfg.secret_key = cluster_jwt_secret;
+                jwt_cfg.secret_key = cluster_jwt_secret.into();
             }
         }
     }

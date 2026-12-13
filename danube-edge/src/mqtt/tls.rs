@@ -165,7 +165,8 @@ fn common_name(name: &[u8]) -> Option<String> {
             if tag == OID && oid == OID_CN {
                 let (tag, value) = parts.next()?;
                 // UTF8String, PrintableString, IA5String
-                if matches!(tag, 0x0C | 0x13 | 0x16) {
+                // An empty CN is no identity: fall back to the DNS SAN.
+                if matches!(tag, 0x0C | 0x13 | 0x16) && !value.is_empty() {
                     return std::str::from_utf8(value).ok().map(str::to_string);
                 }
             }
@@ -198,7 +199,7 @@ fn first_dns_san(explicit_extensions: &[u8]) -> Option<String> {
             return None;
         }
         return elements(names)
-            .find(|(t, _)| *t == DNS_NAME)
+            .find(|(t, v)| *t == DNS_NAME && !v.is_empty())
             .and_then(|(_, v)| std::str::from_utf8(v).ok().map(str::to_string));
     }
     None
