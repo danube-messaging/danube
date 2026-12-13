@@ -30,6 +30,7 @@ use crate::readiness::TopicReadiness;
 use crate::registration::{ReadinessCache, Registrar, TopicPolicy};
 use crate::replicator::checkpoint::CheckpointStore;
 use crate::replicator::cluster_client::EdgeCloudClient;
+use crate::replicator::drain;
 use crate::replicator::replicator::{EdgeReplicator, EdgeReplicatorConfig};
 
 /// Unified edge service orchestrator.
@@ -60,6 +61,10 @@ pub struct EdgeService {
     mqtt_tls: Option<tokio_rustls::TlsAcceptor>,
     /// Device authentication and topic rule of the MQTT listener.
     device_auth: Option<crate::mqtt::auth::DeviceAuth>,
+    /// Local storage and its WAL root: unmapped topics with a backlog are
+    /// found there at boot and drained (`replicator::drain`).
+    storage_factory: StorageFactory,
+    wal_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for EdgeService {
@@ -126,8 +131,8 @@ impl EdgeService {
         let readiness = TopicReadiness::new();
 
         // --- MQTT (if configured) ---
-        let disk_guard = match (&config.mqtt, wal_dir) {
-            (Some(mqtt), Some(dir)) => Some(DiskGuard::new(dir, mqtt.min_free_disk)),
+        let disk_guard = match (&config.mqtt, &wal_dir) {
+            (Some(mqtt), Some(dir)) => Some(DiskGuard::new(dir.clone(), mqtt.min_free_disk)),
             _ => None,
         };
 
@@ -202,6 +207,8 @@ impl EdgeService {
             disk_guard,
             mqtt_tls,
             device_auth,
+            storage_factory,
+            wal_dir,
         })
     }
 
@@ -248,12 +255,20 @@ impl EdgeService {
             return Ok(());
         };
         let topics = self.provision_mqtt_topics(ingester).await;
-        let declarations = self.config.topic_declarations();
+        let backlogs = self.unmapped_backlogs(&topics).await;
+        let mut declarations = self.config.topic_declarations();
+        // The cloud accepts replicated data only for registered topics.
+        declarations.extend(backlogs.iter().map(|b| (b.topic.clone(), None)));
         let registered = self.register_at_boot(&declarations).await;
         self.log_readiness().await;
         for topic_name in &topics {
             self.replicator.add_topic(topic_name).await;
         }
+        drain::spawn_drain(
+            backlogs,
+            self.replicator.clone(),
+            self.mqtt_shutdown.subscribe(),
+        );
         self.spawn_mqtt(ingester, router, mqtt);
         self.spawn_heartbeat(declarations, registered);
         Ok(())
@@ -321,6 +336,23 @@ impl EdgeService {
             "MQTT ingester: local topics provisioned"
         );
         danube_topics
+    }
+
+    /// Topics on the disk that no mapping writes to anymore (a mapping was
+    /// removed) but that still hold unreplicated messages.
+    async fn unmapped_backlogs(&self, mapped: &[String]) -> Vec<drain::Backlog> {
+        let Some(wal_dir) = &self.wal_dir else {
+            return Vec::new();
+        };
+        let mapped: std::collections::HashSet<String> = mapped.iter().cloned().collect();
+        drain::unmapped_backlogs(
+            wal_dir,
+            &self.config.edge.edge_name,
+            &mapped,
+            &self.storage_factory,
+            self.replicator.checkpoint_store(),
+        )
+        .await
     }
 
     /// `RegisterEdge` at boot. Without the cloud, topics are made ready from

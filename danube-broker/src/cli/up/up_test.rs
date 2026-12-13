@@ -136,6 +136,26 @@ fn edge_min_free_disk() {
 }
 
 #[test]
+fn edge_config_flag() {
+    let base = [
+        "edge",
+        "--data-dir",
+        "/d",
+        "--name",
+        "e1",
+        "--cloud-endpoint",
+        "http://c:6650",
+    ];
+    assert_eq!(up(&base).unwrap().edge_config, None);
+    let o = up(&[&base[..], &["--edge-config", "/etc/danube/e1.yaml"]].concat()).unwrap();
+    assert_eq!(o.edge_config.as_deref(), Some("/etc/danube/e1.yaml"));
+    assert!(
+        up(&["standalone", "--edge-config", "x.yaml"]).is_err(),
+        "edge only"
+    );
+}
+
+#[test]
 fn edge_cloud_tls_flags() {
     let base = [
         "edge",

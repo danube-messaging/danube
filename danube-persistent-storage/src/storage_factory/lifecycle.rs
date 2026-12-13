@@ -712,6 +712,7 @@ impl StorageFactory {
 
         Ok(CommitInfo {
             last_committed_offset: wal.last_committed_offset(),
+            next_offset: wal.current_offset(),
         })
     }
 

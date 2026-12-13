@@ -366,6 +366,18 @@ pub(crate) struct EdgeArgs {
     )]
     pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
 
+    /// MQTT-to-Danube topic mappings, read once at startup (YAML with a
+    /// `topic_mappings:` list). Change: edit the file and restart. Wins over
+    /// mappings in --recovery-config [default: all MQTT to /{name}/ingest]
+    #[arg(
+        long,
+        value_name = "FILE",
+        value_hint = ValueHint::FilePath,
+        env = "DANUBE_EDGE_CONFIG",
+        help_heading = "Edge"
+    )]
+    pub(crate) edge_config: Option<String>,
+
     /// Raft transport port of the local metadata log
     #[arg(
         long,

@@ -184,7 +184,10 @@ replicates them to the cloud Danube cluster at --cloud-endpoint.",
   danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
                  --cloud-endpoint https://danube.example.com:6650 --cloud-ca-cert ca.pem \\
                  --mqtt-tls-cert mqtt.pem --mqtt-tls-key mqtt-key.pem --mqtt-tls-ca devices-ca.pem \\
-                 --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#'"
+                 --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#'
+  danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
+                 --cloud-endpoint https://danube.example.com:6650 --edge-config /etc/danube/plant-7.yaml
+  danube up edge ... --edge-config new.yaml --dry-run   # check a changed file before the restart"
     )]
     Edge(EdgeArgs),
 }

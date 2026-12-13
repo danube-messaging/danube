@@ -68,6 +68,8 @@ pub(crate) struct UpOptions {
     pub(crate) mqtt_durability: MqttDurability,
     /// `None`: keep the config's value (default 5%).
     pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
+    /// `--edge-config`: the MQTT mapping file.
+    pub(crate) edge_config: Option<String>,
     pub(crate) auth: Option<AuthMode>,
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
@@ -112,6 +114,7 @@ impl UpOptions {
             mqtt_security: Default::default(),
             mqtt_durability: MqttDurability::default(),
             min_free_disk: None,
+            edge_config: None,
             auth: security.auth,
             tls_cert: security.tls_cert,
             tls_key: security.tls_key,
@@ -210,6 +213,7 @@ impl From<UpArgs> for UpOptions {
                 };
                 opts.mqtt_durability = a.mqtt_durability;
                 opts.min_free_disk = a.min_free_disk;
+                opts.edge_config = a.edge_config;
                 opts
             }
         }

@@ -233,6 +233,25 @@ jobs:
           echo "✅ edge list, status and the online-remove guard work"
 
       # =====================================================================
+      # --edge-config: a good file is shown by --dry-run, a bad one stops it
+      # =====================================================================
+      - name: Check --edge-config with --dry-run
+        run: |
+          D=./target/release/danube
+          printf 'topic_mappings:\n  - mqtt_pattern: "sensors/+/telemetry"\n    danube_topic: "/plant-9/telemetry"\n  - mqtt_pattern: "#"\n    danube_topic: "/plant-9/ingest"\n' > temp/good-map.yaml
+          $D up edge --data-dir temp/map-dry --name plant-9 --cloud-endpoint http://127.0.0.1:6650 \
+            --mqtt-listen 127.0.0.1:18839 --edge-config temp/good-map.yaml --dry-run 2> temp/map-dry.txt
+          grep -F 'sensors/+/telemetry -> /plant-9/telemetry' temp/map-dry.txt
+          printf 'topic_mappings:\n  - mqtt_pattern: "devices/#/x"\n    danube_topic: "/other/x"\n' > temp/bad-map.yaml
+          if $D up edge --data-dir temp/map-dry --name plant-9 --cloud-endpoint http://127.0.0.1:6650 \
+            --edge-config temp/bad-map.yaml --dry-run 2> temp/map-bad.txt; then
+            echo "❌ a bad --edge-config must stop the edge"; exit 1
+          fi
+          grep -F "'#' must be the last level" temp/map-bad.txt
+          grep -F 'must be under /plant-9/' temp/map-bad.txt
+          echo "✅ --edge-config is checked at startup"
+
+      # =====================================================================
       # Zero-YAML Edge Mode Smoke Test
       # =====================================================================
       - name: Smoke test zero-YAML edge mode

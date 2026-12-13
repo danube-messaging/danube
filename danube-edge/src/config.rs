@@ -333,6 +333,19 @@ pub struct TopicMapping {
     pub extract_attributes: HashMap<String, String>,
 }
 
+impl TopicMapping {
+    /// One line for the startup summary:
+    /// `sensors/+/telemetry -> /plant-7/telemetry (schema telemetry-events, enforce)`.
+    pub fn describe(&self) -> String {
+        let mut out = format!("{} -> {}", self.mqtt_pattern, self.danube_topic);
+        if let Some(subject) = &self.schema_subject {
+            let policy = self.validation_policy.as_deref().unwrap_or("none");
+            out.push_str(&format!(" (schema {subject}, {policy})"));
+        }
+        out
+    }
+}
+
 /// Batching parameters for MQTT WAL ingestion.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IngestionConfig {

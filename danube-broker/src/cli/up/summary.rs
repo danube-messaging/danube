@@ -13,6 +13,8 @@ pub(crate) struct ResolvedView<'a> {
     pub(crate) metrics: Option<String>,
     pub(crate) auth: String,
     pub(crate) wal_root: String,
+    /// Edge mode: one line per MQTT mapping.
+    pub(crate) edge_mappings: Vec<String>,
 }
 
 fn absolute(path: &str) -> String {
@@ -21,12 +23,12 @@ fn absolute(path: &str) -> String {
         .unwrap_or_else(|_| path.to_string())
 }
 
-/// Human-readable startup summary (printed to stderr) plus safety warnings.
 /// One aligned `key value` line of the summary.
 fn line(out: &mut String, key: &str, value: &str) {
     out.push_str(&format!("  {:<17}{}\n", key, value));
 }
 
+/// Human-readable startup summary (printed to stderr) plus safety warnings.
 pub(crate) fn render_summary(
     opts: &UpOptions,
     state: &DataDirState,
@@ -85,6 +87,7 @@ pub(crate) fn render_summary(
     }
     if opts.mode == BrokerMode::Edge {
         edge_lines(&mut out, opts);
+        mapping_lines(&mut out, opts, &view.edge_mappings);
     }
     if let Some(rc) = &opts.recovery_config {
         line(
@@ -98,6 +101,19 @@ pub(crate) fn render_summary(
         out.push_str(&format!("\n  warning: {}\n", warning));
     }
     out
+}
+
+/// Where the edge's MQTT mappings come from, then one line each.
+fn mapping_lines(out: &mut String, opts: &UpOptions, mappings: &[String]) {
+    let source = match (&opts.edge_config, &opts.recovery_config) {
+        (Some(file), _) => format!("from {}", absolute(file)),
+        (None, Some(_)) => "from --recovery-config".to_string(),
+        (None, None) => "default (no --edge-config)".to_string(),
+    };
+    line(out, "mappings", &source);
+    for mapping in mappings {
+        line(out, "", &format!("  {mapping}"));
+    }
 }
 
 /// The edge-mode lines: identity, cloud connection, MQTT listener and

@@ -54,6 +54,9 @@ pub struct CommitInfo {
     /// In export-later modes this is local WAL progress, not the durable export
     /// boundary in the segment catalog.
     pub last_committed_offset: u64,
+    /// Offset the next message will get: the number of messages ever
+    /// written, `0` for an empty WAL (where `last_committed_offset` is also 0).
+    pub next_offset: u64,
 }
 
 #[derive(Debug, Clone)]
