@@ -166,7 +166,11 @@ replicates them to the cloud Danube cluster at --cloud-endpoint.",
   danube up edge --data-dir ./edge --name dev-edge --cloud-endpoint http://127.0.0.1:6650 \\
                  --mqtt-listen 0.0.0.0:1884
   danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
-                 --cloud-endpoint https://danube.example.com:6650 --min-free-disk 2GiB"
+                 --cloud-endpoint https://danube.example.com:6650 --min-free-disk 2GiB
+  danube up edge --data-dir /var/lib/danube-edge --name plant-7 \\
+                 --cloud-endpoint https://danube.example.com:6650 --cloud-ca-cert ca.pem \\
+                 --mqtt-tls-cert mqtt.pem --mqtt-tls-key mqtt-key.pem --mqtt-tls-ca devices-ca.pem \\
+                 --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#'"
     )]
     Edge(EdgeArgs),
 }
@@ -429,9 +433,82 @@ pub(crate) struct EdgeArgs {
     )]
     pub(crate) cloud_tls_key: Option<String>,
 
-    /// MQTT listen address [default: 0.0.0.0:1883]
+    /// MQTT listen address [default: 0.0.0.0:1883, or 0.0.0.0:8883 with --mqtt-tls-cert]
     #[arg(long, value_name = "ADDR", help_heading = "Edge")]
     pub(crate) mqtt_listen: Option<String>,
+
+    /// Server certificate (PEM) for MQTT over TLS. Needs --mqtt-tls-key
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "DANUBE_MQTT_TLS_CERT",
+        value_hint = ValueHint::FilePath,
+        requires = "mqtt_tls_key",
+        help_heading = "Edge MQTT security"
+    )]
+    pub(crate) mqtt_tls_cert: Option<String>,
+
+    /// Private key (PEM) of --mqtt-tls-cert
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "DANUBE_MQTT_TLS_KEY",
+        value_hint = ValueHint::FilePath,
+        requires = "mqtt_tls_cert",
+        help_heading = "Edge MQTT security"
+    )]
+    pub(crate) mqtt_tls_key: Option<String>,
+
+    /// CA (PEM) that signs device certificates: every device must present
+    /// one (mTLS). Needs --mqtt-tls-cert
+    #[arg(
+        long,
+        value_name = "FILE",
+        env = "DANUBE_MQTT_TLS_CA",
+        value_hint = ValueHint::FilePath,
+        requires = "mqtt_tls_cert",
+        help_heading = "Edge MQTT security"
+    )]
+    pub(crate) mqtt_tls_ca: Option<String>,
+
+    /// How devices authenticate: none, jwt (a token in the CONNECT
+    /// password, see --mqtt-jwt-secret) or mtls (a certificate signed by
+    /// --mqtt-tls-ca) [default: none]
+    #[arg(
+        long,
+        value_name = "MODE",
+        env = "DANUBE_MQTT_AUTH",
+        value_parser = {
+            use clap::builder::TypedValueParser;
+            clap::builder::PossibleValuesParser::new(["none", "jwt", "mtls"])
+                .map(|s| s.parse::<danube_edge::config::MqttAuthMode>().expect("possible value"))
+        },
+        help_heading = "Edge MQTT security"
+    )]
+    pub(crate) mqtt_auth: Option<danube_edge::config::MqttAuthMode>,
+
+    /// Secret that signs device tokens (--mqtt-auth jwt). Use one of its
+    /// own, never the cluster's: create tokens with
+    /// `danube auth token create --subject <device> --jwt-secret <this>`
+    #[arg(
+        long,
+        value_name = "SECRET",
+        env = "DANUBE_MQTT_JWT_SECRET",
+        hide_env_values = true,
+        help_heading = "Edge MQTT security"
+    )]
+    pub(crate) mqtt_jwt_secret: Option<String>,
+
+    /// MQTT topic filter devices may publish to; {id} is the device
+    /// identity (token subject or certificate CN), e.g. 'devices/{id}/#'
+    /// [default: any mapped topic]
+    #[arg(
+        long,
+        value_name = "FILTER",
+        env = "DANUBE_MQTT_ALLOWED_TOPICS",
+        help_heading = "Edge MQTT security"
+    )]
+    pub(crate) mqtt_allowed_topics: Option<String>,
 
     /// When a QoS 1 publish is acknowledged: after fsync (default), or after
     /// the OS page cache write (os-cache: crash-safe, not power-loss-safe)
@@ -478,6 +555,27 @@ pub(crate) struct EdgeArgs {
 
 // ─── Resolved options consumed by the boot sequence ─────────────────────────
 
+/// MQTT TLS and device-auth flags of `up edge`. `None`: keep the config's
+/// value (a `--recovery-config` `mqtt` section, or the default).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MqttSecurityFlags {
+    pub(crate) tls: Option<danube_edge::config::MqttTls>,
+    pub(crate) auth: Option<danube_edge::config::MqttAuthMode>,
+    pub(crate) jwt_secret: Option<String>,
+    pub(crate) allowed_topics: Option<String>,
+}
+
+impl MqttSecurityFlags {
+    /// The MQTT listen address when --mqtt-listen is not given.
+    pub(crate) fn default_listen(&self) -> &'static str {
+        if self.tls.is_some() {
+            "0.0.0.0:8883"
+        } else {
+            "0.0.0.0:1883"
+        }
+    }
+}
+
 /// How cluster membership was chosen.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Membership {
@@ -516,6 +614,8 @@ pub(crate) struct UpOptions {
     /// Cloud TLS files from the flags; a set field wins over the config.
     pub(crate) cloud_tls: danube_edge::config::CloudTls,
     pub(crate) mqtt_addr: Option<String>,
+    /// MQTT TLS and device auth from the flags; a set flag wins over the config.
+    pub(crate) mqtt_security: MqttSecurityFlags,
     pub(crate) mqtt_durability: MqttDurability,
     /// `None`: keep the config's value (default 5%).
     pub(crate) min_free_disk: Option<danube_edge::disk::DiskReserve>,
@@ -560,6 +660,7 @@ impl UpOptions {
             cloud_endpoint: None,
             cloud_tls: Default::default(),
             mqtt_addr: None,
+            mqtt_security: Default::default(),
             mqtt_durability: MqttDurability::default(),
             min_free_disk: None,
             auth: security.auth,
@@ -646,6 +747,18 @@ impl From<UpArgs> for UpOptions {
                     key: a.cloud_tls_key,
                 };
                 opts.mqtt_addr = a.mqtt_listen;
+                opts.mqtt_security = MqttSecurityFlags {
+                    tls: a.mqtt_tls_cert.zip(a.mqtt_tls_key).map(|(cert, key)| {
+                        danube_edge::config::MqttTls {
+                            cert,
+                            key,
+                            client_ca: a.mqtt_tls_ca,
+                        }
+                    }),
+                    auth: a.mqtt_auth,
+                    jwt_secret: a.mqtt_jwt_secret,
+                    allowed_topics: a.mqtt_allowed_topics,
+                };
                 opts.mqtt_durability = a.mqtt_durability;
                 opts.min_free_disk = a.min_free_disk;
                 opts
@@ -750,7 +863,7 @@ pub(crate) fn render_summary(
     view: &ResolvedView,
 ) -> String {
     let mut out = String::new();
-    let line = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {:<14}{}\n", k, v));
+    let line = |out: &mut String, k: &str, v: &str| out.push_str(&format!("  {:<17}{}\n", k, v));
 
     out.push_str(&format!(
         "\nDanube {} | {} node{}\n",
@@ -815,10 +928,28 @@ pub(crate) fn render_summary(
                 .unwrap_or("(from recovery config)"),
         );
         line(&mut out, "cloud tls", &cloud_tls_summary(&opts.cloud_tls));
+        let sec = &opts.mqtt_security;
         line(
             &mut out,
             "mqtt",
-            opts.mqtt_addr.as_deref().unwrap_or("0.0.0.0:1883"),
+            &format!(
+                "{}{}",
+                opts.mqtt_addr.as_deref().unwrap_or(sec.default_listen()),
+                match &sec.tls {
+                    Some(t) if t.client_ca.is_some() => " (TLS, device certificates required)",
+                    Some(_) => " (TLS)",
+                    None => "",
+                }
+            ),
+        );
+        line(
+            &mut out,
+            "mqtt auth",
+            &format!(
+                "{}, devices publish to {}",
+                sec.auth.map_or("none", |m| m.as_str()),
+                sec.allowed_topics.as_deref().unwrap_or("any mapped topic")
+            ),
         );
         line(
             &mut out,
@@ -886,6 +1017,39 @@ pub(crate) fn warnings(opts: &UpOptions, state: &DataDirState) -> Vec<String> {
              Add --admin-listen <ADDR> (e.g. 0.0.0.0:50051)."
                 .to_string(),
         );
+    }
+    if opts.mode == BrokerMode::Edge && opts.recovery_config.is_none() {
+        use danube_edge::config::MqttAuthMode;
+        let sec = &opts.mqtt_security;
+        let listen = opts.mqtt_addr.as_deref().unwrap_or(sec.default_listen());
+        let loopback = listen.starts_with("127.")
+            || listen.starts_with("[::1]")
+            || listen.starts_with("localhost:");
+        let auth = sec.auth.unwrap_or_default();
+        if auth == MqttAuthMode::None && !loopback {
+            w.push(format!(
+                "MQTT on {listen} accepts any device (--mqtt-auth none). Use --mqtt-auth jwt or mtls \
+                 outside a trusted network."
+            ));
+        }
+        if opts
+            .cloud_endpoint
+            .as_deref()
+            .is_some_and(|e| e.starts_with("https://"))
+            && opts.cloud_tls.ca_cert.is_none()
+        {
+            w.push(
+                "https cloud endpoint without --cloud-ca-cert: the edge trusts no system roots, so \
+                 it cannot verify the cluster. Pass the cluster CA (or the system bundle)."
+                    .to_string(),
+            );
+        }
+        if auth == MqttAuthMode::Jwt && sec.tls.is_none() && !loopback {
+            w.push(
+                "--mqtt-auth jwt without --mqtt-tls-cert: device tokens cross the network in clear text."
+                    .to_string(),
+            );
+        }
     }
     if *state != DataDirState::Fresh && opts.membership == Membership::Seeds {
         w.push(
@@ -1069,6 +1233,89 @@ mod tests {
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
         let err = up(&[&base[..], &["--cloud-tls-key", "k.pem"]].concat()).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn edge_mqtt_security_flags() {
+        use danube_edge::config::{MqttAuthMode, MqttTls};
+        let base = [
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+        ];
+        let o = up(&base).unwrap();
+        assert_eq!(o.mqtt_security, MqttSecurityFlags::default());
+        assert_eq!(o.mqtt_security.default_listen(), "0.0.0.0:1883");
+
+        let flags = [
+            "--mqtt-tls-cert",
+            "s.pem",
+            "--mqtt-tls-key",
+            "s-key.pem",
+            "--mqtt-tls-ca",
+            "devices-ca.pem",
+            "--mqtt-auth",
+            "mtls",
+            "--mqtt-allowed-topics",
+            "devices/{id}/#",
+        ];
+        let o = up(&[&base[..], &flags[..]].concat()).unwrap();
+        let sec = &o.mqtt_security;
+        assert_eq!(
+            sec.tls,
+            Some(MqttTls {
+                cert: "s.pem".into(),
+                key: "s-key.pem".into(),
+                client_ca: Some("devices-ca.pem".into()),
+            })
+        );
+        assert_eq!(sec.auth, Some(MqttAuthMode::Mtls));
+        assert_eq!(sec.allowed_topics.as_deref(), Some("devices/{id}/#"));
+        assert_eq!(sec.default_listen(), "0.0.0.0:8883");
+
+        let o =
+            up(&[&base[..], &["--mqtt-auth", "jwt", "--mqtt-jwt-secret", "s"]].concat()).unwrap();
+        assert_eq!(o.mqtt_security.auth, Some(MqttAuthMode::Jwt));
+        assert_eq!(o.mqtt_security.jwt_secret.as_deref(), Some("s"));
+
+        assert!(up(&[&base[..], &["--mqtt-auth", "password"]].concat()).is_err());
+        let err = up(&[&base[..], &["--mqtt-tls-cert", "s.pem"]].concat()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        let err = up(&[&base[..], &["--mqtt-tls-ca", "ca.pem"]].concat()).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn edge_open_mqtt_warnings() {
+        let base = [
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+        ];
+        let warned = |extra: &[&str]| {
+            let o = up(&[&base[..], extra].concat()).unwrap();
+            warnings(&o, &DataDirState::Fresh).join("\n")
+        };
+        assert!(warned(&[]).contains("accepts any device"));
+        assert!(warned(&[]).contains("without --cloud-ca-cert"));
+        assert!(!warned(&["--cloud-ca-cert", "ca.pem"]).contains("without --cloud-ca-cert"));
+        assert!(!warned(&["--mqtt-listen", "127.0.0.1:1883"]).contains("accepts any device"));
+        let jwt = ["--mqtt-auth", "jwt", "--mqtt-jwt-secret", "s"];
+        assert!(warned(&jwt).contains("clear text"));
+        let tls = ["--mqtt-tls-cert", "c", "--mqtt-tls-key", "k"];
+        let w = warned(&[&jwt[..], &tls[..]].concat());
+        assert!(
+            !w.contains("clear text") && !w.contains("accepts any device"),
+            "{w}"
+        );
     }
 
     #[test]

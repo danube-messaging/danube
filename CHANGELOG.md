@@ -42,6 +42,18 @@
   danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
     --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
   ```
+* **Edge MQTT over TLS, and device authentication.** Before, any device that reached port 1883 could publish to any mapped topic, in clear text.
+  * `--mqtt-tls-cert` and `--mqtt-tls-key` turn on MQTT over TLS (port 8883 unless `--mqtt-listen` is given). With `--mqtt-tls-ca`, every device must present a certificate signed by that CA.
+  * `--mqtt-auth jwt`: devices send a Danube JWT as the CONNECT password, signed with `--mqtt-jwt-secret` (a secret of their own, never the cluster's). `--mqtt-auth mtls`: the device certificate is the credential. Bad credentials get CONNACK `0x04` (v3.1.1) or `0x86` (v5).
+  * `--mqtt-allowed-topics 'devices/{id}/#'` limits each device to its own topics; `{id}` is the token subject or the certificate CN (else its first DNS SAN). A publish outside gets v5 PUBACK `0x87`; on v3.1.1 the connection closes.
+  * Each message carries the device identity as `mqtt.identity`, and a device can no longer end another device's session by reusing its client id.
+  * `danube up edge` warns when MQTT accepts any device on a non-loopback address, or when tokens would cross the network in clear text.
+  ```bash
+  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
+    --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN" \
+    --mqtt-tls-cert mqtt.pem --mqtt-tls-key mqtt-key.pem --mqtt-tls-ca devices-ca.pem \
+    --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#'
+  ```
 * Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
 
 <!-- v0.20.0 START -->

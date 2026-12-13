@@ -283,6 +283,34 @@ impl ServiceConfiguration {
         }
     }
 
+    /// MQTT TLS and device-auth flags: each one that is set wins over the
+    /// config. With TLS from the flags and no --mqtt-listen, MQTT moves to
+    /// 8883.
+    pub(crate) fn override_mqtt_security(
+        edge: &mut danube_edge::config::EdgeConfig,
+        flags: &crate::cli::up::MqttSecurityFlags,
+        listen_flag: Option<&str>,
+    ) {
+        let Some(mqtt) = edge.mqtt.as_mut() else {
+            return;
+        };
+        if let Some(tls) = &flags.tls {
+            mqtt.tls = Some(tls.clone());
+            if listen_flag.is_none() && mqtt.listener == "0.0.0.0:1883" {
+                mqtt.listener = flags.default_listen().to_string();
+            }
+        }
+        if let Some(mode) = flags.auth {
+            mqtt.auth.mode = mode;
+        }
+        if flags.jwt_secret.is_some() {
+            mqtt.auth.jwt_secret = flags.jwt_secret.clone();
+        }
+        if flags.allowed_topics.is_some() {
+            mqtt.auth.allowed_topics = flags.allowed_topics.clone();
+        }
+    }
+
     /// Apply a local break-glass `--recovery-config` JSON or YAML file.
     pub(crate) fn apply_recovery_config(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path)
@@ -487,6 +515,57 @@ mod tests {
             Some(DiskReserve::Percent(10.0)),
         );
         assert_eq!(reserve(&flagged), DiskReserve::Percent(10.0), "flag wins");
+    }
+
+    #[test]
+    fn mqtt_security_flags_win_and_tls_moves_mqtt_to_8883() {
+        use crate::cli::up::MqttSecurityFlags;
+        use danube_edge::config::{MqttAuthMode, MqttTls};
+        let edge = || {
+            ServiceConfiguration::edge_zero_yaml(
+                Path::new("/tmp/danube-edge"),
+                Some("e1".to_string()),
+                "http://cloud:6650".to_string(),
+                None,
+                None,
+            )
+            .unwrap()
+            .edge_config
+            .unwrap()
+            .inline
+        };
+        let mqtt = |e: &danube_edge::config::EdgeConfig| e.mqtt.clone().unwrap();
+        let tls = MqttTls {
+            cert: "c".into(),
+            key: "k".into(),
+            client_ca: None,
+        };
+
+        // No flags: nothing changes.
+        let mut e = edge();
+        ServiceConfiguration::override_mqtt_security(&mut e, &MqttSecurityFlags::default(), None);
+        assert_eq!(mqtt(&e).listener, "0.0.0.0:1883");
+        assert_eq!(mqtt(&e).tls, None);
+
+        // TLS without --mqtt-listen: 8883. With it: the given address.
+        let flags = MqttSecurityFlags {
+            tls: Some(tls.clone()),
+            auth: Some(MqttAuthMode::Jwt),
+            jwt_secret: Some("s".into()),
+            allowed_topics: Some("d/{id}/#".into()),
+        };
+        let mut e = edge();
+        ServiceConfiguration::override_mqtt_security(&mut e, &flags, None);
+        assert_eq!(mqtt(&e).listener, "0.0.0.0:8883");
+        assert_eq!(mqtt(&e).tls, Some(tls.clone()));
+        assert_eq!(mqtt(&e).auth.mode, MqttAuthMode::Jwt);
+        assert_eq!(mqtt(&e).auth.jwt_secret.as_deref(), Some("s"));
+        assert_eq!(mqtt(&e).auth.allowed_topics.as_deref(), Some("d/{id}/#"));
+
+        let mut e = edge();
+        e.mqtt.as_mut().unwrap().listener = "0.0.0.0:1884".into();
+        ServiceConfiguration::override_mqtt_security(&mut e, &flags, Some("0.0.0.0:1884"));
+        assert_eq!(mqtt(&e).listener, "0.0.0.0:1884");
     }
 
     #[test]

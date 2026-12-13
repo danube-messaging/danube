@@ -165,6 +165,107 @@ pub struct MqttSection {
     /// Unreplicated data is never deleted to make room. Default: `5%`.
     #[serde(default)]
     pub min_free_disk: crate::disk::DiskReserve,
+
+    /// TLS on the MQTT listener (port 8883). `None`: plain MQTT.
+    #[serde(default)]
+    pub tls: Option<MqttTls>,
+
+    /// How devices authenticate and which topics they may publish to.
+    #[serde(default)]
+    pub auth: MqttAuth,
+}
+
+/// TLS of the MQTT listener.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct MqttTls {
+    /// Server certificate chain (PEM).
+    pub cert: String,
+    /// Server private key (PEM).
+    pub key: String,
+    /// CA (PEM) that signs device certificates. When set, every device must
+    /// present a certificate signed by it (mTLS).
+    #[serde(default)]
+    pub client_ca: Option<String>,
+}
+
+/// How MQTT devices authenticate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MqttAuthMode {
+    /// Any device may connect (development, trusted networks).
+    #[default]
+    None,
+    /// A Danube JWT in the CONNECT password, signed with the MQTT JWT secret.
+    Jwt,
+    /// A client certificate signed by the MQTT client CA.
+    Mtls,
+}
+
+impl MqttAuthMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Jwt => "jwt",
+            Self::Mtls => "mtls",
+        }
+    }
+}
+
+impl std::str::FromStr for MqttAuthMode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "jwt" => Ok(Self::Jwt),
+            "mtls" => Ok(Self::Mtls),
+            other => Err(format!(
+                "unknown MQTT auth mode '{other}' (none, jwt, mtls)"
+            )),
+        }
+    }
+}
+
+/// Device authentication and the topic rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct MqttAuth {
+    #[serde(default)]
+    pub mode: MqttAuthMode,
+    /// HMAC secret that signs device tokens (`jwt` mode). Use a secret of
+    /// its own, never the cluster's: an edge holding the cluster secret
+    /// could create cluster tokens.
+    #[serde(default)]
+    pub jwt_secret: Option<String>,
+    /// MQTT topic filter a device may publish to, `{id}` being its identity
+    /// (JWT subject or certificate CN), e.g. `devices/{id}/#`. `None`: any
+    /// mapped topic.
+    #[serde(default)]
+    pub allowed_topics: Option<String>,
+}
+
+impl MqttAuth {
+    /// Settings that cannot work together. TLS presence is passed in since
+    /// it lives next to this section.
+    pub fn validate(&self, tls: Option<&MqttTls>) -> anyhow::Result<()> {
+        match self.mode {
+            MqttAuthMode::Jwt if self.jwt_secret.as_deref().unwrap_or("").is_empty() => {
+                anyhow::bail!("--mqtt-auth jwt needs --mqtt-jwt-secret")
+            }
+            MqttAuthMode::Mtls if tls.and_then(|t| t.client_ca.as_ref()).is_none() => {
+                anyhow::bail!(
+                    "--mqtt-auth mtls needs --mqtt-tls-ca (and --mqtt-tls-cert/--mqtt-tls-key)"
+                )
+            }
+            MqttAuthMode::None
+                if self
+                    .allowed_topics
+                    .as_deref()
+                    .is_some_and(|t| t.contains("{id}")) =>
+            {
+                anyhow::bail!("--mqtt-allowed-topics with {{id}} needs --mqtt-auth jwt or mtls")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// A single MQTT-to-Danube topic mapping rule.
@@ -278,6 +379,8 @@ impl EdgeConfig {
                 max_payload_size: default_max_payload_size(),
                 max_connections: default_max_connections(),
                 min_free_disk: Default::default(),
+                tls: None,
+                auth: MqttAuth::default(),
             }),
         }
     }

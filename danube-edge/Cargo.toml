@@ -29,6 +29,9 @@ metrics = { workspace = true }
 futures = { workspace = true }
 tokio-util = { version = "0.7", features = ["codec"] }
 serde_yaml = "0.9"
+# MQTT listener TLS (8883) on the workspace's aws-lc-rs provider; no new crypto.
+rustls = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false }
 
 # statvfs for the WAL disk free-space reserve (safe API, no `unsafe` here).
 [target.'cfg(unix)'.dependencies]

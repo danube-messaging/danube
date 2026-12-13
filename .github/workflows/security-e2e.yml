@@ -9,6 +9,8 @@ on:
       - 'danube-broker/tests/security_e2e.rs'
       - 'danube-broker/tests/edge_rbac_e2e.rs'
       - 'danube-core/proto/EdgeReplicator.proto'
+      - 'danube-edge/**'
+      - 'scripts/edge-e2e/mqtt_pub.py'
       - '.github/workflows/security-e2e.yml'
   workflow_dispatch:
 
@@ -293,6 +295,65 @@ jobs:
           echo "✅ Multi-node auto-tls shared-CA guard verified"
 
       # =====================================================================
+      # Phase 3: Edge security - TLS to the cloud, MQTT over mTLS, topic rule
+      # =====================================================================
+      - name: "Phase 3: Edge to an auto-tls cluster, devices over MQTT mTLS"
+        run: |
+          # The Phase 2 auto-tls node (6655) is the cloud. The edge verifies it with
+          # --cloud-ca-cert; devices connect with certificates from a test CA, and the
+          # topic rule limits each device to devices/<its CN>/#.
+          D=./target/release/danube
+          TD=danube-edge/src/mqtt/testdata
+          CLOUD_CA=./danube-data/auto-tls/tls/ca.pem
+          TOKEN=$(cat ./danube-data/auto-tls/bootstrap_admin.token)
+          export DANUBE_ENDPOINT=https://127.0.0.1:6655 DANUBE_TLS=true DANUBE_TLS_CA=$CLOUD_CA DANUBE_TOKEN="$TOKEN"
+          $D namespace create edge-tls
+
+          mkdir -p danube-data/edge-tls
+          RUST_LOG=info $D up edge --data-dir ./danube-data/edge-tls --name edge-tls \
+            --cloud-endpoint https://127.0.0.1:6655 --cloud-ca-cert $CLOUD_CA --cloud-token "$TOKEN" \
+            --listen 127.0.0.1:6660 --raft-port 7660 \
+            --mqtt-tls-cert $TD/server.pem --mqtt-tls-key $TD/server-key.pem --mqtt-tls-ca $TD/ca.pem \
+            --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#' \
+            > temp/edge-tls.log 2>&1 &
+          for i in $(seq 1 30); do grep -q "edge registered with cluster" temp/edge-tls.log && break; sleep 1; done
+          grep -q "edge registered with cluster" temp/edge-tls.log || { echo "FAIL: edge did not register over TLS"; cat temp/edge-tls.log; exit 1; }
+          sed 's/\x1b\[[0-9;]*m//g' temp/edge-tls.log | grep -q "MQTT server listening addr=0.0.0.0:8883 tls=true"
+
+          timeout 40 $D consume /edge-tls/ingest -s tls-check --initial-position earliest -l 1 -o jsonl \
+            > temp/edge-tls.jsonl 2> temp/edge-tls-consume.err &
+          C=$!
+          sleep 2
+
+          PUB="python3 scripts/edge-e2e/mqtt_pub.py localhost 8883"
+          DEV="--ca $TD/ca.pem --cert $TD/device-cn.pem --key $TD/device-cn-key.pem"
+          check() { # expected-output description command...
+            local want="$1" what="$2"; shift 2
+            local got; got=$("$@" 2>&1 | tr '\n' ' ')
+            echo "$what: $got"
+            case "$got" in *"$want"*) ;; *) echo "FAIL: $what, expected $want"; exit 1;; esac
+          }
+          check "PUBACK=0"      "device press-3, own topic"     $PUB devices/press-3/t from-press-3 $DEV --id p3
+          check "PUBACK=135"    "v5, another device's topic"    $PUB devices/press-4/t refused-v5 $DEV --id p3 --v5
+          check "PUBACK=closed" "v3.1.1, another device's topic" $PUB devices/press-4/t refused-v3 $DEV --id p3
+          check "CONNACK=closed" "no client certificate"        $PUB devices/press-3/t no-cert --ca $TD/ca.pem --id x1
+          check "CONNACK=closed" "certificate from another CA"  $PUB devices/press-3/t intruder --ca $TD/ca.pem --cert $TD/intruder.pem --key $TD/intruder-key.pem --id x2
+          check "not-mqtt"      "plain MQTT on the TLS port"    python3 scripts/edge-e2e/mqtt_pub.py 127.0.0.1 8883 devices/press-3/t plain --id x3
+
+          wait $C || true
+          python3 - temp/edge-tls.jsonl <<'PY'
+          import json, sys
+          msgs = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+          assert len(msgs) == 1, f"expected 1 message on the cloud, got {len(msgs)}"
+          m = msgs[0]
+          assert m["payload"] == "from-press-3", m
+          assert m["attributes"]["mqtt.identity"] == "press-3", m["attributes"]
+          assert m["attributes"]["mqtt.topic"] == "devices/press-3/t", m["attributes"]
+          print("OK: one message on the cloud, from press-3, with its identity")
+          PY
+          echo "✅ Edge over TLS to the cloud, MQTT mTLS and the topic rule verified"
+
+      # =====================================================================
       # Cleanup
       # =====================================================================
       - name: Print broker logs on failure
@@ -302,6 +363,8 @@ jobs:
           cat temp/broker.log || true
           echo '--- broker-auto-tls.log ---'
           cat temp/broker-auto-tls.log || true
+          echo '--- edge-tls.log ---'
+          cat temp/edge-tls.log || true
 
       - name: Stop broker
         if: always()

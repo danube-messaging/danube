@@ -620,6 +620,11 @@ async fn run_node(args: UpOptions) -> Result<()> {
         let mut inline = edge_config.inline.clone();
         ServiceConfiguration::override_min_free_disk(&mut inline, args.min_free_disk);
         ServiceConfiguration::override_cloud_tls(&mut inline, &args.cloud_tls);
+        ServiceConfiguration::override_mqtt_security(
+            &mut inline,
+            &args.mqtt_security,
+            args.mqtt_addr.as_deref(),
+        );
         let wal_dir = service_config
             .storage
             .local_wal_root()

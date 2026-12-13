@@ -14,8 +14,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinHandle;
 
-use super::{resolve_topic, SessionRegistry};
-use crate::config::TopicMapping;
+use super::{resolve_topic, SessionEnv};
+use crate::config::{MqttAuth, TopicMapping};
+use crate::mqtt::auth::DeviceAuth;
 use crate::mqtt::bridge::TopicRouter;
 use crate::mqtt::ingester::tests::{ingester_with_disk, MockStorage, TOPIC};
 use crate::mqtt::ingester::{MqttIngester, MqttIngesterConfig};
@@ -29,7 +30,7 @@ const DISCONNECT: u8 = 0xE0;
 struct Server {
     addr: SocketAddr,
     ingester: Arc<MqttIngester>,
-    registry: Arc<SessionRegistry>,
+    env: Arc<SessionEnv>,
     shutdown: watch::Sender<bool>,
     sessions: mpsc::UnboundedReceiver<JoinHandle<()>>,
     _flush: Option<JoinHandle<()>>,
@@ -52,6 +53,27 @@ async fn serve_with_disk(
     max_payload_size: usize,
     disk: Option<Arc<crate::disk::DiskGuard>>,
 ) -> Server {
+    serve_full(
+        storage,
+        batch_timeout,
+        max_payload_size,
+        disk,
+        MqttAuth::default(),
+        None,
+    )
+    .await
+}
+
+/// A gateway with device auth and, with `tls`, TLS on the socket (the
+/// listener's handshake path, `server::serve_tls`).
+async fn serve_full(
+    storage: Arc<MockStorage>,
+    batch_timeout: Option<Duration>,
+    max_payload_size: usize,
+    disk: Option<Arc<crate::disk::DiskGuard>>,
+    auth: MqttAuth,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+) -> Server {
     let config = MqttIngesterConfig {
         batch_size: 100,
         batch_timeout: batch_timeout.unwrap_or(Duration::from_secs(3600)),
@@ -67,24 +89,28 @@ async fn serve_with_disk(
     let (shutdown, shutdown_rx) = watch::channel(false);
     let flush =
         batch_timeout.map(|_| tokio::spawn(ingester.clone().run_flush_loop(shutdown_rx.clone())));
-    let registry = Arc::new(SessionRegistry::default());
+    let env = Arc::new(SessionEnv {
+        router,
+        ingester: ingester.clone(),
+        max_payload_size,
+        registry: Default::default(),
+        auth: DeviceAuth::new(&auth),
+    });
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (session_tx, sessions) = mpsc::unbounded_channel();
-    let (ing, reg) = (ingester.clone(), registry.clone());
+    let env_accept = env.clone();
     tokio::spawn(async move {
         loop {
             let (socket, peer) = listener.accept().await.unwrap();
-            let session = tokio::spawn(super::run_session(
-                socket,
-                peer,
-                router.clone(),
-                ing.clone(),
-                max_payload_size,
-                shutdown_rx.clone(),
-                reg.clone(),
-            ));
+            let (env, shutdown) = (env_accept.clone(), shutdown_rx.clone());
+            let session = match tls.clone() {
+                None => tokio::spawn(super::run_session(socket, peer, None, env, shutdown)),
+                Some(acceptor) => tokio::spawn(crate::mqtt::server::serve_tls(
+                    acceptor, socket, peer, env, shutdown,
+                )),
+            };
             let _ = session_tx.send(session);
         }
     });
@@ -92,7 +118,7 @@ async fn serve_with_disk(
     Server {
         addr,
         ingester,
-        registry,
+        env,
         shutdown,
         sessions,
         _flush: flush,
@@ -106,8 +132,16 @@ async fn serve_default(storage: Arc<MockStorage>, batch_timeout: Option<Duration
 // ---- raw packets ----------------------------------------------------------
 
 fn with_len(first: u8, body: Vec<u8>) -> Vec<u8> {
-    assert!(body.len() < 128);
-    let mut out = vec![first, body.len() as u8];
+    let mut out = vec![first];
+    let mut n = body.len();
+    loop {
+        let byte = (n % 128) as u8;
+        n /= 128;
+        out.push(if n > 0 { byte | 0x80 } else { byte });
+        if n == 0 {
+            break;
+        }
+    }
     out.extend(body);
     out
 }
@@ -157,7 +191,7 @@ fn publish_qos1(packet_id: u16, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Next packet as (first byte, body); `None` on EOF or after 500 ms.
-async fn read_packet(client: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
+async fn read_packet<S: tokio::io::AsyncRead + Unpin>(client: &mut S) -> Option<(u8, Vec<u8>)> {
     tokio::time::timeout(Duration::from_millis(500), async {
         let mut head = [0u8; 2];
         client.read_exact(&mut head).await.ok()?;
@@ -172,7 +206,7 @@ async fn read_packet(client: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
 }
 
 /// `true` once the server closed the connection (EOF within 1 s).
-async fn closed(client: &mut TcpStream) -> bool {
+async fn closed<S: tokio::io::AsyncRead + Unpin>(client: &mut S) -> bool {
     let mut buf = [0u8; 64];
     matches!(
         tokio::time::timeout(Duration::from_secs(1), client.read(&mut buf)).await,
@@ -195,7 +229,7 @@ fn puback(packet_id: u16) -> (u8, Vec<u8>) {
 }
 
 /// The v5 DISCONNECT reason code, if the next packet is a DISCONNECT.
-async fn disconnect_reason(c: &mut TcpStream) -> Option<u8> {
+async fn disconnect_reason<S: tokio::io::AsyncRead + Unpin>(c: &mut S) -> Option<u8> {
     match read_packet(c).await {
         Some((DISCONNECT, body)) => body.first().copied(),
         other => panic!("expected DISCONNECT, got {other:?}"),
@@ -326,7 +360,7 @@ async fn reconnect_with_the_same_client_id_takes_over() {
         .unwrap();
     assert_eq!(read_packet(&mut new).await, Some(puback(1)));
     assert_eq!(
-        server.registry.len(),
+        server.env.registry.len(),
         1,
         "the old session must not remove the new one"
     );
@@ -655,4 +689,309 @@ async fn shutdown_closes_a_socket_that_never_sent_connect() {
         start.elapsed()
     );
     assert!(closed(&mut idle).await);
+}
+
+// ---- device auth and TLS ----------------------------------------------------
+
+mod device_auth {
+    use super::*;
+    use crate::config::{MqttAuthMode, MqttTls};
+    use danube_core::jwt::{create_token, Claims};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+
+    const SECRET: &str = "device-secret";
+    const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/mqtt/testdata");
+
+    fn token(sub: &str, secret: &str) -> String {
+        let exp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 3600;
+        let claims = Claims {
+            iss: "danube-auth".into(),
+            exp,
+            sub: sub.into(),
+            principal_type: "service_account".into(),
+            principal_name: sub.into(),
+        };
+        create_token(&claims, secret).unwrap()
+    }
+
+    fn connect_with_password(client_id: &str, v5: bool, password: &str) -> Vec<u8> {
+        let mut body = str_field("MQTT");
+        // clean session + username + password, keep-alive 60s
+        body.extend([if v5 { 5 } else { 4 }, 0x02 | 0x80 | 0x40, 0, 60]);
+        if v5 {
+            body.push(0);
+        }
+        body.extend(str_field(client_id));
+        body.extend(str_field("device"));
+        body.extend(str_field(password));
+        with_len(0x10, body)
+    }
+
+    /// CONNACK code of a CONNECT with `password` (`None`: no credentials).
+    async fn connack_code<S>(c: &mut S, client_id: &str, v5: bool, password: Option<&str>) -> u8
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
+        let packet = match password {
+            Some(p) => connect_with_password(client_id, v5, p),
+            None => connect(client_id, v5),
+        };
+        c.write_all(&packet).await.unwrap();
+        let (kind, body) = read_packet(c).await.expect("CONNACK");
+        assert_eq!(kind, CONNACK);
+        body[1]
+    }
+
+    fn jwt_auth(allowed: Option<&str>) -> MqttAuth {
+        MqttAuth {
+            mode: MqttAuthMode::Jwt,
+            jwt_secret: Some(SECRET.into()),
+            allowed_topics: allowed.map(str::to_string),
+        }
+    }
+
+    async fn serve_auth(storage: Arc<MockStorage>, auth: MqttAuth) -> Server {
+        serve_full(
+            storage,
+            Some(Duration::from_millis(5)),
+            1 << 20,
+            None,
+            auth,
+            None,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn jwt_refuses_bad_credentials_with_the_version_s_code() {
+        let server = serve_auth(Arc::new(MockStorage::default()), jwt_auth(None)).await;
+        for (v5, code) in [(false, 0x04), (true, 0x86)] {
+            let mut c = TcpStream::connect(server.addr).await.unwrap();
+            assert_eq!(connack_code(&mut c, "d1", v5, None).await, code, "no token");
+            assert!(closed(&mut c).await);
+            let mut c = TcpStream::connect(server.addr).await.unwrap();
+            let wrong = token("d1", "the-cluster-secret");
+            assert_eq!(
+                connack_code(&mut c, "d1", v5, Some(&wrong)).await,
+                code,
+                "wrong secret"
+            );
+            assert!(closed(&mut c).await);
+        }
+    }
+
+    #[tokio::test]
+    async fn jwt_device_is_accepted_and_its_identity_is_stamped() {
+        let storage = Arc::new(MockStorage::default());
+        let server = serve_auth(storage.clone(), jwt_auth(None)).await;
+        let mut c = TcpStream::connect(server.addr).await.unwrap();
+        let t = token("press-3", SECRET);
+        assert_eq!(connack_code(&mut c, "d1", false, Some(&t)).await, 0);
+        c.write_all(&publish_qos1(1, b"x")).await.unwrap();
+        assert_eq!(read_packet(&mut c).await, Some(puback(1)));
+        let msgs = storage.appended.lock().unwrap();
+        assert_eq!(
+            msgs[0].attributes.get("mqtt.identity").map(String::as_str),
+            Some("press-3")
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_outside_the_allowed_topics_v5_puback_0x87() {
+        let storage = Arc::new(MockStorage::default());
+        let server = serve_auth(storage.clone(), jwt_auth(Some("device/{id}/#"))).await;
+        let mut c = TcpStream::connect(server.addr).await.unwrap();
+        let t = token("d1", SECRET);
+        assert_eq!(connack_code(&mut c, "c1", true, Some(&t)).await, 0);
+
+        c.write_all(&publish(true, "device/d2/raw", 1, 1, false, None, b"no"))
+            .await
+            .unwrap();
+        // v5 PUBACK: packet id, reason code, empty properties.
+        assert_eq!(
+            read_packet(&mut c).await,
+            Some((PUBACK, vec![0, 1, 0x87, 0]))
+        );
+        c.write_all(&publish(true, "device/d1/raw", 1, 2, false, None, b"yes"))
+            .await
+            .unwrap();
+        let (kind, body) = read_packet(&mut c).await.unwrap();
+        assert_eq!((kind, &body[..2]), (PUBACK, &[0u8, 2][..]));
+        assert_eq!(
+            storage.appended_count(),
+            1,
+            "only the allowed message is stored"
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_outside_the_allowed_topics_v3_closes_the_connection() {
+        let storage = Arc::new(MockStorage::default());
+        let server = serve_auth(storage.clone(), jwt_auth(Some("device/{id}/#"))).await;
+        let mut c = TcpStream::connect(server.addr).await.unwrap();
+        let t = token("d1", SECRET);
+        assert_eq!(connack_code(&mut c, "c1", false, Some(&t)).await, 0);
+        c.write_all(&publish(false, "device/d2/raw", 1, 1, false, None, b"no"))
+            .await
+            .unwrap();
+        assert!(
+            closed(&mut c).await,
+            "no PUBACK: the device must not see success"
+        );
+        assert_eq!(storage.appended_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn another_device_cannot_take_over_a_session_by_client_id() {
+        let server = serve_auth(Arc::new(MockStorage::default()), jwt_auth(None)).await;
+        let (a, b) = (token("dev-a", SECRET), token("dev-b", SECRET));
+        let mut first = TcpStream::connect(server.addr).await.unwrap();
+        assert_eq!(connack_code(&mut first, "same-id", true, Some(&a)).await, 0);
+        let mut other = TcpStream::connect(server.addr).await.unwrap();
+        assert_eq!(connack_code(&mut other, "same-id", true, Some(&b)).await, 0);
+        // dev-a's session is still open: PINGREQ gets PINGRESP.
+        first.write_all(&[0xC0, 0]).await.unwrap();
+        assert_eq!(read_packet(&mut first).await, Some((PINGRESP, vec![])));
+
+        // The same device reconnecting does take over.
+        let mut again = TcpStream::connect(server.addr).await.unwrap();
+        assert_eq!(connack_code(&mut again, "same-id", true, Some(&a)).await, 0);
+        assert_eq!(disconnect_reason(&mut first).await, Some(0x8E));
+    }
+
+    // ---- TLS ----
+
+    fn mqtt_tls(client_ca: bool) -> tokio_rustls::TlsAcceptor {
+        crate::mqtt::tls::build_acceptor(&MqttTls {
+            cert: format!("{DIR}/server.pem"),
+            key: format!("{DIR}/server-key.pem"),
+            client_ca: client_ca.then(|| format!("{DIR}/ca.pem")),
+        })
+        .unwrap()
+    }
+
+    /// TLS client trusting the test CA, with an optional device certificate.
+    async fn tls_client(
+        server: &Server,
+        device: Option<&str>,
+    ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from_pem_file(format!("{DIR}/ca.pem")).unwrap())
+            .unwrap();
+        let builder = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots);
+        let config = match device {
+            Some(name) => builder
+                .with_client_auth_cert(
+                    vec![CertificateDer::from_pem_file(format!("{DIR}/{name}.pem")).unwrap()],
+                    PrivateKeyDer::from_pem_file(format!("{DIR}/{name}-key.pem")).unwrap(),
+                )
+                .unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        let tcp = TcpStream::connect(server.addr).await?;
+        let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await?;
+        // With TLS 1.3 a refused client certificate shows up on first use.
+        tls.flush().await?;
+        Ok(tls)
+    }
+
+    async fn serve_tls_auth(storage: Arc<MockStorage>, auth: MqttAuth, client_ca: bool) -> Server {
+        serve_full(
+            storage,
+            Some(Duration::from_millis(5)),
+            1 << 20,
+            None,
+            auth,
+            Some(mqtt_tls(client_ca)),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn mqtt_over_tls_delivers() {
+        let storage = Arc::new(MockStorage::default());
+        let server = serve_tls_auth(storage.clone(), MqttAuth::default(), false).await;
+        let mut c = tls_client(&server, None).await.unwrap();
+        assert_eq!(connack_code(&mut c, "d1", false, None).await, 0);
+        c.write_all(&publish_qos1(1, b"over tls")).await.unwrap();
+        assert_eq!(read_packet(&mut c).await, Some(puback(1)));
+        assert_eq!(storage.appended_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn plain_mqtt_on_the_tls_port_is_closed() {
+        let server =
+            serve_tls_auth(Arc::new(MockStorage::default()), MqttAuth::default(), false).await;
+        let mut c = TcpStream::connect(server.addr).await.unwrap();
+        c.write_all(&connect("d1", false)).await.unwrap();
+        // The server answers with a TLS alert (not a CONNACK), then closes.
+        let mut seen = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut seen)).await;
+        assert!(matches!(read, Ok(Ok(_)) | Ok(Err(_))), "connection closed");
+        assert_ne!(seen.first(), Some(&CONNACK), "no MQTT session");
+        assert_eq!(seen.first(), Some(&0x15), "TLS alert record");
+    }
+
+    #[tokio::test]
+    async fn mtls_takes_the_certificate_identity_and_refuses_others() {
+        let storage = Arc::new(MockStorage::default());
+        let auth = MqttAuth {
+            mode: MqttAuthMode::Mtls,
+            jwt_secret: None,
+            allowed_topics: Some("device/{id}/#".into()),
+        };
+        let server = serve_tls_auth(storage.clone(), auth, true).await;
+
+        // A device certificate from the CA: CN press-3.
+        let mut c = tls_client(&server, Some("device-cn")).await.unwrap();
+        assert_eq!(connack_code(&mut c, "c1", true, None).await, 0);
+        c.write_all(&publish(true, "device/press-3/t", 1, 1, false, None, b"ok"))
+            .await
+            .unwrap();
+        let (kind, body) = read_packet(&mut c).await.unwrap();
+        assert_eq!((kind, &body[..2]), (PUBACK, &[0u8, 1][..]));
+        c.write_all(&publish(true, "device/press-4/t", 1, 2, false, None, b"no"))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_packet(&mut c).await,
+            Some((PUBACK, vec![0, 2, 0x87, 0]))
+        );
+        assert_eq!(
+            storage.appended.lock().unwrap()[0]
+                .attributes
+                .get("mqtt.identity")
+                .map(String::as_str),
+            Some("press-3")
+        );
+
+        // No certificate, or one from another CA: no MQTT session.
+        for device in [None, Some("intruder")] {
+            let refused = match tls_client(&server, device).await {
+                Err(_) => true,
+                Ok(mut c) => {
+                    let _ = c.write_all(&connect("c2", false)).await;
+                    closed(&mut c).await
+                }
+            };
+            assert!(refused, "device {device:?} must be refused");
+        }
+
+        // A certificate from the CA without CN or SAN: CONNACK not authorized.
+        let mut c = tls_client(&server, Some("device-anon")).await.unwrap();
+        assert_eq!(connack_code(&mut c, "c3", true, None).await, 0x87);
+        assert_eq!(storage.appended_count(), 1);
+    }
 }
