@@ -977,6 +977,17 @@ impl TopicStore {
         Ok(off)
     }
 
+    /// Append messages as one batch; returns `(first_offset, last_offset)`.
+    pub(crate) async fn append_batch(
+        &self,
+        messages: &[StreamMessage],
+    ) -> anyhow::Result<(u64, u64)> {
+        Ok(self
+            .storage
+            .append_batch(&self.topic_name, messages)
+            .await?)
+    }
+
     /// Create a stream reader starting at `start` using WAL tail or CloudReader handoff.
     pub(crate) async fn create_reader(&self, start: StartPosition) -> anyhow::Result<TopicStream> {
         let stream = self.storage.create_reader(&self.topic_name, start).await?;

@@ -175,10 +175,7 @@ impl DanubeService {
         // Edge brokers are the *client* side — they don't host this service.
         // Auth is handled by the standard gRPC interceptor.
         let edge_service = if self.mode != BrokerMode::Edge {
-            let storage = Arc::new(EdgeReplicationStorage::new(
-                self.broker.topic_manager.storage_factory.clone(),
-                self.meta_store.clone(),
-            ));
+            let storage = Arc::new(EdgeReplicationStorage::new(Arc::clone(&self.broker)));
             let topic_cluster =
                 crate::topic_cluster::TopicCluster::new(self.broker.resources.clone());
             Some(EdgeReplicatorServiceImpl::new(

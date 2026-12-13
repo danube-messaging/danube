@@ -2,7 +2,7 @@
 //!
 //! Consolidates all edge ingestion behavior on the broker side:
 //! - gRPC `EdgeReplicatorService` implementation (register, heartbeat, replicate)
-//! - WAL batch ingestion and metadata management
+//! - batch ingestion through the owning topic, deduplicated in memory
 //! - Per-edge state management in Raft
 //!
 //! Authentication is handled by the broker's standard gRPC interceptor.

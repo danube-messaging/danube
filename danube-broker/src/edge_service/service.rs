@@ -504,12 +504,13 @@ impl EdgeReplicatorService for EdgeReplicatorServiceImpl {
                     "ingesting replicated batch"
                 );
 
-                // Write batch directly to WAL (with dedup check)
+                // Write through the owning topic, skipping messages already
+                // written (in-memory watermark, no Raft write per batch).
                 match storage
-                    .ingest_batch(&batch.topic_name, batch.batch_last_offset, stream_messages)
+                    .ingest_batch(&batch.topic_name, stream_messages)
                     .await
                 {
-                    Ok(_last_offset) => {
+                    Ok(_outcome) => {
                         let ack = ReplicateAck {
                             topic_name: batch.topic_name.clone(),
                             acked_offset: batch.batch_last_offset,
@@ -519,15 +520,19 @@ impl EdgeReplicatorService for EdgeReplicatorServiceImpl {
                             break;
                         }
                     }
-                    Err(e) => {
-                        error!(
-                            topic = %batch.topic_name,
-                            error = %e,
-                            "failed to ingest replicated batch"
-                        );
-                        let _ = tx
-                            .send(Err(Status::internal(format!("ingestion failed: {}", e))))
-                            .await;
+                    Err(status) => {
+                        // Unavailable means another broker owns the topic: the
+                        // edge drops its connection and looks the owner up again.
+                        if status.code() == tonic::Code::Unavailable {
+                            debug!(topic = %batch.topic_name, reason = %status.message(), "replicated batch refused, edge must redo the lookup");
+                        } else {
+                            error!(
+                                topic = %batch.topic_name,
+                                error = %status.message(),
+                                "failed to ingest replicated batch"
+                            );
+                        }
+                        let _ = tx.send(Err(status)).await;
                         break;
                     }
                 }
