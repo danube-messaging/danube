@@ -37,6 +37,26 @@
 * **Edge replication no longer resends offset 0 after a restart.** A checkpoint at offset 0 was read as "nothing replicated yet".
 * `mqtt_messages_dropped_total` reports `reason="not_ready"` for topics that are not ready yet (was `transient_error`).
 * **Edge MQTT metrics no longer grow with the number of devices.** `mqtt_messages_received_total` and `mqtt_messages_dropped_total` were labeled with each device's MQTT topic, one time series per device. The `topic` label is now the mapped Danube topic, `_unmapped` or `_session`. The MQTT topic stays on each message (`mqtt.topic`).
+* **Edges can reach TLS clusters.** The edge trusted no CA, so it could not connect to a cluster started with `--auth tls` or `auto-tls`. New `danube up edge` flags: `--cloud-ca-cert` (the CA that signed the cluster certificate; for a public CA, the system bundle), and `--cloud-tls-cert` with `--cloud-tls-key` for mTLS. Env: `DANUBE_CLOUD_CA_CERT`, `DANUBE_CLOUD_TLS_CERT`, `DANUBE_CLOUD_TLS_KEY`; a `--recovery-config` can set `edge.tls`. Connection errors now name their cause (for example an unsupported certificate) instead of a bare "transport error".
+  ```bash
+  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
+    --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
+  ```
+* **Edge MQTT over TLS, and device authentication.** Before, any device that reached port 1883 could publish to any mapped topic, in clear text.
+  * `--mqtt-tls-cert` and `--mqtt-tls-key` turn on MQTT over TLS (port 8883 unless `--mqtt-listen` is given). With `--mqtt-tls-ca`, every device must present a certificate signed by that CA.
+  * `--mqtt-auth jwt`: devices send a Danube JWT as the CONNECT password, signed with `--mqtt-jwt-secret` (a secret of their own, never the cluster's). `--mqtt-auth mtls`: the device certificate is the credential. Bad credentials get CONNACK `0x04` (v3.1.1) or `0x86` (v5).
+  * `--mqtt-allowed-topics 'devices/{id}/#'` limits each device to its own topics; `{id}` is the token subject or the certificate CN (else its first DNS SAN). A publish outside gets v5 PUBACK `0x87`; on v3.1.1 the connection closes.
+  * Each message carries the device identity as `mqtt.identity`, and a device can no longer end another device's session by reusing its client id.
+  * A `jwt` session ends when its token expires (v5 `DISCONNECT 0x87`); the device reconnects with a new token. A token or certificate with an empty identity is refused (CONNACK `0x05`/`0x87`), and an empty certificate CN falls back to the DNS SAN.
+  * A malformed `--mqtt-allowed-topics` stops the edge at start (for example `devices/#/temp`, which would have allowed all of `devices/`).
+  * `danube up edge` warns when MQTT accepts any device on a non-loopback address, or when tokens would cross the network in clear text.
+  ```bash
+  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
+    --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN" \
+    --mqtt-tls-cert mqtt.pem --mqtt-tls-key mqtt-key.pem --mqtt-tls-ca devices-ca.pem \
+    --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#'
+  ```
+* JWT secrets and tokens held in configuration (`--jwt-secret`, `--cloud-token`, `--mqtt-jwt-secret`, the cluster JWT secret) print as `<redacted>` in debug output.
 * Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
 
 <!-- v0.20.0 START -->

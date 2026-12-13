@@ -2,6 +2,7 @@ pub mod dispatch_strategy;
 pub mod jwt;
 pub mod message;
 pub mod metadata;
+pub mod secret;
 pub mod storage;
 pub mod topic_path;
 

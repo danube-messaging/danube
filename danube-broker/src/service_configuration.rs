@@ -61,7 +61,7 @@ pub(crate) struct EdgeConfig {
     /// Inline edge config
     pub(crate) inline: danube_edge::config::EdgeConfig,
     /// Authentication token override (from the `--cloud-token` CLI arg)
-    pub(crate) token_override: Option<String>,
+    pub(crate) token_override: Option<danube_core::secret::Secret>,
 }
 
 /// Local break-glass recovery override configuration (`--recovery-config`).
@@ -191,7 +191,7 @@ impl ServiceConfiguration {
         edge_name: Option<String>,
         cloud_endpoint: String,
         mqtt_addr: Option<String>,
-        token_override: Option<String>,
+        token_override: Option<danube_core::secret::Secret>,
     ) -> Result<Self> {
         let resolved_edge_name = edge_name
             .filter(|n| !n.trim().is_empty())
@@ -213,7 +213,7 @@ impl ServiceConfiguration {
     fn edge_from_loaded(
         base_dir: &Path,
         edge_cfg: danube_edge::config::EdgeConfig,
-        token_override: Option<String>,
+        token_override: Option<danube_core::secret::Secret>,
     ) -> Result<Self> {
         let edge_name = edge_cfg.edge.edge_name.clone();
 
@@ -264,6 +264,50 @@ impl ServiceConfiguration {
     ) {
         if let (Some(mqtt), Some(reserve)) = (edge.mqtt.as_mut(), flag) {
             mqtt.min_free_disk = reserve;
+        }
+    }
+
+    /// Each cloud TLS flag that is set wins over the config's value (a
+    /// `--recovery-config` `edge.tls`).
+    pub(crate) fn override_cloud_tls(
+        edge: &mut danube_edge::config::EdgeConfig,
+        flags: &danube_edge::config::CloudTls,
+    ) {
+        let tls = &mut edge.edge.tls;
+        if flags.ca_cert.is_some() {
+            tls.ca_cert = flags.ca_cert.clone();
+        }
+        if flags.cert.is_some() {
+            tls.cert = flags.cert.clone();
+            tls.key = flags.key.clone();
+        }
+    }
+
+    /// MQTT TLS and device-auth flags: each one that is set wins over the
+    /// config. With TLS from the flags and no --mqtt-listen, MQTT moves to
+    /// 8883.
+    pub(crate) fn override_mqtt_security(
+        edge: &mut danube_edge::config::EdgeConfig,
+        flags: &crate::cli::up::MqttSecurityFlags,
+        listen_flag: Option<&str>,
+    ) {
+        let Some(mqtt) = edge.mqtt.as_mut() else {
+            return;
+        };
+        if let Some(tls) = &flags.tls {
+            mqtt.tls = Some(tls.clone());
+            if listen_flag.is_none() && mqtt.listener == "0.0.0.0:1883" {
+                mqtt.listener = flags.default_listen().to_string();
+            }
+        }
+        if let Some(mode) = flags.auth {
+            mqtt.auth.mode = mode;
+        }
+        if flags.jwt_secret.is_some() {
+            mqtt.auth.jwt_secret = flags.jwt_secret.clone();
+        }
+        if flags.allowed_topics.is_some() {
+            mqtt.auth.allowed_topics = flags.allowed_topics.clone();
         }
     }
 
@@ -474,13 +518,93 @@ mod tests {
     }
 
     #[test]
+    fn mqtt_security_flags_win_and_tls_moves_mqtt_to_8883() {
+        use crate::cli::up::MqttSecurityFlags;
+        use danube_edge::config::{MqttAuthMode, MqttTls};
+        let edge = || {
+            ServiceConfiguration::edge_zero_yaml(
+                Path::new("/tmp/danube-edge"),
+                Some("e1".to_string()),
+                "http://cloud:6650".to_string(),
+                None,
+                None,
+            )
+            .unwrap()
+            .edge_config
+            .unwrap()
+            .inline
+        };
+        let mqtt = |e: &danube_edge::config::EdgeConfig| e.mqtt.clone().unwrap();
+        let tls = MqttTls {
+            cert: "c".into(),
+            key: "k".into(),
+            client_ca: None,
+        };
+
+        // No flags: nothing changes.
+        let mut e = edge();
+        ServiceConfiguration::override_mqtt_security(&mut e, &MqttSecurityFlags::default(), None);
+        assert_eq!(mqtt(&e).listener, "0.0.0.0:1883");
+        assert_eq!(mqtt(&e).tls, None);
+
+        // TLS without --mqtt-listen: 8883. With it: the given address.
+        let flags = MqttSecurityFlags {
+            tls: Some(tls.clone()),
+            auth: Some(MqttAuthMode::Jwt),
+            jwt_secret: Some("s".into()),
+            allowed_topics: Some("d/{id}/#".into()),
+        };
+        let mut e = edge();
+        ServiceConfiguration::override_mqtt_security(&mut e, &flags, None);
+        assert_eq!(mqtt(&e).listener, "0.0.0.0:8883");
+        assert_eq!(mqtt(&e).tls, Some(tls.clone()));
+        assert_eq!(mqtt(&e).auth.mode, MqttAuthMode::Jwt);
+        assert_eq!(mqtt(&e).auth.jwt_secret.as_deref(), Some("s"));
+        assert_eq!(mqtt(&e).auth.allowed_topics.as_deref(), Some("d/{id}/#"));
+
+        let mut e = edge();
+        e.mqtt.as_mut().unwrap().listener = "0.0.0.0:1884".into();
+        ServiceConfiguration::override_mqtt_security(&mut e, &flags, Some("0.0.0.0:1884"));
+        assert_eq!(mqtt(&e).listener, "0.0.0.0:1884");
+    }
+
+    #[test]
+    fn cloud_tls_flags_win_over_recovery_config_field_by_field() {
+        use danube_edge::config::{CloudTls, EdgeConfig};
+        let mut edge = EdgeConfig::from_str(
+            "edge:\n  edge_name: e1\n  cluster_url: https://cloud:6650\n  tls:\n    ca_cert: /etc/yaml-ca.pem\n    cert: /etc/yaml.pem\n    key: /etc/yaml-key.pem\n",
+        )
+        .unwrap();
+        ServiceConfiguration::override_cloud_tls(&mut edge, &CloudTls::default());
+        assert_eq!(
+            edge.edge.tls.ca_cert.as_deref(),
+            Some("/etc/yaml-ca.pem"),
+            "no flag: YAML kept"
+        );
+
+        let flags = CloudTls {
+            ca_cert: Some("/flag-ca.pem".into()),
+            cert: None,
+            key: None,
+        };
+        ServiceConfiguration::override_cloud_tls(&mut edge, &flags);
+        assert_eq!(edge.edge.tls.ca_cert.as_deref(), Some("/flag-ca.pem"));
+        assert_eq!(
+            edge.edge.tls.cert.as_deref(),
+            Some("/etc/yaml.pem"),
+            "unset flag: YAML kept"
+        );
+        assert_eq!(edge.edge.tls.key.as_deref(), Some("/etc/yaml-key.pem"));
+    }
+
+    #[test]
     fn builds_edge_zero_yaml_configuration() {
         let config = ServiceConfiguration::edge_zero_yaml(
             Path::new("/tmp/danube-edge"),
             Some("edge-custom".to_string()),
             "https://cloud.example:6650".to_string(),
             Some("0.0.0.0:1884".to_string()),
-            Some("tok".to_string()),
+            Some("tok".into()),
         )
         .expect("edge zero-YAML config");
 

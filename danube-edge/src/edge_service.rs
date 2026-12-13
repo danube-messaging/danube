@@ -56,6 +56,10 @@ pub struct EdgeService {
     mqtt_listener: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// Free-space guard of the WAL disk (MQTT only, and only with a WAL dir).
     disk_guard: Option<Arc<DiskGuard>>,
+    /// TLS of the MQTT listener; built at boot so bad files stop the edge.
+    mqtt_tls: Option<tokio_rustls::TlsAcceptor>,
+    /// Device authentication and topic rule of the MQTT listener.
+    device_auth: Option<crate::mqtt::auth::DeviceAuth>,
 }
 
 impl std::fmt::Debug for EdgeService {
@@ -82,7 +86,7 @@ impl EdgeService {
         config: EdgeConfig,
         storage_factory: StorageFactory,
         metadata_store: Arc<dyn MetadataStore>,
-        token_override: Option<String>,
+        token_override: Option<danube_core::secret::Secret>,
         wal_dir: Option<PathBuf>,
     ) -> Result<Self> {
         // Resolve token: CLI override > config file
@@ -90,9 +94,14 @@ impl EdgeService {
 
         // --- Replicator ---
         let cloud_client = Arc::new(
-            EdgeCloudClient::new(&config.edge.cluster_url, &config.edge.edge_name, &token)
-                .await
-                .map_err(|e| anyhow::anyhow!("failed to create edge cloud client: {}", e))?,
+            EdgeCloudClient::new(
+                &config.edge.cluster_url,
+                &config.edge.edge_name,
+                &token,
+                &config.edge.tls,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("failed to create edge cloud client: {}", e))?,
         );
 
         let replicator_config = EdgeReplicatorConfig {
@@ -117,6 +126,19 @@ impl EdgeService {
         let disk_guard = match (&config.mqtt, wal_dir) {
             (Some(mqtt), Some(dir)) => Some(DiskGuard::new(dir, mqtt.min_free_disk)),
             _ => None,
+        };
+
+        let (mqtt_tls, device_auth) = match &config.mqtt {
+            Some(mqtt) => {
+                mqtt.auth.validate(mqtt.tls.as_ref())?;
+                let tls = mqtt
+                    .tls
+                    .as_ref()
+                    .map(crate::mqtt::tls::build_acceptor)
+                    .transpose()?;
+                (tls, Some(crate::mqtt::auth::DeviceAuth::new(&mqtt.auth)))
+            }
+            None => (None, None),
         };
 
         let (ingester, router) = if let Some(ref mqtt) = config.mqtt {
@@ -175,6 +197,8 @@ impl EdgeService {
             mqtt_shutdown: shutdown_tx,
             mqtt_listener: std::sync::Mutex::new(None),
             disk_guard,
+            mqtt_tls,
+            device_auth,
         })
     }
 
@@ -353,17 +377,24 @@ impl EdgeService {
 
             // Spawn MQTT TCP listener (with connection limit + shutdown)
             let listener_addr = mqtt_config.listener.clone();
-            let max_payload_size = mqtt_config.max_payload_size;
             let max_connections = mqtt_config.max_connections;
-            let router_clone = router.clone();
-            let ingester_clone = ingester.clone();
+            let env = Arc::new(crate::mqtt::session::SessionEnv {
+                router: router.clone(),
+                ingester: ingester.clone(),
+                max_payload_size: mqtt_config.max_payload_size,
+                registry: Default::default(),
+                auth: self
+                    .device_auth
+                    .clone()
+                    .unwrap_or_else(|| crate::mqtt::auth::DeviceAuth::new(&Default::default())),
+            });
+            let tls = self.mqtt_tls.clone();
             let listener_shutdown = shutdown_rx.clone();
             let listener = tokio::spawn(async move {
                 crate::mqtt::server::start_listener(
                     &listener_addr,
-                    router_clone,
-                    ingester_clone,
-                    max_payload_size,
+                    env,
+                    tls,
                     max_connections,
                     listener_shutdown,
                 )
@@ -376,7 +407,7 @@ impl EdgeService {
             info!(
                 edge_name = %edge_name,
                 listener = %mqtt_config.listener,
-                max_payload_size,
+                max_payload_size = mqtt_config.max_payload_size,
                 max_connections,
                 "MQTT gateway started"
             );

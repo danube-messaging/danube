@@ -14,6 +14,8 @@ target/
 
 # certificates used for TLS support 
 *.pem
+# Test-only certificates for the MQTT TLS tests (see its README).
+!danube-edge/src/mqtt/testdata/*.pem
 
 # etcd data and danube data are used for local testing
 etcd-data/

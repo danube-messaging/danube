@@ -39,7 +39,7 @@ fn parse_full_config() {
 
     assert_eq!(config.edge.edge_name, "test-edge");
     assert_eq!(config.edge.cluster_url, "http://cluster:6650");
-    assert_eq!(config.edge.token, "secret");
+    assert_eq!(config.edge.token.expose(), "secret");
     assert_eq!(config.edge.heartbeat_interval_ms, 15000);
     assert_eq!(
         config.edge.heartbeat_interval(),
@@ -78,7 +78,7 @@ fn parse_minimal_config_uses_defaults() {
 
     assert_eq!(config.edge.edge_name, "edge-minimal");
     assert_eq!(config.edge.cluster_url, "http://localhost:6650");
-    assert_eq!(config.edge.token, ""); // default empty
+    assert_eq!(config.edge.token.expose(), ""); // default empty
     assert_eq!(config.edge.heartbeat_interval_ms, 30_000); // default
 
     // Replicator uses defaults
@@ -179,7 +179,7 @@ fn zero_yaml_builds_single_ingest_topic_config() {
         "edge1".to_string(),
         "http://127.0.0.1:6650".to_string(),
         "0.0.0.0:1883".to_string(),
-        String::new(),
+        Default::default(),
     );
 
     assert_eq!(config.edge.edge_name, "edge1");
@@ -257,4 +257,101 @@ mqtt:
 fn validate_namespaces_no_mqtt_section() {
     let config = EdgeConfig::from_str(MINIMAL_CONFIG).unwrap();
     assert!(config.validate_namespaces().is_empty());
+}
+
+#[test]
+fn cloud_tls_defaults_to_none_and_parses_from_yaml() {
+    let config = EdgeConfig::from_str(MINIMAL_CONFIG).unwrap();
+    assert_eq!(config.edge.tls, CloudTls::default());
+    let yaml = r##"
+edge:
+  edge_name: "factory-01"
+  cluster_url: "https://cloud:6650"
+  tls:
+    ca_cert: "/etc/danube/ca.pem"
+"##;
+    let config = EdgeConfig::from_str(yaml).unwrap();
+    assert_eq!(
+        config.edge.tls.ca_cert.as_deref(),
+        Some("/etc/danube/ca.pem")
+    );
+    assert!(config.edge.tls.validate().is_ok());
+}
+
+#[test]
+fn cloud_tls_client_certificate_needs_key_and_ca() {
+    let s = |v: &str| Some(v.to_string());
+    let ok = CloudTls {
+        ca_cert: s("ca"),
+        cert: s("c"),
+        key: s("k"),
+    };
+    assert!(ok.validate().is_ok());
+    let no_key = CloudTls {
+        ca_cert: s("ca"),
+        cert: s("c"),
+        key: None,
+    };
+    assert!(no_key
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("needs its key"));
+    let no_cert = CloudTls {
+        ca_cert: s("ca"),
+        cert: None,
+        key: s("k"),
+    };
+    assert!(no_cert
+        .validate()
+        .unwrap_err()
+        .to_string()
+        .contains("needs its certificate"));
+    let no_ca = CloudTls {
+        ca_cert: None,
+        cert: s("c"),
+        key: s("k"),
+    };
+    assert!(no_ca.validate().unwrap_err().to_string().contains("CA"));
+}
+
+#[test]
+fn topic_rule_syntax_is_checked() {
+    for ok in [
+        "devices/{id}/#",
+        "#",
+        "+/telemetry",
+        "plant-7/{id}",
+        "a/+/+/b",
+        "dev-{id}/#",
+    ] {
+        assert!(validate_topic_filter(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "devices/#/temp",
+        "devices/x#",
+        "devices/{id}+/temp",
+        "a+/b",
+        "devices/{ID}/#",
+        "devices/{id/#",
+    ] {
+        assert!(validate_topic_filter(bad).is_err(), "{bad}");
+    }
+    // validate() applies it, so the edge does not start with a bad rule.
+    let auth = MqttAuth {
+        mode: MqttAuthMode::Jwt,
+        jwt_secret: Some("s".into()),
+        allowed_topics: Some("devices/#/temp".into()),
+    };
+    let err = auth.validate(None).unwrap_err().to_string();
+    assert!(err.contains("'#' must be the last level"), "{err}");
+}
+
+#[test]
+fn debug_output_redacts_the_cloud_token() {
+    let config = EdgeConfig::from_str(FULL_CONFIG).unwrap();
+    let out = format!("{config:?}");
+    assert!(!out.contains("secret\""), "{out}");
+    assert!(out.contains("<redacted>"));
 }

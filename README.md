@@ -75,9 +75,12 @@ Danube also covers both ends of a data pipeline, with no extra services.
 
 ```bash
 danube up edge --data-dir ./edge --name plant-7 \
-  --cloud-endpoint https://danube.example.com:6650
+  --cloud-endpoint https://danube.example.com:6650 \
+  --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
 # devices publish to port 1883, the cluster reads /plant-7/ingest
 ```
+
+Devices can connect over TLS and authenticate with a token or a certificate, each limited to its own topics (`--mqtt-tls-cert`, `--mqtt-auth jwt|mtls`, `--mqtt-allowed-topics 'devices/{id}/#'`).
 
 **Lakehouse: topics become Apache Iceberg tables.** On a cluster with object or shared-filesystem storage, the broker that owns a topic writes it to Iceberg, so Spark, Trino, DuckDB, Snowflake or Athena can query it. No Kafka Connect, no Flink job.
 

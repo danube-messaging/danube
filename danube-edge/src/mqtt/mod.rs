@@ -18,8 +18,10 @@
 //!                     WAL append_batch() → EdgeReplicator → Cloud
 //! ```
 
+pub mod auth;
 pub mod bridge;
 pub mod ingester;
 pub mod metrics;
 pub mod server;
 pub mod session;
+pub mod tls;

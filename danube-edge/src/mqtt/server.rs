@@ -13,25 +13,26 @@
 
 use std::sync::Arc;
 
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
-use tracing::{error, info, warn};
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, error, info, warn};
 
-use crate::mqtt::bridge::TopicRouter;
-use crate::mqtt::ingester::MqttIngester;
 use crate::mqtt::metrics;
+use crate::mqtt::session::{self, SessionEnv, CONNECT_TIMEOUT};
 
-/// Start the MQTT TCP listener.
+/// Start the MQTT listener.
 ///
 /// Runs until the `shutdown` token is cancelled, accepting connections
 /// and spawning session tasks (up to `max_connections` concurrently).
+/// With `tls`, every connection is a TLS connection (MQTT over TLS, port
+/// 8883); the handshake counts toward the CONNECT timeout.
 /// After shutdown it returns once every session has finished (sessions get
 /// the same signal and send their pending `PUBACK`s first).
 pub async fn start_listener(
     addr: &str,
-    router: Arc<TopicRouter>,
-    ingester: Arc<MqttIngester>,
-    max_payload_size: usize,
+    env: Arc<SessionEnv>,
+    tls: Option<TlsAcceptor>,
     max_connections: usize,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -39,8 +40,10 @@ pub async fn start_listener(
         Ok(l) => {
             info!(
                 addr = %addr,
+                tls = tls.is_some(),
+                auth = env.auth.mode().as_str(),
                 max_connections,
-                max_payload_size,
+                max_payload_size = env.max_payload_size,
                 "MQTT server listening"
             );
             l
@@ -52,7 +55,6 @@ pub async fn start_listener(
     };
 
     let semaphore = Arc::new(Semaphore::new(max_connections));
-    let registry = Arc::new(super::session::SessionRegistry::default());
 
     loop {
         // Check shutdown before blocking on accept
@@ -87,17 +89,14 @@ pub async fn start_listener(
                             }
                         };
 
-                        let router = router.clone();
-                        let ingester = ingester.clone();
+                        let env = env.clone();
+                        let tls = tls.clone();
                         let session_shutdown = shutdown.clone();
-                        let registry = registry.clone();
                         tokio::spawn(async move {
-                            super::session::run_session(
-                                socket, peer, router, ingester, max_payload_size,
-                                session_shutdown,
-                                registry,
-                            )
-                            .await;
+                            match tls {
+                                None => session::run_session(socket, peer, None, env, session_shutdown).await,
+                                Some(acceptor) => serve_tls(acceptor, socket, peer, env, session_shutdown).await,
+                            }
                             // Permit drops here → frees the semaphore slot
                             drop(permit);
                         });
@@ -109,4 +108,41 @@ pub async fn start_listener(
             }
         }
     }
+}
+
+/// TLS handshake (bounded by the CONNECT timeout and by shutdown), then the
+/// MQTT session with the client certificate's identity.
+pub(crate) async fn serve_tls(
+    acceptor: TlsAcceptor,
+    socket: TcpStream,
+    peer: std::net::SocketAddr,
+    env: Arc<SessionEnv>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let handshake = tokio::select! {
+        r = tokio::time::timeout(CONNECT_TIMEOUT, acceptor.accept(socket)) => r,
+        _ = session::shutdown_signal(&mut shutdown) => return,
+    };
+    let stream = match handshake {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            // Bad or missing client certificate, wrong CA, plain MQTT on the
+            // TLS port: the device fixes its side.
+            warn!(peer = %peer, error = %e, "MQTT TLS handshake failed");
+            metrics::message_dropped(metrics::SESSION, "tls_handshake_failed");
+            return;
+        }
+        Err(_) => {
+            debug!(peer = %peer, "MQTT TLS handshake not finished in time, closing");
+            metrics::message_dropped(metrics::SESSION, "connect_timeout");
+            return;
+        }
+    };
+    let cert_identity = stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .and_then(|cert| crate::mqtt::tls::cert_identity(cert));
+    session::run_session(stream, peer, cert_identity, env, shutdown).await;
 }
