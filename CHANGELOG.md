@@ -1,88 +1,55 @@
-## Unreleased
+<!-- v0.21.0 START -->
+## v0.21.0 - 2026-12-13
 
-### Edge MQTT gateway
+**The edge MQTT gateway is ready for production: no message lost on the gateway, secure devices, your own topic mappings, and the whole fleet visible from the cluster.**
 
-* **MQTT v5 devices can connect.** The gateway's v5 `CONNACK` was missing a required field, so v5 clients (for example `rumqttc`, `mosquitto_pub -V 5`) hung at connect; only v3.1.1 worked. Fixed by moving to `mqtt-frame` 0.2, which also rejects malformed packets with an error instead of a panic.
-* A real-MQTT test (v3.1.1 and v5.0, device to edge to cluster) now runs in the edge CI workflow.
-* **Edge nodes need the `Replicate` permission on clusters with auth.** Before, any valid token could register any edge name and write into any topic through edge replication. Now registration and heartbeats need `Replicate` on namespace `/{edge-name}`, and replicated data needs it on each topic, which must be one the edge registered. Clusters without auth are not affected.
+### 📡 Nothing lost at the edge
+
+* **A QoS 1 acknowledgement means the message is on the gateway's disk**, and it reaches the cluster in order through network outages and reboots. An edge that starts without the cluster keeps accepting messages and catches up when the link returns.
+* **The edge disk takes care of itself.** Replicated data is removed automatically; data not yet in the cluster is never deleted, and a full disk refuses new messages instead (`--min-free-disk`).
+* **MQTT 5 devices connect**, and the gateway handles the protocol properly: session takeover, topic aliases, clear refusals for what it does not support (QoS 2, retained messages).
+
+### 🔒 Secure devices and edges
+
+```bash
+danube up edge --data-dir /var/lib/danube-edge --name plant-7 \
+  --cloud-endpoint https://cloud:6650 --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN" \
+  --mqtt-tls-cert mqtt.pem --mqtt-tls-key mqtt-key.pem \
+  --mqtt-auth jwt --mqtt-jwt-secret "$DEVICE_SECRET" --mqtt-allowed-topics 'devices/{id}/#'
+```
+
+* **Devices:** MQTT over TLS, a token or certificate per device, and each device limited to its own topics. Messages carry the device identity.
+* **Edges:** connect to TLS clusters (`--cloud-ca-cert`), and on clusters with auth, an edge may only write to its own namespace.
+
+### 🗺️ Your own topics, from a file
+
+* `--edge-config plant-7.yaml` routes MQTT topics to Danube topics of your choice, with schema validation at the edge. The file is checked strictly, and `--dry-run` checks a change before you restart. Removing a mapping never strands messages that are not in the cluster yet.
+
+### 👀 The fleet, from the cluster
+
+```bash
+danube edge list               # online or stale, last seen, topics
+danube edge status plant-7     # topics and schemas of one edge
+```
+
+* Also available to AI assistants through the read-only MCP tools `list_edges` and `edge_status`, and as Prometheus metrics on each edge.
+
+### ⚡ Gentle on the cluster
+
+* Edges send fewer, larger batches and no longer write to the cluster's metadata log for every batch or heartbeat, so one cluster serves hundreds of edges.
+* Fixed: the subscription lag metric froze for shared and key-shared subscriptions when no consumer was connected.
+
+### ⚠️ Upgrade notes
+
+* **Clusters with auth:** an edge token now needs the `Replicate` permission on the edge's namespace. Grant it before upgrading the cluster, or the edge stops replicating:
   ```bash
   danube auth role create edge-replicator --permissions Replicate
   danube auth binding create plant-7-edge --principal-type service_account \
     --principal-name plant-7 --roles edge-replicator --scope namespace --resource plant-7
   ```
-* A replicated batch with a malformed message is refused instead of ending the replication stream with a panic.
-* **QoS 1 `PUBACK` now means the message is on the edge disk.** Before, the edge acknowledged a message as soon as it was buffered in memory, so a crash or power loss could lose acknowledged messages. Now `PUBACK` follows the WAL write and its `fdatasync`. If the write fails, no `PUBACK` is sent and the device retries. For slow disks, `--mqtt-durability os-cache` acknowledges after the OS cache write (survives a crash, not a power loss).
-  ```bash
-  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint http://cloud:6650 \
-    --mqtt-durability os-cache
-  ```
-* Writes start as soon as a message arrives and batch up under load, so `PUBACK` latency stays low (about 1.5 ms per message one at a time in local tests), instead of waiting for a batch timer. `mqtt.ingestion.batch_timeout_ms` is now only a fallback.
-* On SIGTERM the edge writes buffered MQTT messages and sends their `PUBACK`s before it exits. Before, nothing triggered that flush.
-* **Edges send fewer, larger batches to the cluster**, so one cluster can serve many edges. A batch now goes out at 1000 messages, about 1 MiB, or 2 s after its oldest message, whichever comes first (was 100 messages, or 1 s without a new message). 20,000 MQTT messages now reach the cluster in 20 batches instead of 200, and a slow, steady stream no longer waits for a full batch: it arrives within about 2 s. Tune with `replicator.batch_size`, `replicator.batch_timeout_ms` and the new `replicator.max_batch_bytes`.
-* **Custom MQTT mappings from a file: `danube up edge --edge-config FILE`.** Read once at startup; to change the mappings, edit the file and restart the edge. The file holds only `topic_mappings`, and is checked strictly: unknown keys, bad MQTT patterns, topics outside `/{edge-name}/`, duplicate patterns, braces in a pattern (use `+`), an empty `schema_subject`, bad `$n` captures, and mappings to one topic that disagree on schema or validation stop the edge, with every problem listed. `--dry-run` checks a changed file and prints the mappings. It wins over mappings in `--recovery-config`; without it, all MQTT goes to `/{edge-name}/ingest` as before.
-  ```yaml
-  # /etc/danube/plant-7.yaml
-  topic_mappings:
-    - mqtt_pattern: "sensors/+/telemetry"
-      danube_topic: "/plant-7/telemetry"
-      schema_subject: "telemetry-events"
-      validation_policy: enforce
-      extract_attributes: { device_id: "$1" }
-  ```
-  ```bash
-  danube up edge --data-dir /var/lib/danube-edge --name plant-7 \
-    --cloud-endpoint https://cloud:6650 --edge-config /etc/danube/plant-7.yaml
-  ```
-* **A removed mapping no longer strands messages.** Before, the edge replicated only the topics of its current mappings, so messages of a topic whose mapping was removed stayed on the edge disk. Now the edge replicates such a topic at boot until all its messages are in the cloud, then stops.
-* **See the edge fleet from the cluster: `danube edge list | status | remove`.** Any cluster broker answers, from the edge registry in Raft. `remove` forgets a decommissioned edge and keeps its cloud topics; an edge that is still online needs `--force`. MCP gains the read-only tools `list_edges` and `edge_status`.
-  ```bash
-  danube edge list
-  # NAME     STATE    LAST SEEN   TOPICS   CONFIG
-  # plant-7  online   6s ago           1        1
-  danube edge status plant-7
-  ```
-* New edge metrics: `edge_replicator_batches_sent_total`, `edge_replicator_messages_sent_total`, `edge_replicator_batch_errors_total` and `edge_replicator_connected` (per topic: 1 after a batch is acknowledged, 0 after a failed attempt).
-* **Edge heartbeats write to Raft at most once every 5 minutes per edge**, instead of every 30 s. The cluster stores an edge's last-seen time only when the stored one is 5 minutes old, so hundreds of edges no longer add steady Raft load. Registration and schema changes are still written at once.
-* **Replicated batches no longer write to Raft.** The cluster wrote a dedup marker to Raft for every edge batch. Now the topic's owner keeps it in memory and rebuilds it from the new `edge.offset` attribute of the topic's last message. Resent messages are filtered one by one, so a resend with different batch boundaries no longer writes duplicates.
-* **An edge that starts without the cloud now works.** Before, if the cloud was unreachable at boot, every MQTT topic stayed not ready until a restart, even after the WAN came back, because nothing retried the registration. Now the edge retries in the background, and caches the last confirmed registration locally, so a reboot during an outage keeps accepting MQTT into the edge WAL and replicates once the cloud is back. A topic without a schema is accepted offline even on a first boot.
-* **MQTT protocol fixes in the edge gateway:**
-  * A connection must send `CONNECT` within 10 s, so idle sockets cannot use up `max_connections`.
-  * A device that reconnects with the same client id replaces its old session instead of running next to it.
-  * MQTT v5 `CONNACK` now tells clients what the gateway supports (QoS 1, no retained messages, the maximum packet size, 64 topic aliases), and assigns a client id when the client sent none.
-  * MQTT v5 topic aliases work.
-  * QoS 2 publishes are refused (v5 `DISCONNECT 0x9B`) instead of leaving the device waiting forever. A v5 retained publish is refused too (`0x9A`); on v3.1.1 the retain flag is ignored, as before.
-  * `UNSUBSCRIBE` gets an `UNSUBACK`, and an oversized packet gets v5 `DISCONNECT 0x95`. On v5, every close by the gateway now sends `DISCONNECT` with a reason code.
-  * Payloads are no longer copied on the way to the WAL.
-* **The edge WAL is trimmed once replicated.** Before, an edge never removed WAL files, so even a healthy, always-online edge filled its disk. Now a WAL file is removed once all of its messages are in the cloud, after a short history (1 hour, at most 1 GiB per topic); unreplicated messages are never removed. Edge WAL files rotate at 64 MiB or hourly, so space comes back soon after replication. `danube up edge --dry-run` shows the policy.
-* **A full edge disk refuses new messages instead of failing.** Below a free-space reserve on the WAL disk, QoS 1 publishes get no `PUBACK` (devices retry) and QoS 0 publishes are dropped and counted (`reason="disk_full"`). Unreplicated data is never deleted. Set the reserve with `danube up edge --min-free-disk 2GiB` (or a percentage, default `5%`, env `DANUBE_EDGE_MIN_FREE_DISK`; without the flag, `mqtt.min_free_disk` of a `--recovery-config` applies). New metrics: `edge_wal_disk_free_bytes`, `edge_wal_disk_total_bytes`, `edge_wal_disk_low`, and `edge_wal_head_offset` / `edge_replicated_offset` per topic (their difference is the unreplicated backlog).
-* **Edge nodes refuse Danube producers and consumers.** MQTT is the only way into an edge, and the cluster the only way out; the edge's port answers producer, consumer and topic-lookup calls with "edge nodes ingest MQTT only". This removes the start-up warning about local MQTT topics and the "No topics found" error local consumers used to get.
-* **`danube_subscription_lag_messages` keeps updating when no consumer is connected.** For shared and key-shared subscriptions the metric froze at its last value once the last consumer left, so a backlog building up with nobody consuming was invisible (exclusive and fail-over were already right).
-* **Edge registration recovers without a restart.** An edge started before its cloud namespace existed kept the rejected topics not ready until restarted; it now retries registration until every topic is accepted. A schema registered (or removed and re-created, even with the same content) after the edge registered now makes the topic ready at the next heartbeat.
-* **Edge shutdown no longer waits for idle sockets.** A connection that had not sent `CONNECT` held SIGTERM up for 10 s.
-* **Edge replication no longer resends offset 0 after a restart.** A checkpoint at offset 0 was read as "nothing replicated yet".
-* `mqtt_messages_dropped_total` reports `reason="not_ready"` for topics that are not ready yet (was `transient_error`).
-* **Edge MQTT metrics no longer grow with the number of devices.** `mqtt_messages_received_total` and `mqtt_messages_dropped_total` were labeled with each device's MQTT topic, one time series per device. The `topic` label is now the mapped Danube topic, `_unmapped` or `_session`. The MQTT topic stays on each message (`mqtt.topic`).
-* **Edges can reach TLS clusters.** The edge trusted no CA, so it could not connect to a cluster started with `--auth tls` or `auto-tls`. New `danube up edge` flags: `--cloud-ca-cert` (the CA that signed the cluster certificate; for a public CA, the system bundle), and `--cloud-tls-cert` with `--cloud-tls-key` for mTLS. Env: `DANUBE_CLOUD_CA_CERT`, `DANUBE_CLOUD_TLS_CERT`, `DANUBE_CLOUD_TLS_KEY`; a `--recovery-config` can set `edge.tls`. Connection errors now name their cause (for example an unsupported certificate) instead of a bare "transport error".
-  ```bash
-  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
-    --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN"
-  ```
-* **Edge MQTT over TLS, and device authentication.** Before, any device that reached port 1883 could publish to any mapped topic, in clear text.
-  * `--mqtt-tls-cert` and `--mqtt-tls-key` turn on MQTT over TLS (port 8883 unless `--mqtt-listen` is given). With `--mqtt-tls-ca`, every device must present a certificate signed by that CA.
-  * `--mqtt-auth jwt`: devices send a Danube JWT as the CONNECT password, signed with `--mqtt-jwt-secret` (a secret of their own, never the cluster's). `--mqtt-auth mtls`: the device certificate is the credential. Bad credentials get CONNACK `0x04` (v3.1.1) or `0x86` (v5).
-  * `--mqtt-allowed-topics 'devices/{id}/#'` limits each device to its own topics; `{id}` is the token subject or the certificate CN (else its first DNS SAN). A publish outside gets v5 PUBACK `0x87`; on v3.1.1 the connection closes.
-  * Each message carries the device identity as `mqtt.identity`, and a device can no longer end another device's session by reusing its client id.
-  * A `jwt` session ends when its token expires (v5 `DISCONNECT 0x87`); the device reconnects with a new token. A token or certificate with an empty identity is refused (CONNACK `0x05`/`0x87`), and an empty certificate CN falls back to the DNS SAN.
-  * A malformed `--mqtt-allowed-topics` stops the edge at start (for example `devices/#/temp`, which would have allowed all of `devices/`).
-  * `danube up edge` warns when MQTT accepts any device on a non-loopback address, or when tokens would cross the network in clear text.
-  ```bash
-  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint https://cloud:6650 \
-    --cloud-ca-cert ca.pem --cloud-token "$EDGE_TOKEN" \
-    --mqtt-tls-cert mqtt.pem --mqtt-tls-key mqtt-key.pem --mqtt-tls-ca devices-ca.pem \
-    --mqtt-auth mtls --mqtt-allowed-topics 'devices/{id}/#'
-  ```
-* JWT secrets and tokens held in configuration (`--jwt-secret`, `--cloud-token`, `--mqtt-jwt-secret`, the cluster JWT secret) print as `<redacted>` in debug output.
-* Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
+* **Slow edge disks:** a QoS 1 acknowledgement now waits for the disk sync. If that is too slow, `--mqtt-durability os-cache` acknowledges after the OS cache write (survives a crash, not a power loss).
+* Edges and clusters of 0.20 and 0.21 work together, so you can upgrade the cluster first and the edges later.
+<!-- v0.21.0 END -->
 
 <!-- v0.20.0 START -->
 ## v0.20.0 - 2026-12-12
