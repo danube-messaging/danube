@@ -14,7 +14,8 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 ## Invariants
 
 - MQTT lives only here and in the edge boot path. Never wire this crate or `mqtt-frame` into `up cluster` or `up standalone`, and never make an edge node a cloud Raft member (ADR 0012).
-- Ingest only: SUBSCRIBE is rejected (SUBACK `0x80`). No retained messages, MQTT subscriber queues or QoS 2.
+- Ingest only: SUBSCRIBE is rejected (SUBACK `0x80`), UNSUBSCRIBE gets UNSUBACK. No retained messages, MQTT subscriber queues or QoS 2: a QoS 2 PUBLISH closes the session (v5 DISCONNECT `0x9B`), a v5 retained PUBLISH too (`0x9A`, CONNACK says retain is unavailable).
+- `src/mqtt/session.rs` protocol rules: CONNECT within 10 s, one session per client id (a reconnect takes over, v5 `0x8E`), v5 CONNACK advertises max QoS 1 / no retain / max packet size / 64 topic aliases, and every server-side close on v5 sends DISCONNECT with its reason code. Tests: `session_test.rs` (raw packets over TCP).
 - Device topics are consolidated. Never create one cloud topic per device or per MQTT topic.
 - QoS 1 PUBACK is sent only after the message's WAL batch is synced (`CommitTicket` in `mqtt/ingester.rs`, fsync by default, `--mqtt-durability os-cache` by flag). Never send PUBACK before the ticket resolves `Ok`, and keep PUBACKs in PUBLISH order (`mqtt/session.rs` writer task). ADR 0012.
 - One flusher writes the buffers (natural batching, `flush_lock`); do not hold the buffer lock across a WAL write.

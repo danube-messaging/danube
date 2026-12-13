@@ -52,6 +52,7 @@ pub async fn start_listener(
     };
 
     let semaphore = Arc::new(Semaphore::new(max_connections));
+    let registry = Arc::new(super::session::SessionRegistry::default());
 
     loop {
         // Check shutdown before blocking on accept
@@ -89,10 +90,12 @@ pub async fn start_listener(
                         let router = router.clone();
                         let ingester = ingester.clone();
                         let session_shutdown = shutdown.clone();
+                        let registry = registry.clone();
                         tokio::spawn(async move {
                             super::session::run_session(
                                 socket, peer, router, ingester, max_payload_size,
                                 session_shutdown,
+                                registry,
                             )
                             .await;
                             // Permit drops here → frees the semaphore slot

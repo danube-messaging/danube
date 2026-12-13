@@ -21,6 +21,14 @@
 * **Edges send fewer, larger batches to the cluster**, so one cluster can serve many edges. A batch now goes out at 1000 messages, about 1 MiB, or 2 s after its oldest message, whichever comes first (was 100 messages, or 1 s without a new message). 20,000 MQTT messages now reach the cluster in 20 batches instead of 200, and a slow, steady stream no longer waits for a full batch: it arrives within about 2 s. Tune with `replicator.batch_size`, `replicator.batch_timeout_ms` and the new `replicator.max_batch_bytes`.
 * **Replicated batches no longer write to Raft.** The cluster wrote a dedup marker to Raft for every edge batch. Now the topic's owner keeps it in memory and rebuilds it from the new `edge.offset` attribute of the topic's last message. Resent messages are filtered one by one, so a resend with different batch boundaries no longer writes duplicates.
 * **An edge that starts without the cloud now works.** Before, if the cloud was unreachable at boot, every MQTT topic stayed not ready until a restart, even after the WAN came back, because nothing retried the registration. Now the edge retries in the background, and caches the last confirmed registration locally, so a reboot during an outage keeps accepting MQTT into the edge WAL and replicates once the cloud is back. A topic without a schema is accepted offline even on a first boot.
+* **MQTT protocol fixes in the edge gateway:**
+  * A connection must send `CONNECT` within 10 s, so idle sockets cannot use up `max_connections`.
+  * A device that reconnects with the same client id replaces its old session instead of running next to it.
+  * MQTT v5 `CONNACK` now tells clients what the gateway supports (QoS 1, no retained messages, the maximum packet size, 64 topic aliases), and assigns a client id when the client sent none.
+  * MQTT v5 topic aliases work.
+  * QoS 2 publishes are refused (v5 `DISCONNECT 0x9B`) instead of leaving the device waiting forever. A v5 retained publish is refused too (`0x9A`); on v3.1.1 the retain flag is ignored, as before.
+  * `UNSUBSCRIBE` gets an `UNSUBACK`, and an oversized packet gets v5 `DISCONNECT 0x95`. On v5, every close by the gateway now sends `DISCONNECT` with a reason code.
+  * Payloads are no longer copied on the way to the WAL.
 * Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
 
 <!-- v0.20.0 START -->

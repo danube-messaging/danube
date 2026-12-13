@@ -20,15 +20,21 @@
 //!   messages per connection and pushes back on the device when full.
 //! - **Shutdown**: on the server shutdown signal the reader stops; the final
 //!   ingester flush resolves pending tickets so their `PUBACK`s still go out.
+//! - **Protocol hygiene**: `CONNECT` must arrive within `CONNECT_TIMEOUT`
+//!   (idle sockets cannot hold connection slots); a reconnect with the same
+//!   client id takes over the old session (MQTT 3.1.4-2); v5 `CONNACK`
+//!   advertises what the gateway supports (QoS 1, no retain, packet size,
+//!   topic aliases); QoS 2 and (on v5) retain are refused; `UNSUBSCRIBE` gets
+//!   `UNSUBACK`. On v5 every server-side close sends `DISCONNECT` with its
+//!   reason code.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use futures::stream::SplitSink;
 use futures::{SinkExt, StreamExt};
-use mqtt_frame::packet::{ConnAck, PubAck};
-use mqtt_frame::{MqttCodec, MqttPacket, ProtocolLevel};
+use mqtt_frame::packet::{ConnAck, ConnAckProperties, Disconnect, PubAck, Publish, UnsubAck};
+use mqtt_frame::{MqttCodec, MqttError, MqttPacket, ProtocolLevel};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::codec::Framed;
@@ -51,6 +57,110 @@ const MAX_PENDING_OUTGOING: usize = 256;
 /// How long a closing session waits for its pending `PUBACK`s to be sent.
 const WRITER_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Time a new connection has to send `CONNECT` (short in tests).
+const CONNECT_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Topic aliases a v5 client may use per connection (advertised in CONNACK).
+pub(crate) const TOPIC_ALIAS_MAXIMUM: u16 = 64;
+
+/// MQTT v5 reason codes the gateway sends.
+mod reason {
+    pub const MALFORMED_PACKET: u8 = 0x81;
+    pub const PROTOCOL_ERROR: u8 = 0x82;
+    pub const SERVER_SHUTTING_DOWN: u8 = 0x8B;
+    pub const KEEP_ALIVE_TIMEOUT: u8 = 0x8D;
+    pub const SESSION_TAKEN_OVER: u8 = 0x8E;
+    pub const TOPIC_ALIAS_INVALID: u8 = 0x94;
+    pub const PACKET_TOO_LARGE: u8 = 0x95;
+    pub const RETAIN_NOT_SUPPORTED: u8 = 0x9A;
+    pub const QOS_NOT_SUPPORTED: u8 = 0x9B;
+    /// UNSUBACK: the gateway never has subscriptions.
+    pub const NO_SUBSCRIPTION_EXISTED: u8 = 0x11;
+}
+
+/// Live sessions by client id, so a reconnecting client replaces its stale
+/// session (MQTT 3.1.4-2) instead of running next to it.
+#[derive(Debug, Default)]
+pub struct SessionRegistry {
+    sessions: std::sync::Mutex<std::collections::HashMap<String, (u64, watch::Sender<bool>)>>,
+    next_id: std::sync::atomic::AtomicU64,
+}
+
+impl SessionRegistry {
+    /// Register a session for `client_id`, telling a previous one to close.
+    /// Returns this session's id and its takeover signal.
+    fn register(&self, client_id: &str) -> (u64, watch::Receiver<bool>) {
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = watch::channel(false);
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, old)) = sessions.insert(client_id.to_string(), (id, tx)) {
+            let _ = old.send(true);
+        }
+        (id, rx)
+    }
+
+    /// Forget the session, unless a newer one already took its place.
+    fn unregister(&self, client_id: &str, id: u64) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        if sessions.get(client_id).is_some_and(|(cur, _)| *cur == id) {
+            sessions.remove(client_id);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+}
+
+/// The MQTT topic of a PUBLISH, applying v5 topic aliases: a non-empty topic
+/// with an alias sets it, an empty topic uses it. `Err` is the v5 reason code
+/// to disconnect with.
+pub(crate) fn resolve_topic(
+    aliases: &mut std::collections::HashMap<u16, String>,
+    publish: &Publish,
+) -> Result<String, u8> {
+    let alias = publish.properties.iter().find_map(|p| match p {
+        mqtt_frame::Property::TopicAlias(a) => Some(*a),
+        _ => None,
+    });
+    match alias {
+        Some(a) if a == 0 || a > TOPIC_ALIAS_MAXIMUM => Err(reason::TOPIC_ALIAS_INVALID),
+        Some(a) if publish.topic.is_empty() => {
+            aliases.get(&a).cloned().ok_or(reason::PROTOCOL_ERROR)
+        }
+        Some(a) => {
+            aliases.insert(a, publish.topic.clone());
+            Ok(publish.topic.clone())
+        }
+        None if publish.topic.is_empty() => Err(reason::PROTOCOL_ERROR),
+        None => Ok(publish.topic.clone()),
+    }
+}
+
+/// v5: queue a `DISCONNECT` with `reason_code` (sent after pending PUBACKs).
+/// v3.1.1 has no server DISCONNECT: the caller just closes.
+async fn send_disconnect(
+    out_tx: &mpsc::Sender<Outgoing>,
+    protocol: ProtocolLevel,
+    reason_code: u8,
+) {
+    if protocol == ProtocolLevel::V5 {
+        let _ = out_tx
+            .send(Outgoing::Packet(MqttPacket::Disconnect(Disconnect {
+                reason_code: Some(reason_code),
+                ..Default::default()
+            })))
+            .await;
+    }
+}
+
 /// A packet for the writer task, sent in queue order.
 enum Outgoing {
     /// Send as is.
@@ -64,6 +174,9 @@ enum Outgoing {
         danube_topic: String,
     },
 }
+
+/// Counter for client ids assigned to v5 clients that sent none.
+static ASSIGNED_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 type MqttSink = SplitSink<Framed<TcpStream, MqttCodec>, MqttPacket>;
 
@@ -144,11 +257,20 @@ pub async fn run_session(
     ingester: Arc<MqttIngester>,
     max_payload_size: usize,
     mut shutdown: watch::Receiver<bool>,
+    registry: Arc<SessionRegistry>,
 ) {
     let mut framed = Framed::new(socket, MqttCodec::with_max_packet_size(max_payload_size));
 
-    // ---- Step 1: CONNECT handshake ----
-    let (client_id, protocol_level, keep_alive) = match framed.next().await {
+    // ---- Step 1: CONNECT handshake (bounded wait) ----
+    let first = match tokio::time::timeout(CONNECT_TIMEOUT, framed.next()).await {
+        Ok(first) => first,
+        Err(_) => {
+            debug!(peer = %peer, timeout_secs = CONNECT_TIMEOUT.as_secs(), "no CONNECT in time, closing");
+            metrics::message_dropped("_session", "connect_timeout");
+            return;
+        }
+    };
+    let (client_id, protocol_level, keep_alive) = match first {
         Some(Ok(MqttPacket::Connect(connect))) => {
             debug!(
                 peer = %peer,
@@ -178,13 +300,38 @@ pub async fn run_session(
     };
 
     // ---- Step 2: CONNACK ----
-    if let Err(e) = framed
-        .send(MqttPacket::ConnAck(ConnAck::new(false, 0))) // 0 = Connection Accepted
-        .await
-    {
+    // v5 clients may send an empty client id: assign one.
+    let (client_id, assigned) = if client_id.is_empty() && protocol_level == ProtocolLevel::V5 {
+        let id = format!(
+            "danube-edge-{}-{}",
+            std::process::id(),
+            ASSIGNED_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        (id.clone(), Some(id))
+    } else {
+        (client_id, None)
+    };
+    let mut connack = ConnAck::new(false, 0); // 0 = Connection Accepted
+    if protocol_level == ProtocolLevel::V5 {
+        let mut props = ConnAckProperties::new()
+            .with_maximum_qos(1)
+            .with_retain_available(false)
+            .with_maximum_packet_size(u32::try_from(max_payload_size).unwrap_or(u32::MAX))
+            .with_topic_alias_maximum(TOPIC_ALIAS_MAXIMUM);
+        if let Some(id) = assigned {
+            props = props.with_assigned_client_identifier(id);
+        }
+        connack = connack.with_properties(props);
+    }
+    if let Err(e) = framed.send(MqttPacket::ConnAck(connack)).await {
         warn!(peer = %peer, error = %e, "failed to send CONNACK");
         return;
     }
+
+    // A reconnect with the same client id replaces the old session. An empty
+    // v3.1.1 client id cannot be taken over.
+    let registration = (!client_id.is_empty()).then(|| registry.register(&client_id));
+    let mut taken_over = registration.as_ref().map(|(_, rx)| rx.clone());
 
     // Calculate keep-alive timeout: 1.5× client value (per MQTT spec §3.1.2.10).
     // If client sends 0, use a server-side default to prevent zombie sessions.
@@ -211,13 +358,25 @@ pub async fn run_session(
     let writer = tokio::spawn(run_writer(sink, out_rx, peer, client_id.clone()));
 
     // ---- Step 4: Main packet loop (with keep-alive timeout) ----
+    let mut aliases: std::collections::HashMap<u16, String> = std::collections::HashMap::new();
     loop {
         // Wait for the next packet, time out if the device goes silent, or
-        // stop on server shutdown.
+        // stop on server shutdown or takeover by a newer session.
         let result = tokio::select! {
             biased;
             _ = shutdown_signal(&mut shutdown) => {
                 info!(peer = %peer, client_id = %client_id, "server shutting down, closing session");
+                send_disconnect(&out_tx, protocol_level, reason::SERVER_SHUTTING_DOWN).await;
+                break;
+            }
+            _ = async {
+                match taken_over.as_mut() {
+                    Some(rx) => { let _ = rx.wait_for(|t| *t).await; }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                info!(peer = %peer, client_id = %client_id, "client reconnected, closing the old session");
+                send_disconnect(&out_tx, protocol_level, reason::SESSION_TAKEN_OVER).await;
                 break;
             }
             result = tokio::time::timeout(session_timeout, stream.next()) => result,
@@ -233,6 +392,7 @@ pub async fn run_session(
                     "keep-alive timeout, closing session"
                 );
                 metrics::message_dropped("_session", "keep_alive_timeout");
+                send_disconnect(&out_tx, protocol_level, reason::KEEP_ALIVE_TIMEOUT).await;
                 break;
             }
             // Stream ended (TCP closed)
@@ -248,6 +408,12 @@ pub async fn run_session(
                     error = %e,
                     "MQTT decode error, closing session"
                 );
+                let code = match e {
+                    MqttError::PayloadTooLarge { .. } => reason::PACKET_TOO_LARGE,
+                    MqttError::ProtocolError(_) => reason::PROTOCOL_ERROR,
+                    _ => reason::MALFORMED_PACKET,
+                };
+                send_disconnect(&out_tx, protocol_level, code).await;
                 break;
             }
             // Got a packet
@@ -258,7 +424,30 @@ pub async fn run_session(
             MqttPacket::Publish(publish) => {
                 let qos = publish.qos;
                 let packet_id = publish.packet_id;
-                let mqtt_topic = publish.topic.clone();
+
+                // QoS 2 is not supported (ingest-only gateway, ADR 0012):
+                // refuse instead of leaving the device waiting for PUBREC.
+                if qos > 1 {
+                    warn!(peer = %peer, client_id = %client_id, "QoS 2 PUBLISH refused, closing session");
+                    metrics::message_dropped("_session", "qos2_refused");
+                    send_disconnect(&out_tx, protocol_level, reason::QOS_NOT_SUPPORTED).await;
+                    break;
+                }
+                // v5 clients were told retain is not available.
+                if publish.retain && protocol_level == ProtocolLevel::V5 {
+                    warn!(peer = %peer, client_id = %client_id, "retained PUBLISH refused, closing session");
+                    metrics::message_dropped("_session", "retain_refused");
+                    send_disconnect(&out_tx, protocol_level, reason::RETAIN_NOT_SUPPORTED).await;
+                    break;
+                }
+                let mqtt_topic = match resolve_topic(&mut aliases, &publish) {
+                    Ok(topic) => topic,
+                    Err(code) => {
+                        warn!(peer = %peer, client_id = %client_id, reason_code = code, "invalid topic alias, closing session");
+                        send_disconnect(&out_tx, protocol_level, code).await;
+                        break;
+                    }
+                };
 
                 metrics::message_received(&mqtt_topic);
 
@@ -289,7 +478,7 @@ pub async fn run_session(
                         // Build StreamMessage
                         let stream_msg = bridge::build_stream_message(
                             &match_result.danube_topic,
-                            Bytes::copy_from_slice(&publish.payload),
+                            publish.payload,
                             attributes,
                         );
 
@@ -403,6 +592,18 @@ pub async fn run_session(
                 );
             }
 
+            MqttPacket::Unsubscribe(unsub) => {
+                // No subscriptions exist on an ingest-only gateway.
+                let unsuback = MqttPacket::UnsubAck(UnsubAck {
+                    packet_id: unsub.packet_id,
+                    reason_codes: vec![reason::NO_SUBSCRIPTION_EXISTED; unsub.filters.len()],
+                });
+                if out_tx.send(Outgoing::Packet(unsuback)).await.is_err() {
+                    debug!(peer = %peer, "writer closed, ending session");
+                    break;
+                }
+            }
+
             MqttPacket::Disconnect(_) => {
                 info!(
                     peer = %peer,
@@ -420,6 +621,10 @@ pub async fn run_session(
                 );
             }
         }
+    }
+
+    if let Some((id, _)) = registration {
+        registry.unregister(&client_id, id);
     }
 
     // Close the queue and let the writer send the PUBACKs still pending
