@@ -35,6 +35,9 @@ pub struct StorageFactory {
     deleter_cfg: Arc<RwLock<Option<DeleterConfig>>>,
     deleters: Arc<DashMap<String, JoinHandle<Result<(), PersistentStorageError>>>>,
     deleter_tokens: Arc<DashMap<String, CancellationToken>>,
+    /// Set on edge nodes: the replication checkpoint, used instead of
+    /// durable segments to decide which WAL files may be removed.
+    retention_floor: crate::retention_floor::RetentionFloorSlot,
     metadata_root: String,
     write_buffer: Arc<RwLock<Option<WriteBufferConfig>>>,
     /// Shared Valkey client, lazily initialized on first topic with write_buffer.

@@ -148,6 +148,11 @@ fn edge_lines(out: &mut String, opts: &UpOptions) {
             None => "5% (refuse MQTT below it; a --recovery-config value wins)".to_string(),
         },
     );
+    line(
+        out,
+        "wal retention",
+        "removed once replicated, keeps 1h / 1 GiB of replicated history per topic",
+    );
 }
 
 /// One dry-run line for the edge's TLS to the cloud cluster.

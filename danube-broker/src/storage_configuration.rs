@@ -50,6 +50,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn edge_storage_is_local_with_small_files_and_a_short_history() {
+        let StorageConfig::Local {
+            local_retention,
+            wal,
+            ..
+        } = StorageConfig::edge(Path::new("edge-data"))
+        else {
+            panic!("edge storage must be local");
+        };
+        let retention = local_retention.expect("edge retention");
+        assert_eq!(retention.time_minutes, Some(60));
+        assert_eq!(retention.size_mb, Some(1024));
+        assert_eq!(wal.rotate_max_bytes(), Some(64 * 1024 * 1024));
+        assert_eq!(wal.rotate_max_hours(), Some(1));
+    }
+
+    #[test]
     fn builds_single_node_local_storage_config() {
         let storage = StorageConfig::single_node(Path::new("local-data"));
 
@@ -154,6 +171,13 @@ mod tests {
     }
 }
 
+/// Replicated messages an edge keeps per topic: one hour, at most 1 GiB.
+const EDGE_REPLICATED_HISTORY_MINUTES: u64 = 60;
+const EDGE_REPLICATED_HISTORY_MB: u64 = 1024;
+/// Edge WAL files rotate at 64 MiB (or hourly): only a rotated file can be
+/// removed, so smaller files free disk sooner after replication.
+const EDGE_WAL_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
 impl StorageConfig {
     pub(crate) fn single_node(base_dir: &Path) -> Self {
         Self::Local {
@@ -168,6 +192,32 @@ impl StorageConfig {
                 rotation: Some(WalRotationNode {
                     max_bytes: Some(536870912),
                     max_hours: None,
+                }),
+                ..Default::default()
+            },
+            write_buffer: None,
+        }
+    }
+
+    /// Edge storage: local WAL, trimmed once replicated (the edge installs
+    /// its replication checkpoint as the retention floor). Smaller files than
+    /// a cluster node, so a replicated file is freed sooner, and only a short
+    /// history of replicated messages, kept as a safety margin: the cloud
+    /// holds them and an edge disk is small. Unreplicated messages are never
+    /// removed, whatever these limits say.
+    pub(crate) fn edge(base_dir: &Path) -> Self {
+        Self::Local {
+            local_wal_root: base_dir.join("wal").to_string_lossy().into_owned(),
+            metadata_prefix: Some("/danube".to_string()),
+            local_retention: Some(LocalRetentionNode {
+                time_minutes: Some(EDGE_REPLICATED_HISTORY_MINUTES),
+                size_mb: Some(EDGE_REPLICATED_HISTORY_MB),
+                check_interval_minutes: Some(1),
+            }),
+            wal: WalNode {
+                rotation: Some(WalRotationNode {
+                    max_bytes: Some(EDGE_WAL_FILE_BYTES),
+                    max_hours: Some(1),
                 }),
                 ..Default::default()
             },

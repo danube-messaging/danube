@@ -238,7 +238,7 @@ impl ServiceConfiguration {
             bootstrap_namespaces: vec!["default".to_string(), edge_name],
             auto_create_topics: true,
             policies: Policies::new(),
-            storage: StorageConfig::single_node(base_dir),
+            storage: StorageConfig::edge(base_dir),
             auth: AuthConfig {
                 mode: AuthMode::None,
                 tls: None,

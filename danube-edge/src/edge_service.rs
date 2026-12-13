@@ -111,6 +111,9 @@ impl EdgeService {
         };
 
         let checkpoint = Arc::new(CheckpointStore::new(metadata_store.clone()));
+        // An edge has no durable segments: WAL files are removed once
+        // replicated, never before (ADR 0012).
+        storage_factory.set_retention_floor(checkpoint.clone());
 
         let replicator = Arc::new(EdgeReplicator::new(
             cloud_client,
