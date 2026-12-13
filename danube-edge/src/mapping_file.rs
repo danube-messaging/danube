@@ -22,7 +22,7 @@ use std::path::Path;
 use danube_core::topic_path::TopicPath;
 use serde::Deserialize;
 
-use crate::config::{validate_topic_filter, TopicMapping};
+use crate::config::{validate_mqtt_filter, TopicMapping};
 
 /// The file. Unknown keys are errors, so a typo is never silently ignored.
 #[derive(Debug, Deserialize)]
@@ -93,9 +93,12 @@ fn check(mappings: &[TopicMapping], edge_name: &str) -> Vec<String> {
     }
     let mut problems = Vec::new();
     let mut patterns = HashSet::new();
+    // Schema and policy apply per Danube topic: the first mapping to a topic
+    // sets them, so every other mapping to it must agree.
+    let mut topic_settings: HashMap<&str, (usize, TopicSettings)> = HashMap::new();
     for (i, m) in mappings.iter().enumerate() {
         let at = format!("mapping {} ('{}')", i + 1, m.mqtt_pattern);
-        if let Err(why) = validate_topic_filter(&m.mqtt_pattern) {
+        if let Err(why) = validate_mqtt_filter(&m.mqtt_pattern) {
             problems.push(format!("{at}: mqtt_pattern: {why}"));
         }
         if !patterns.insert(m.mqtt_pattern.as_str()) {
@@ -106,7 +109,25 @@ fn check(mappings: &[TopicMapping], edge_name: &str) -> Vec<String> {
         if let Some(why) = topic_problem(&m.danube_topic, edge_name) {
             problems.push(format!("{at}: danube_topic '{}': {why}", m.danube_topic));
         }
+        problems.extend(subject_problem(m).map(|why| format!("{at}: {why}")));
         problems.extend(policy_problem(m).map(|why| format!("{at}: {why}")));
+        let settings = TopicSettings::of(m);
+        match topic_settings.get(m.danube_topic.as_str()) {
+            Some((first, earlier)) if *earlier != settings => problems.push(format!(
+                "{at}: danube_topic '{}' has schema {} and validation {} here, but {} and {} \
+                 in mapping {} (schema and validation are per topic: make them the same)",
+                m.danube_topic,
+                settings.subject_label(),
+                settings.policy,
+                earlier.subject_label(),
+                earlier.policy,
+                first + 1
+            )),
+            Some(_) => {}
+            None => {
+                topic_settings.insert(&m.danube_topic, (i, settings));
+            }
+        }
         problems.extend(
             attribute_problems(m)
                 .into_iter()
@@ -131,15 +152,52 @@ fn topic_problem(topic: &str, edge_name: &str) -> Option<String> {
     None
 }
 
+/// What a Danube topic gets from its mappings: schema subject and policy
+/// (`none` or `enforce`, any case, as the runtime reads it).
+#[derive(Debug, PartialEq, Eq)]
+struct TopicSettings {
+    subject: Option<String>,
+    policy: String,
+}
+
+impl TopicSettings {
+    fn of(m: &TopicMapping) -> Self {
+        Self {
+            subject: m.schema_subject.clone(),
+            policy: m
+                .validation_policy
+                .as_deref()
+                .unwrap_or("none")
+                .to_ascii_lowercase(),
+        }
+    }
+
+    fn subject_label(&self) -> String {
+        match &self.subject {
+            Some(s) => format!("'{s}'"),
+            None => "none".to_string(),
+        }
+    }
+}
+
+fn subject_problem(m: &TopicMapping) -> Option<String> {
+    m.schema_subject
+        .as_deref()
+        .is_some_and(|s| s.trim().is_empty())
+        .then(|| "schema_subject is empty (leave it out for raw bytes)".to_string())
+}
+
 fn policy_problem(m: &TopicMapping) -> Option<String> {
-    match m.validation_policy.as_deref() {
+    let policy = m.validation_policy.as_deref().map(str::to_ascii_lowercase);
+    match policy.as_deref() {
         None | Some("none") => None,
         Some("enforce") if m.schema_subject.is_none() => {
             Some("validation_policy enforce needs a schema_subject".to_string())
         }
         Some("enforce") => None,
-        Some(other) => Some(format!(
-            "validation_policy '{other}' is not one of: none, enforce"
+        Some(_) => Some(format!(
+            "validation_policy '{}' is not one of: none, enforce",
+            m.validation_policy.as_deref().unwrap_or_default()
         )),
     }
 }
@@ -157,11 +215,18 @@ fn attribute_problems(m: &TopicMapping) -> Vec<String> {
                 .and_then(|n| n.parse::<usize>().ok())
                 .is_some_and(|n| (1..=captures).contains(&n))
         })
-        .map(|(name, template)| {
-            format!(
-                "extract_attributes.{name}: '{template}' is not one of $1..${captures} \
+        .map(|(name, template)| match captures {
+            0 => format!(
+                "extract_attributes.{name}: '{template}' captures nothing: the pattern has \
+                 no '+' level ($1 is the first '+', '#' captures nothing)"
+            ),
+            1 => {
+                format!("extract_attributes.{name}: '{template}' is not $1 (the pattern's one '+')")
+            }
+            n => format!(
+                "extract_attributes.{name}: '{template}' is not one of $1..${n} \
                  (one per '+' in the pattern)"
-            )
+            ),
         })
         .collect();
     problems.sort();

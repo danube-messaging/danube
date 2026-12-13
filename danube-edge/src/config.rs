@@ -277,28 +277,39 @@ impl MqttAuth {
 /// that does not mean what it says (`devices/#/temp` would allow all of
 /// `devices/`) must not start. `{id}` counts as literal text.
 pub fn validate_topic_filter(filter: &str) -> Result<(), String> {
-    let bad = |why: &str| why.to_string();
-    if filter.is_empty() {
-        return Err(bad("empty"));
+    let filter = filter.replace("{id}", "x");
+    if filter.contains(['{', '}']) {
+        return Err("only {id} may be used in braces".to_string());
     }
-    let levels: Vec<String> = filter
-        .replace("{id}", "x")
-        .split('/')
-        .map(str::to_string)
-        .collect();
+    validate_mqtt_filter(&filter)
+}
+
+/// An MQTT topic filter (`--edge-config` `mqtt_pattern`): non-empty, `#`
+/// only as the last level on its own, `+` only as a whole level. Braces are
+/// refused: the router matches them literally, so `sensors/{id}/temp` would
+/// never match a device.
+pub fn validate_mqtt_filter(filter: &str) -> Result<(), String> {
+    if filter.is_empty() {
+        return Err("empty".to_string());
+    }
+    let levels: Vec<&str> = filter.split('/').collect();
     let last = levels.len() - 1;
     for (i, level) in levels.iter().enumerate() {
-        if level.contains('#') && (level != "#" || i != last) {
-            return Err(bad("'#' must be the last level, on its own"));
+        if level.contains('#') && (*level != "#" || i != last) {
+            return Err("'#' must be the last level, on its own".to_string());
         }
-        if level.contains('+') && level != "+" {
-            return Err(bad("'+' must be a whole level"));
+        if level.contains('+') && *level != "+" {
+            return Err("'+' must be a whole level".to_string());
         }
         if level.contains(['{', '}']) {
-            return Err(bad("only {id} may be used in braces"));
+            return Err(
+                "braces are not wildcards: use '+' for one level (captured as \
+                        $1, $2, ... in extract_attributes) or '#' for the rest"
+                    .to_string(),
+            );
         }
         if level.contains('\0') {
-            return Err(bad("NUL character"));
+            return Err("NUL character".to_string());
         }
     }
     Ok(())

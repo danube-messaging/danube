@@ -58,8 +58,8 @@ topic_mappings:
         "mapping 2 ('a/+'): validation_policy 'strict' is not one of: none, enforce",
         "mapping 3 ('a/+'): the same mqtt_pattern is mapped twice",
         "mapping 3 ('a/+'): validation_policy enforce needs a schema_subject",
-        "mapping 3 ('a/+'): extract_attributes.device: '$2' is not one of $1..$1",
-        "mapping 3 ('a/+'): extract_attributes.site: 'x' is not one of $1..$1",
+        "mapping 3 ('a/+'): extract_attributes.device: '$2' is not $1 (the pattern's one '+')",
+        "mapping 3 ('a/+'): extract_attributes.site: 'x' is not $1 (the pattern's one '+')",
     ] {
         assert!(err.contains(expected), "missing `{expected}` in\n{err}");
     }
@@ -88,4 +88,90 @@ fn load_names_the_file() {
         .unwrap_err()
         .to_string();
     assert!(err.starts_with("cannot read --edge-config"), "{err}");
+}
+
+#[test]
+fn mappings_to_one_topic_must_agree_on_schema_and_policy() {
+    let same = r##"
+topic_mappings:
+  - mqtt_pattern: "sensors/#"
+    danube_topic: "/plant-7/ingest"
+  - mqtt_pattern: "meters/#"
+    danube_topic: "/plant-7/ingest"
+  - mqtt_pattern: "a/+"
+    danube_topic: "/plant-7/t"
+    schema_subject: "t"
+    validation_policy: Enforce
+  - mqtt_pattern: "b/+"
+    danube_topic: "/plant-7/t"
+    schema_subject: "t"
+    validation_policy: enforce
+"##;
+    assert_eq!(
+        parse(same, "plant-7").unwrap().len(),
+        4,
+        "same settings: fine"
+    );
+
+    let err = problems(
+        r##"
+topic_mappings:
+  - mqtt_pattern: "a/#"
+    danube_topic: "/plant-7/t"
+  - mqtt_pattern: "b/#"
+    danube_topic: "/plant-7/t"
+    schema_subject: "t"
+    validation_policy: enforce
+  - mqtt_pattern: "c/#"
+    danube_topic: "/plant-7/t"
+    schema_subject: "other"
+"##,
+    );
+    assert!(
+        err.contains("mapping 2 ('b/#'): danube_topic '/plant-7/t' has schema 't' and validation enforce here, but none and none in mapping 1"),
+        "{err}"
+    );
+    assert!(
+        err.contains("mapping 3 ('c/#')"),
+        "every disagreeing mapping: {err}"
+    );
+}
+
+#[test]
+fn braces_in_a_pattern_point_to_the_wildcards() {
+    for pattern in ["sensors/{id}/temp", "sensors/{device}/temp"] {
+        let err = problems(&format!(
+            "topic_mappings:\n  - mqtt_pattern: \"{pattern}\"\n    danube_topic: /plant-7/t\n"
+        ));
+        assert!(
+            err.contains("braces are not wildcards: use '+'"),
+            "{pattern}: {err}"
+        );
+    }
+}
+
+#[test]
+fn captures_without_a_plus_and_an_empty_subject() {
+    let err = problems(
+        r##"
+topic_mappings:
+  - mqtt_pattern: "sensors/temp"
+    danube_topic: "/plant-7/t"
+    schema_subject: "  "
+    extract_attributes: { device_id: "$1" }
+  - mqtt_pattern: "x/+"
+    danube_topic: "/plant-7/x"
+    extract_attributes: { d: "$2" }
+"##,
+    );
+    assert!(
+        err.contains("'$1' captures nothing: the pattern has no '+' level"),
+        "{err}"
+    );
+    assert!(err.contains("schema_subject is empty"), "{err}");
+    assert!(
+        err.contains("'$2' is not $1 (the pattern's one '+')"),
+        "{err}"
+    );
+    assert!(!err.contains("$1..$0"), "{err}");
 }
