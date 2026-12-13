@@ -266,7 +266,7 @@ pub async fn run_session(
         Ok(first) => first,
         Err(_) => {
             debug!(peer = %peer, timeout_secs = CONNECT_TIMEOUT.as_secs(), "no CONNECT in time, closing");
-            metrics::message_dropped("_session", "connect_timeout");
+            metrics::message_dropped(metrics::SESSION, "connect_timeout");
             return;
         }
     };
@@ -391,7 +391,7 @@ pub async fn run_session(
                     timeout_secs,
                     "keep-alive timeout, closing session"
                 );
-                metrics::message_dropped("_session", "keep_alive_timeout");
+                metrics::message_dropped(metrics::SESSION, "keep_alive_timeout");
                 send_disconnect(&out_tx, protocol_level, reason::KEEP_ALIVE_TIMEOUT).await;
                 break;
             }
@@ -429,14 +429,14 @@ pub async fn run_session(
                 // refuse instead of leaving the device waiting for PUBREC.
                 if qos > 1 {
                     warn!(peer = %peer, client_id = %client_id, "QoS 2 PUBLISH refused, closing session");
-                    metrics::message_dropped("_session", "qos2_refused");
+                    metrics::message_dropped(metrics::SESSION, "qos2_refused");
                     send_disconnect(&out_tx, protocol_level, reason::QOS_NOT_SUPPORTED).await;
                     break;
                 }
                 // v5 clients were told retain is not available.
                 if publish.retain && protocol_level == ProtocolLevel::V5 {
                     warn!(peer = %peer, client_id = %client_id, "retained PUBLISH refused, closing session");
-                    metrics::message_dropped("_session", "retain_refused");
+                    metrics::message_dropped(metrics::SESSION, "retain_refused");
                     send_disconnect(&out_tx, protocol_level, reason::RETAIN_NOT_SUPPORTED).await;
                     break;
                 }
@@ -449,8 +449,6 @@ pub async fn run_session(
                     }
                 };
 
-                metrics::message_received(&mqtt_topic);
-
                 let mut validation_failed = false;
                 let mut commit: Option<CommitTicket> = None;
                 let mut danube_topic = String::new();
@@ -458,6 +456,7 @@ pub async fn run_session(
                 // Route the MQTT topic to a Danube topic
                 match router.resolve(&mqtt_topic) {
                     Some(match_result) => {
+                        metrics::message_received(&match_result.danube_topic);
                         // Merge MQTT v5 properties into attributes
                         let mut attributes = match_result.attributes;
                         for prop in &publish.properties {
@@ -508,7 +507,10 @@ pub async fn run_session(
                                     "payload validation failed, acknowledging to stop retries"
                                 );
                                 validation_failed = true;
-                                metrics::message_dropped(&mqtt_topic, "validation_failed");
+                                metrics::message_dropped(
+                                    &match_result.danube_topic,
+                                    "validation_failed",
+                                );
                                 // Fall through to PUBACK (with reason_code for v5)
                             }
                             Err(e) => {
@@ -521,7 +523,10 @@ pub async fn run_session(
                                     error = %e,
                                     "ingestion failed (transient), withholding PUBACK"
                                 );
-                                metrics::message_dropped(&mqtt_topic, "transient_error");
+                                metrics::message_dropped(
+                                    &match_result.danube_topic,
+                                    "transient_error",
+                                );
                                 continue;
                             }
                         }
@@ -532,7 +537,8 @@ pub async fn run_session(
                             mqtt_topic = %mqtt_topic,
                             "no topic mapping found, dropping message"
                         );
-                        metrics::message_dropped(&mqtt_topic, "no_mapping");
+                        metrics::message_received(metrics::UNMAPPED);
+                        metrics::message_dropped(metrics::UNMAPPED, "no_mapping");
                         // Still send PUBACK so the client doesn't retry forever
                     }
                 }

@@ -491,3 +491,100 @@ fn resolve_topic_rules() {
         "above maximum"
     );
 }
+
+// ---- metric labels ------------------------------------------------------------
+
+/// Records every metric key (name and labels) registered in this process.
+static METRIC_KEYS: std::sync::Mutex<Vec<metrics::Key>> = std::sync::Mutex::new(Vec::new());
+
+struct CaptureRecorder;
+
+impl metrics::Recorder for CaptureRecorder {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        METRIC_KEYS.lock().unwrap().push(key.clone());
+        metrics::Counter::noop()
+    }
+    fn register_gauge(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        METRIC_KEYS.lock().unwrap().push(key.clone());
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        key: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        METRIC_KEYS.lock().unwrap().push(key.clone());
+        metrics::Histogram::noop()
+    }
+}
+
+#[tokio::test]
+async fn metric_labels_use_danube_topics_not_device_topics() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        metrics::set_global_recorder(CaptureRecorder).expect("no other recorder in edge tests");
+    });
+
+    let storage = Arc::new(MockStorage::default());
+    storage.fail.store(true, Ordering::SeqCst); // also exercise the drop path
+    let server = serve_default(storage, Some(Duration::from_millis(10))).await;
+    let (mut c, _) = client(&server, "many-devices", false).await;
+    for i in 0..50u16 {
+        let topic = format!("device/sensor-{i}/raw");
+        c.write_all(&publish(false, &topic, 1, i + 1, false, None, b"x"))
+            .await
+            .unwrap();
+    }
+    c.write_all(&publish(false, "elsewhere/x", 1, 99, false, None, b"x"))
+        .await
+        .unwrap();
+    c.write_all(&[0xC0, 0x00]).await.unwrap(); // PINGREQ: all PUBLISHes handled before it
+    while let Some((kind, _)) = read_packet(&mut c).await {
+        if kind == PINGRESP {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await; // failed WAL writes recorded
+
+    let keys = METRIC_KEYS.lock().unwrap();
+    let topics: std::collections::BTreeSet<String> = keys
+        .iter()
+        .filter(|k| k.name().starts_with("mqtt_messages_"))
+        .flat_map(|k| {
+            k.labels()
+                .filter(|l| l.key() == "topic")
+                .map(|l| l.value().to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    let allowed = [TOPIC, super::metrics::UNMAPPED, super::metrics::SESSION];
+    assert!(
+        topics.contains(TOPIC) && topics.contains(super::metrics::UNMAPPED),
+        "{topics:?}"
+    );
+    assert!(
+        topics.iter().all(|t| allowed.contains(&t.as_str())),
+        "a device topic leaked into a metric label: {topics:?}"
+    );
+}
