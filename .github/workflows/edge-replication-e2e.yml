@@ -192,6 +192,18 @@ jobs:
           cargo test --release -p danube-edge --test edge_replication_basic -- --ignored --test-threads=1 --nocapture
 
       # =====================================================================
+      # Real-MQTT smoke test (rumqttc v3.1.1 + v5.0 -> edge -> cloud)
+      # =====================================================================
+      - name: Run real-MQTT smoke test (v3.1.1 and v5.0)
+        env:
+          EDGE_BROKER_ENDPOINT: http://127.0.0.1:6653
+          CLOUD_BROKER_ENDPOINT: http://127.0.0.1:6650
+          EDGE_MQTT_PORT: 1883
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --release -p danube-edge --test mqtt_smoke -- --ignored --test-threads=1 --nocapture
+
+      # =====================================================================
       # Run MQTT E2E tests (Python: paho-mqtt + danube-client)
       # =====================================================================
       - name: Install Python test dependencies

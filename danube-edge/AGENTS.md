@@ -28,6 +28,7 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 
 ```bash
 cargo test -p danube-edge --lib
-cargo test -p danube-edge --test edge_replication_basic   # needs a running cloud broker
+cargo test -p danube-edge --test edge_replication_basic -- --ignored   # needs a running cloud broker + edge
+cargo test -p danube-edge --test mqtt_smoke -- --ignored               # real MQTT v3.1.1 + v5.0 through the edge
 ```
 

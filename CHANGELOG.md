@@ -1,3 +1,10 @@
+## Unreleased
+
+### Edge MQTT gateway
+
+* **MQTT v5 devices can connect.** The gateway's v5 `CONNACK` was missing a required field, so v5 clients (for example `rumqttc`, `mosquitto_pub -V 5`) hung at connect; only v3.1.1 worked. Fixed by moving to `mqtt-frame` 0.2, which also rejects malformed packets with an error instead of a panic.
+* A real-MQTT test (v3.1.1 and v5.0, device to edge to cluster) now runs in the edge CI workflow.
+
 <!-- v0.20.0 START -->
 ## v0.20.0 - 2026-12-12
 

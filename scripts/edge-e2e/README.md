@@ -65,4 +65,5 @@ This is the true end-to-end test. It:
 These same tests also run in CI via `.github/workflows/edge-replication-e2e.yml`, which:
 1. Starts the same infrastructure
 2. Runs Rust replication tests (`danube-edge/tests/edge_replication_basic.rs`)
-3. Runs the Python MQTT E2E tests (`test_mqtt_ingestion.py`)
+3. Runs the real-MQTT smoke test (`danube-edge/tests/mqtt_smoke.rs`): `rumqttc` publishes over MQTT v3.1.1 and v5.0, and the test checks the messages reach `/edge1/raw` on the cluster with `mqtt.topic` and `edge.node_id`
+4. Runs the Python MQTT E2E tests (`test_mqtt_ingestion.py`, paho-mqtt over v3.1.1)

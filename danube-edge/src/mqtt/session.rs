@@ -81,10 +81,7 @@ pub async fn run_session(
 
     // ---- Step 2: CONNACK ----
     if let Err(e) = framed
-        .send(MqttPacket::ConnAck(ConnAck {
-            session_present: false,
-            return_code: 0, // Connection Accepted
-        }))
+        .send(MqttPacket::ConnAck(ConnAck::new(false, 0))) // 0 = Connection Accepted
         .await
     {
         warn!(peer = %peer, error = %e, "failed to send CONNACK");
@@ -293,7 +290,7 @@ pub async fn run_session(
                 );
             }
 
-            MqttPacket::Disconnect => {
+            MqttPacket::Disconnect(_) => {
                 info!(
                     peer = %peer,
                     client_id = %client_id,
