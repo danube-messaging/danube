@@ -672,10 +672,8 @@ async fn handle_heartbeat(
     replicator: Option<&Replicator>,
     window: &mut DispatchWindow,
 ) {
-    if state.is_empty() {
-        return;
-    }
-
+    // Report lag also while no consumer is connected: a backlog building up
+    // with nobody consuming is what the metric is for (as in exclusive).
     let lag_info = engine.get_lag_info();
 
     gauge!(
@@ -684,6 +682,10 @@ async fn handle_heartbeat(
         "subscription" => engine._subscription_name.clone()
     )
     .set(lag_info.lag_messages as f64);
+
+    if state.is_empty() {
+        return;
+    }
 
     let now = Instant::now();
 
