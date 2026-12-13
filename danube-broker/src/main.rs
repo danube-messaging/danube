@@ -578,8 +578,20 @@ async fn run_node(args: UpOptions) -> Result<()> {
             tracing::debug!(error = %err, "deferred /cluster/config/bootstrap write (not leader)");
         }
     }
-    let storage_factory_config =
+    let mut storage_factory_config =
         build_storage_factory_config(&service_config.storage, &service_config.meta_store.data_dir);
+    if args.mode == BrokerMode::Edge {
+        // The edge holds the only copy until replicated, and QoS 1 PUBACK
+        // waits for the WAL write: fsync by default (ADR 0012).
+        let sync_mode = match args.mqtt_durability {
+            cli::up::MqttDurability::Fsync => danube_persistent_storage::WalSyncMode::FsyncBatch,
+            cli::up::MqttDurability::OsCache => {
+                danube_persistent_storage::WalSyncMode::OsCacheFlush
+            }
+        };
+        info!(mode = ?sync_mode, "edge WAL sync mode (QoS 1 PUBACK waits for it)");
+        storage_factory_config = storage_factory_config.with_wal_sync_mode(sync_mode);
+    }
     let storage_factory = StorageFactory::new(storage_factory_config, store_arc);
     // Recovery needs to know which broker it runs on to tell its own sealed topics apart.
     storage_factory.set_local_broker_id(node_id);

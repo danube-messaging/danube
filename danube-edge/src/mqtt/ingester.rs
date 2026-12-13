@@ -1,14 +1,26 @@
 //! Per-topic batching ingester for MQTT messages.
 //!
-//! Mirrors the `EdgeReplicator` pattern but for the *inbound* path:
-//! messages are buffered per-Danube-topic in memory and flushed to the
-//! local WAL via `append_batch()` when either `batch_size` messages
-//! accumulate or `batch_timeout` elapses.
+//! Sessions hand validated messages to `ingest()`, which buffers them per
+//! Danube topic and returns a [`CommitTicket`]. One flusher task writes the
+//! buffers to the local WAL with `append_batch()`:
 //!
-//! The `EdgeReplicator`'s WAL tail reader automatically picks up new
-//! data — no explicit wakeup is needed.
+//! - **Natural batching**: the first message into an empty buffer wakes the
+//!   flusher, which writes at once. Messages that arrive while a write (and its
+//!   fsync) is in progress form the next batch. Low load gets low latency, high
+//!   load gets large batches, with no timer to tune. `batch_size` caps one
+//!   `append_batch()`; `batch_timeout` is only a fallback tick.
+//! - **Durability**: the WAL acks a batch after its group commit (flush, plus
+//!   `fdatasync` in `FsyncBatch` mode, the edge default). Tickets resolve `Ok`
+//!   only then, and a QoS 1 session sends `PUBACK` only after that. A failed
+//!   write resolves them `Err`: no `PUBACK`, the device retries.
+//! - **Order**: one flusher at a time (`flush_lock`), so a topic's batches
+//!   reach the WAL in arrival order. The buffer lock is not held during writes,
+//!   so sessions keep buffering while the disk syncs.
+//!
+//! The `EdgeReplicator`'s WAL tail reader picks up new data on its own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,8 +30,8 @@ use anyhow::Result;
 use danube_core::message::StreamMessage;
 use danube_core::storage::PersistentStorage;
 use danube_persistent_storage::StorageFactory;
-use tokio::sync::Mutex;
-use tracing::{debug, error, info, warn};
+use tokio::sync::{oneshot, Mutex, Notify};
+use tracing::{debug, error, info};
 
 use crate::mqtt::metrics;
 use crate::readiness::TopicReadiness;
@@ -68,9 +80,10 @@ impl std::error::Error for IngestError {}
 /// Configuration for the ingester's batching behavior.
 #[derive(Debug, Clone)]
 pub struct MqttIngesterConfig {
-    /// Flush when this many messages accumulate for a single topic.
+    /// Most messages written by one `append_batch()` call.
     pub batch_size: usize,
-    /// Flush after this timeout even if `batch_size` is not reached.
+    /// Fallback interval at which the flusher checks the buffers even
+    /// without a wake-up. Writes normally start as soon as a message arrives.
     pub batch_timeout: Duration,
 }
 
@@ -83,11 +96,19 @@ impl Default for MqttIngesterConfig {
     }
 }
 
+type Waiter = oneshot::Sender<std::result::Result<(), String>>;
+
+/// Resolves when the message's batch is written to the WAL: `Ok(())` once
+/// `append_batch()` succeeded, `Err(reason)` if it failed. Dropped without a
+/// value if the ingester shut down before flushing it.
+pub type CommitTicket = oneshot::Receiver<std::result::Result<(), String>>;
+
 /// Per-topic in-memory buffer.
 struct TopicBuffer {
     messages: Vec<StreamMessage>,
+    /// One sender per buffered message, resolved when its batch is written.
+    waiters: Vec<Waiter>,
     storage: Arc<dyn PersistentStorage>,
-    last_flush: Instant,
 }
 
 /// High-throughput MQTT message ingester.
@@ -102,6 +123,13 @@ pub struct MqttIngester {
     buffers: Arc<Mutex<HashMap<String, TopicBuffer>>>,
     /// Shared readiness tracker. Messages for not-ready topics are rejected.
     readiness: TopicReadiness,
+    /// Set by the final shutdown flush; later messages are refused.
+    closed: AtomicBool,
+    /// Wakes the flusher when a message lands in an empty buffer.
+    wake: Notify,
+    /// Held while draining and writing, so a topic's batches stay in order
+    /// even when the shutdown flush runs next to the flusher task.
+    flush_lock: Mutex<()>,
 }
 
 impl MqttIngester {
@@ -119,6 +147,9 @@ impl MqttIngester {
             config,
             buffers: Arc::new(Mutex::new(HashMap::new())),
             readiness,
+            closed: AtomicBool::new(false),
+            wake: Notify::new(),
+            flush_lock: Mutex::new(()),
         }
     }
 
@@ -139,8 +170,8 @@ impl MqttIngester {
             .entry(topic_name.to_string())
             .or_insert(TopicBuffer {
                 messages: Vec::with_capacity(self.config.batch_size),
+                waiters: Vec::with_capacity(self.config.batch_size),
                 storage,
-                last_flush: Instant::now(),
             });
 
         info!(topic = %topic_name, "MQTT ingester: topic provisioned");
@@ -157,14 +188,13 @@ impl MqttIngester {
     /// **Schema stamping**: if a schema is configured for this topic, stamps
     /// `schema_id` and `schema_version` on the message before buffering.
     ///
-    /// If the buffer for this topic reaches `batch_size`, it is flushed
-    /// immediately (inline). Otherwise the background flush loop will
-    /// pick it up on the next timeout tick.
+    /// The flusher writes the message right away, or with the next batch if
+    /// a write is in progress. Returns a [`CommitTicket`] that resolves when the batch is in the WAL.
     pub async fn ingest(
         &self,
         topic_name: &str,
         mut message: StreamMessage,
-    ) -> std::result::Result<(), IngestError> {
+    ) -> std::result::Result<CommitTicket, IngestError> {
         // Gate: reject if topic is not ready (transient — device should retry)
         if !self.readiness.is_ready(topic_name).await {
             return Err(IngestError::NotReady(format!(
@@ -191,6 +221,14 @@ impl MqttIngester {
 
         let mut buffers = self.buffers.lock().await;
 
+        // Checked under the lock: the final shutdown flush sets `closed` while
+        // holding it, so nothing can be buffered after that flush.
+        if self.closed.load(Ordering::Acquire) {
+            return Err(IngestError::InternalError(anyhow::anyhow!(
+                "MQTT ingester is shutting down"
+            )));
+        }
+
         let buffer = buffers.get_mut(topic_name).ok_or_else(|| {
             IngestError::InternalError(anyhow::anyhow!(
                 "MQTT ingester: topic '{}' not provisioned (no mapping in config)",
@@ -198,29 +236,27 @@ impl MqttIngester {
             ))
         })?;
 
+        let (tx, ticket) = oneshot::channel();
         buffer.messages.push(message);
-
-        // Flush inline if batch is full
-        if buffer.messages.len() >= self.config.batch_size {
-            Self::flush_buffer(topic_name, buffer)
-                .await
-                .map_err(IngestError::InternalError)?;
+        buffer.waiters.push(tx);
+        if buffer.messages.len() == 1 {
+            // Empty before: the flusher may be idle. A stored permit covers
+            // the case where it is busy and checks again afterwards.
+            self.wake.notify_one();
         }
 
-        Ok(())
+        Ok(ticket)
     }
 
-    /// Background flush loop. Runs until the `shutdown` token is cancelled,
-    /// checking all topic buffers every `batch_timeout` and flushing any
-    /// that have pending messages older than the timeout.
-    ///
-    /// On shutdown, flushes all remaining buffers before returning.
+    /// The flusher task. Writes pending messages whenever `ingest()` wakes
+    /// it (or every `batch_timeout` as a fallback) until `shutdown`, then
+    /// runs the final flush.
     pub async fn run_flush_loop(self: Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let interval = self.config.batch_timeout;
         info!(
             batch_size = self.config.batch_size,
-            batch_timeout_ms = interval.as_millis() as u64,
-            "MQTT ingester: starting flush loop"
+            fallback_tick_ms = interval.as_millis() as u64,
+            "MQTT ingester: starting flusher"
         );
 
         loop {
@@ -233,73 +269,86 @@ impl MqttIngester {
                     return;
                 }
 
-                _ = tokio::time::sleep(interval) => {
-                    let mut buffers = self.buffers.lock().await;
-                    for (topic_name, buffer) in buffers.iter_mut() {
-                        if buffer.messages.is_empty() {
-                            continue;
-                        }
+                _ = self.wake.notified() => {}
 
-                        let age = buffer.last_flush.elapsed();
-                        if age >= interval {
-                            if let Err(e) = Self::flush_buffer(topic_name, buffer).await {
-                                error!(
-                                    topic = %topic_name,
-                                    error = %e,
-                                    "MQTT ingester: flush failed"
-                                );
-                            }
-                        }
-                    }
-                }
+                _ = tokio::time::sleep(interval) => {}
             }
+            self.flush_pending().await;
         }
     }
 
-    /// Flush all topic buffers to WAL. Called during graceful shutdown
-    /// to avoid losing in-memory messages.
+    /// Final flush on shutdown: refuse new messages, then write everything
+    /// buffered so the sessions can still send its `PUBACK`s. Idempotent.
     pub async fn flush_all(&self) {
-        let mut buffers = self.buffers.lock().await;
-        let mut flushed = 0;
-        let mut lost = 0;
-
-        for (topic_name, buffer) in buffers.iter_mut() {
-            if buffer.messages.is_empty() {
-                continue;
-            }
-
-            let count = buffer.messages.len();
-            match Self::flush_buffer(topic_name, buffer).await {
-                Ok(()) => {
-                    flushed += count;
-                }
-                Err(e) => {
-                    error!(
-                        topic = %topic_name,
-                        count,
-                        error = %e,
-                        "shutdown flush failed, messages lost"
-                    );
-                    lost += count;
-                }
-            }
+        {
+            // Under the buffer lock: no `ingest()` can buffer after this.
+            let _buffers = self.buffers.lock().await;
+            self.closed.store(true, Ordering::Release);
         }
-
-        info!(flushed, lost, "MQTT ingester: shutdown flush complete");
+        let (flushed, failed) = self.flush_pending().await;
+        info!(
+            flushed,
+            not_acknowledged = failed,
+            "MQTT ingester: shutdown flush complete"
+        );
     }
 
-    /// Flush a topic buffer to the WAL via `append_batch`.
-    async fn flush_buffer(topic_name: &str, buffer: &mut TopicBuffer) -> Result<()> {
-        let count = buffer.messages.len();
-        if count == 0 {
-            return Ok(());
+    /// Drain every non-empty buffer and write it in chunks of `batch_size`.
+    /// Returns (messages written, messages whose write failed).
+    async fn flush_pending(&self) -> (usize, usize) {
+        let _one_flusher = self.flush_lock.lock().await;
+
+        // Take the messages and release the buffer lock before writing.
+        let drained: Vec<_> = {
+            let mut buffers = self.buffers.lock().await;
+            buffers
+                .iter_mut()
+                .filter(|(_, b)| !b.messages.is_empty())
+                .map(|(topic, b)| {
+                    (
+                        topic.clone(),
+                        b.storage.clone(),
+                        std::mem::take(&mut b.messages),
+                        std::mem::take(&mut b.waiters),
+                    )
+                })
+                .collect()
+        };
+
+        let max = self.config.batch_size.max(1);
+        let (mut flushed, mut failed) = (0, 0);
+        for (topic, storage, mut messages, mut waiters) in drained {
+            while !messages.is_empty() {
+                let n = messages.len().min(max);
+                let rest_messages = messages.split_off(n);
+                let rest_waiters = waiters.split_off(n);
+                if Self::write_batch(&topic, storage.as_ref(), &messages, waiters).await {
+                    flushed += n;
+                } else {
+                    failed += n;
+                }
+                messages = rest_messages;
+                waiters = rest_waiters;
+            }
         }
+        (flushed, failed)
+    }
 
+    /// Write one batch with `append_batch()` and resolve its tickets.
+    /// Returns `true` on success.
+    async fn write_batch(
+        topic_name: &str,
+        storage: &dyn PersistentStorage,
+        messages: &[StreamMessage],
+        waiters: Vec<Waiter>,
+    ) -> bool {
+        let count = messages.len();
         let flush_start = Instant::now();
-        let messages: Vec<StreamMessage> = buffer.messages.drain(..).collect();
-
-        match buffer.storage.append_batch(topic_name, &messages).await {
+        match storage.append_batch(topic_name, messages).await {
             Ok((first, last)) => {
+                for tx in waiters {
+                    let _ = tx.send(Ok(()));
+                }
                 let elapsed_ms = flush_start.elapsed().as_secs_f64() * 1000.0;
                 debug!(
                     topic = %topic_name,
@@ -307,23 +356,29 @@ impl MqttIngester {
                     first_offset = first,
                     last_offset = last,
                     elapsed_ms = format!("{:.2}", elapsed_ms),
-                    "MQTT ingester: batch flushed to WAL"
+                    "MQTT ingester: batch written to WAL"
                 );
                 metrics::batch_flushed(topic_name, count);
                 metrics::flush_latency_ms(topic_name, elapsed_ms);
+                true
             }
             Err(e) => {
-                warn!(
+                error!(
                     topic = %topic_name,
                     count,
                     error = %e,
-                    "MQTT ingester: WAL append_batch failed, messages lost"
+                    "MQTT ingester: WAL append_batch failed, batch not acknowledged (QoS 1 devices retry)"
                 );
-                return Err(anyhow::anyhow!("WAL append_batch failed: {}", e));
+                let reason = format!("WAL append_batch failed: {}", e);
+                for tx in waiters {
+                    let _ = tx.send(Err(reason.clone()));
+                }
+                false
             }
         }
-
-        buffer.last_flush = Instant::now();
-        Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "ingester_test.rs"]
+pub(crate) mod tests;

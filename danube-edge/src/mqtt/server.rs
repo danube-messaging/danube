@@ -25,6 +25,8 @@ use crate::mqtt::metrics;
 ///
 /// Runs until the `shutdown` token is cancelled, accepting connections
 /// and spawning session tasks (up to `max_connections` concurrently).
+/// After shutdown it returns once every session has finished (sessions get
+/// the same signal and send their pending `PUBACK`s first).
 pub async fn start_listener(
     addr: &str,
     router: Arc<TopicRouter>,
@@ -58,6 +60,10 @@ pub async fn start_listener(
 
             _ = shutdown.changed() => {
                 info!("MQTT server: shutdown signal received, stopping accept loop");
+                drop(listener);
+                // Every session holds a permit until it ends.
+                let all = u32::try_from(max_connections).unwrap_or(u32::MAX);
+                let _ = semaphore.acquire_many(all).await;
                 break;
             }
 
@@ -82,9 +88,11 @@ pub async fn start_listener(
 
                         let router = router.clone();
                         let ingester = ingester.clone();
+                        let session_shutdown = shutdown.clone();
                         tokio::spawn(async move {
                             super::session::run_session(
                                 socket, peer, router, ingester, max_payload_size,
+                                session_shutdown,
                             )
                             .await;
                             // Permit drops here → frees the semaphore slot

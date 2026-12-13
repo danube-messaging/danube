@@ -472,7 +472,11 @@ impl DanubeService {
         let server_handle = self
             .start_broker_grpc(schema_registry, edge_service, Some(admin_impl))
             .await?;
-        spawn_shutdown_keep_topics(self.broker_id, Arc::clone(&self.broker));
+        spawn_shutdown_edge(
+            self.broker_id,
+            Arc::clone(&self.broker),
+            Arc::clone(&edge_svc),
+        );
 
         // 6. Ensure MQTT-mapped topics exist locally in the broker
         let mqtt_topics = edge_svc.mqtt_danube_topics();
@@ -1211,6 +1215,27 @@ fn spawn_shutdown_keep_topics(broker_id: u64, broker: Arc<BrokerService>) {
             "shutdown signal received: saving progress and keeping topics"
         );
         run_shutdown(broker_id, async move {
+            broker.topic_manager.shutdown_keep_topics().await;
+        })
+        .await
+    });
+}
+
+/// Time the edge gives MQTT sessions to send their last `PUBACK`s on
+/// shutdown, within `SHUTDOWN_TIME_LIMIT`.
+const EDGE_MQTT_DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Edge: on SIGTERM / SIGINT, stop the MQTT gateway first (flush buffered
+/// messages to the WAL, send their `PUBACK`s), then keep topics like standalone.
+fn spawn_shutdown_edge(broker_id: u64, broker: Arc<BrokerService>, edge: Arc<EdgeService>) {
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!(
+            broker_id,
+            "shutdown signal received: stopping MQTT, saving progress and keeping topics"
+        );
+        run_shutdown(broker_id, async move {
+            edge.shutdown(EDGE_MQTT_DRAIN_LIMIT).await;
             broker.topic_manager.shutdown_keep_topics().await;
         })
         .await

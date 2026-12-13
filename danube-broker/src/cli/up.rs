@@ -48,6 +48,26 @@ impl NodeRole {
     }
 }
 
+/// When an edge node acknowledges a QoS 1 MQTT publish (`PUBACK`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub(crate) enum MqttDurability {
+    /// After the WAL batch is synced to disk (fdatasync): survives power loss
+    #[default]
+    Fsync,
+    /// After the WAL batch is written to the OS page cache: survives a process
+    /// crash, not a power loss. For disks where fsync is too slow
+    OsCache,
+}
+
+impl MqttDurability {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            MqttDurability::Fsync => "fsync",
+            MqttDurability::OsCache => "os-cache",
+        }
+    }
+}
+
 /// Startup authentication mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AuthMode {
@@ -375,6 +395,18 @@ pub(crate) struct EdgeArgs {
     #[arg(long, value_name = "ADDR", help_heading = "Edge")]
     pub(crate) mqtt_listen: Option<String>,
 
+    /// When a QoS 1 publish is acknowledged: after fsync (default), or after
+    /// the OS page cache write (os-cache: crash-safe, not power-loss-safe)
+    #[arg(
+        long,
+        value_enum,
+        value_name = "MODE",
+        default_value_t = MqttDurability::Fsync,
+        env = "DANUBE_MQTT_DURABILITY",
+        help_heading = "Edge"
+    )]
+    pub(crate) mqtt_durability: MqttDurability,
+
     /// Raft transport port of the local metadata log
     #[arg(
         long,
@@ -432,6 +464,7 @@ pub(crate) struct UpOptions {
     pub(crate) cloud_token: Option<String>,
     pub(crate) cloud_endpoint: Option<String>,
     pub(crate) mqtt_addr: Option<String>,
+    pub(crate) mqtt_durability: MqttDurability,
     pub(crate) auth: Option<AuthMode>,
     pub(crate) tls_cert: Option<String>,
     pub(crate) tls_key: Option<String>,
@@ -472,6 +505,7 @@ impl UpOptions {
             cloud_token: None,
             cloud_endpoint: None,
             mqtt_addr: None,
+            mqtt_durability: MqttDurability::default(),
             auth: security.auth,
             tls_cert: security.tls_cert,
             tls_key: security.tls_key,
@@ -551,6 +585,7 @@ impl From<UpArgs> for UpOptions {
                 opts.cloud_endpoint = a.cloud_endpoint;
                 opts.cloud_token = a.cloud_token;
                 opts.mqtt_addr = a.mqtt_listen;
+                opts.mqtt_durability = a.mqtt_durability;
                 opts
             }
         }
@@ -722,6 +757,11 @@ pub(crate) fn render_summary(
             "mqtt",
             opts.mqtt_addr.as_deref().unwrap_or("0.0.0.0:1883"),
         );
+        line(
+            &mut out,
+            "mqtt durability",
+            &format!("PUBACK after {}", opts.mqtt_durability.as_str()),
+        );
     }
     if let Some(rc) = &opts.recovery_config {
         line(
@@ -887,6 +927,36 @@ mod tests {
         assert_eq!(o.edge_name.as_deref(), Some("e1"));
         assert_eq!(o.mqtt_addr.as_deref(), Some("0.0.0.0:1884"));
         assert_eq!(o.cloud_token.as_deref(), Some("t"));
+        assert_eq!(o.mqtt_durability, MqttDurability::Fsync);
+    }
+
+    #[test]
+    fn edge_mqtt_durability_os_cache() {
+        let o = up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--mqtt-durability",
+            "os-cache",
+        ])
+        .unwrap();
+        assert_eq!(o.mqtt_durability, MqttDurability::OsCache);
+        assert!(up(&[
+            "edge",
+            "--data-dir",
+            "/d",
+            "--name",
+            "e1",
+            "--cloud-endpoint",
+            "https://c:6650",
+            "--mqtt-durability",
+            "none",
+        ])
+        .is_err());
     }
 
     #[test]

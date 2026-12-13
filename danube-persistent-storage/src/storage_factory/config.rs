@@ -167,6 +167,13 @@ impl StorageFactoryConfig {
         self
     }
 
+    /// Set the WAL sync mode of every topic (the default is `OsCacheFlush`
+    /// with a WAL directory). A per-topic override still wins.
+    pub fn with_wal_sync_mode(mut self, mode: crate::WalSyncMode) -> Self {
+        self.wal.sync_mode = Some(mode);
+        self
+    }
+
     pub fn with_write_buffer(mut self, config: WriteBufferConfig) -> Self {
         self.write_buffer = Some(config);
         self

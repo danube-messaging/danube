@@ -10,6 +10,9 @@
 - unmatched MQTT topics are consolidated into **one Danube topic per edge node**: `/{edge-name}/ingest`. The original MQTT topic is kept in the `mqtt.topic` attribute, alongside `edge.node_id` (MQTT 5 properties become `mqtt.*` attributes)
 - a replicator streams the WAL to the cloud cluster over gRPC with checkpoints (`/edge/checkpoints/...` on the edge, `/edge/replicated/...` in the cloud)
 - PUBACK is held back for topics that are not ready yet, so QoS 1 devices retry instead of losing data
+- **QoS 1 PUBACK means synced to the edge disk.** A session sends PUBACK only after the message's WAL batch is written and synced: `fdatasync` by default (`--mqtt-durability fsync`), or the OS page cache with `--mqtt-durability os-cache` (survives a crash, not a power loss). The edge holds the only copy until it is replicated, and edge machines lose power. A failed write sends no PUBACK, so the device retries. PUBACKs keep PUBLISH order
+- writes use natural batching: the first message wakes one flusher, and messages that arrive during a write and its sync form the next batch. Low load gets about one sync per PUBACK, high load gets large batches, and there is no timer to tune
+- on SIGTERM the gateway stops reading, writes what is buffered and sends those PUBACKs before local storage closes
 
 ## Boundaries
 
@@ -30,6 +33,7 @@
 
 - One more process to run: a single-machine setup needs `danube up edge` next to `danube up standalone` or a cluster, not one node doing both.
 - Devices cannot receive commands over MQTT from Danube. Bidirectional device messaging needs a dedicated MQTT broker.
+- A sync per batch costs throughput on slow disks (SD cards, cheap flash). `os-cache` trades power-loss safety for speed; it is a flag, not the default.
 
 ## Rejected alternatives
 
@@ -38,7 +42,6 @@
 
 ## Known gaps (do not paper over them in docs)
 
-- **QoS 1 PUBACK can precede the WAL write.** `MqttIngester::ingest` buffers in memory and returns before `append_batch`; the session then sends PUBACK. A crash before the batch flush loses acknowledged messages. The target is PUBACK only after the batch is on disk (group commit).
 - **Per-batch Raft write on the cloud side.** `EdgeReplicationStorage::ingest_batch` (`danube-broker/src/edge_service/storage.rs`) writes the `/edge/replicated/...` dedup marker to Raft for every replicated batch, against 0001. The marker should live with the data (an attribute or batch header) or in memory, rebuilt from the topic.
 
 ## Rules for changes

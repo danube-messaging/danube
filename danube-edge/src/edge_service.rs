@@ -11,11 +11,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
 use danube_core::metadata::MetadataStore;
 use danube_persistent_storage::StorageFactory;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::config::EdgeConfig;
@@ -44,6 +46,8 @@ pub struct EdgeService {
     /// the watch::Receivers in the server and flush loop don't fire.
     /// Send `true` to trigger graceful shutdown of all MQTT tasks.
     mqtt_shutdown: watch::Sender<bool>,
+    /// The MQTT listener task; it returns once its sessions have finished.
+    mqtt_listener: std::sync::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for EdgeService {
@@ -128,7 +132,32 @@ impl EdgeService {
             readiness,
             config_version: Arc::new(AtomicU64::new(0)),
             mqtt_shutdown: shutdown_tx,
+            mqtt_listener: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Graceful MQTT shutdown, before local storage is closed:
+    ///
+    /// 1. Stop accepting connections; sessions stop reading.
+    /// 2. Flush every buffered message to the WAL and refuse new ones.
+    /// 3. Wait (up to `timeout`) for sessions to send the `PUBACK`s of the
+    ///    flushed messages and close.
+    ///
+    /// Messages that never got a `PUBACK` are retried by QoS 1 devices after
+    /// the restart. No-op without MQTT.
+    pub async fn shutdown(&self, timeout: Duration) {
+        let _ = self.mqtt_shutdown.send(true);
+        let Some(ingester) = &self.ingester else {
+            return;
+        };
+        ingester.flush_all().await;
+        let listener = self.mqtt_listener.lock().ok().and_then(|mut l| l.take());
+        if let Some(handle) = listener {
+            if tokio::time::timeout(timeout, handle).await.is_err() {
+                warn!("MQTT sessions did not close in time");
+            }
+        }
+        info!("MQTT gateway stopped");
     }
 
     /// Start all edge background tasks.
@@ -319,7 +348,7 @@ impl EdgeService {
             let router_clone = router.clone();
             let ingester_clone = ingester.clone();
             let listener_shutdown = shutdown_rx.clone();
-            tokio::spawn(async move {
+            let listener = tokio::spawn(async move {
                 crate::mqtt::server::start_listener(
                     &listener_addr,
                     router_clone,
@@ -330,6 +359,9 @@ impl EdgeService {
                 )
                 .await;
             });
+            if let Ok(mut slot) = self.mqtt_listener.lock() {
+                *slot = Some(listener);
+            }
 
             info!(
                 edge_name = %edge_name,

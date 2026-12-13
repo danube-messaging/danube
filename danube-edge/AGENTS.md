@@ -15,7 +15,8 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 - MQTT lives only here and in the edge boot path. Never wire this crate or `mqtt-frame` into `up cluster` or `up standalone`, and never make an edge node a cloud Raft member (ADR 0012).
 - Ingest only: SUBSCRIBE is rejected (SUBACK `0x80`). No retained messages, MQTT subscriber queues or QoS 2.
 - Device topics are consolidated. Never create one cloud topic per device or per MQTT topic.
-- Writes go to the local WAL before PUBACK, so the edge survives WAN loss. Known gap: QoS 1 PUBACK is sent once the message is buffered, before the batch flush (ADR 0012). Fix it, do not rely on it.
+- QoS 1 PUBACK is sent only after the message's WAL batch is synced (`CommitTicket` in `mqtt/ingester.rs`, fsync by default, `--mqtt-durability os-cache` by flag). Never send PUBACK before the ticket resolves `Ok`, and keep PUBACKs in PUBLISH order (`mqtt/session.rs` writer task). ADR 0012.
+- One flusher writes the buffers (natural batching, `flush_lock`); do not hold the buffer lock across a WAL write.
 - Replication is resumable from checkpoints and must not duplicate or skip offsets.
 
 ## Pitfalls

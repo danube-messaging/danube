@@ -11,6 +11,13 @@
     --principal-name plant-7 --roles edge-replicator --scope namespace --resource plant-7
   ```
 * A replicated batch with a malformed message is refused instead of ending the replication stream with a panic.
+* **QoS 1 `PUBACK` now means the message is on the edge disk.** Before, the edge acknowledged a message as soon as it was buffered in memory, so a crash or power loss could lose acknowledged messages. Now `PUBACK` follows the WAL write and its `fdatasync`. If the write fails, no `PUBACK` is sent and the device retries. For slow disks, `--mqtt-durability os-cache` acknowledges after the OS cache write (survives a crash, not a power loss).
+  ```bash
+  danube up edge --data-dir ./edge --name plant-7 --cloud-endpoint http://cloud:6650 \
+    --mqtt-durability os-cache
+  ```
+* Writes start as soon as a message arrives and batch up under load, so `PUBACK` latency stays low (about 1.5 ms per message one at a time in local tests), instead of waiting for a batch timer. `mqtt.ingestion.batch_timeout_ms` is now only a fallback.
+* On SIGTERM the edge writes buffered MQTT messages and sends their `PUBACK`s before it exits. Before, nothing triggered that flush.
 
 <!-- v0.20.0 START -->
 ## v0.20.0 - 2026-12-12

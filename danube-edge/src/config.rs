@@ -146,11 +146,13 @@ pub struct TopicMapping {
 /// Batching parameters for MQTT WAL ingestion.
 #[derive(Debug, Clone, Deserialize)]
 pub struct IngestionConfig {
-    /// Flush when this many messages accumulate for a single topic.
+    /// Most messages written to the WAL in one batch. Writes start as soon
+    /// as a message arrives; messages that arrive during a write form the
+    /// next batch.
     #[serde(default = "default_ingestion_batch_size")]
     pub batch_size: usize,
 
-    /// Flush after this timeout (ms) even if `batch_size` is not reached.
+    /// Fallback interval (ms) at which buffers are checked without a wake-up.
     #[serde(default = "default_ingestion_batch_timeout_ms")]
     pub batch_timeout_ms: u64,
 }
