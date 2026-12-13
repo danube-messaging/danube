@@ -20,6 +20,17 @@ use danube_core::metadata::{MetaOptions, MetadataStore};
 /// path structure; the edge name is the key component.
 const EDGE_REGISTRY_PREFIX: &str = "/edge_registry/edges";
 
+/// How old the stored heartbeat time may get before a heartbeat writes it
+/// again. Edges send one every 30 s by default; writing each to Raft was
+/// steady load per edge for a time nobody needs to the second. With this,
+/// an edge costs one Raft write per 5 minutes, and "last seen" is known to
+/// within 5 minutes.
+pub(crate) const HEARTBEAT_PERSIST_SECS: u64 = 300;
+
+/// An edge whose stored heartbeat is older than this is stale: it missed
+/// at least one persisted heartbeat, plus a margin for slow heartbeats.
+pub(crate) const EDGE_STALE_AFTER_SECS: u64 = HEARTBEAT_PERSIST_SECS + 120;
+
 /// Serializable per-edge state stored in Raft.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct EdgeState {
@@ -31,6 +42,18 @@ pub(crate) struct EdgeState {
     pub last_heartbeat: u64,
     /// Per-topic state (topic_name → topic state).
     pub topics: HashMap<String, EdgeTopicState>,
+}
+
+impl EdgeState {
+    /// Whether a heartbeat at `now` should be written to Raft.
+    pub(crate) fn heartbeat_due(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_heartbeat) >= HEARTBEAT_PERSIST_SECS
+    }
+
+    /// Whether the edge has been heard from recently, as of `now`.
+    pub(crate) fn is_online(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_heartbeat) < EDGE_STALE_AFTER_SECS
+    }
 }
 
 /// Per-topic state within an edge registration.
@@ -162,14 +185,20 @@ impl<S: MetadataStore> EdgeRegistry<S> {
         Ok(bumped)
     }
 
-    /// Update the last_heartbeat timestamp for an edge.
-    pub(crate) async fn touch_heartbeat(&self, edge_name: &str) -> Result<()> {
+    /// Record a heartbeat: writes `last_heartbeat` only when the stored one
+    /// is [`HEARTBEAT_PERSIST_SECS`] old or more. Returns whether it wrote.
+    pub(crate) async fn touch_heartbeat(&self, edge_name: &str) -> Result<bool> {
+        let now = now_secs();
+        let mut wrote = false;
         self.update_edge_state(edge_name, |state| {
-            state.last_heartbeat = now_secs();
-            true
+            wrote = state.heartbeat_due(now);
+            if wrote {
+                state.last_heartbeat = now;
+            }
+            wrote
         })
         .await?;
-        Ok(())
+        Ok(wrote)
     }
 
     /// List all registered edge names.
@@ -312,10 +341,39 @@ mod tests {
         state.last_heartbeat = 1000; // old timestamp
         reg.store_edge_state("edge1", &state).await.unwrap();
 
-        reg.touch_heartbeat("edge1").await.unwrap();
+        assert!(reg.touch_heartbeat("edge1").await.unwrap());
 
         let loaded = reg.load_edge_state("edge1").await.unwrap().unwrap();
         assert!(loaded.last_heartbeat > 1000); // updated to current time
+    }
+
+    #[tokio::test]
+    async fn a_recent_heartbeat_is_not_written_again() {
+        let reg = test_registry().await;
+        let mut state = make_edge_state(vec![]);
+        let recent = now_secs() - 60;
+        state.last_heartbeat = recent;
+        reg.store_edge_state("edge1", &state).await.unwrap();
+
+        assert!(
+            !reg.touch_heartbeat("edge1").await.unwrap(),
+            "no Raft write"
+        );
+        let loaded = reg.load_edge_state("edge1").await.unwrap().unwrap();
+        assert_eq!(loaded.last_heartbeat, recent);
+    }
+
+    #[test]
+    fn heartbeat_due_and_online_follow_the_stored_time() {
+        let mut state = make_edge_state(vec![]);
+        state.last_heartbeat = 10_000;
+        assert!(!state.heartbeat_due(10_000 + HEARTBEAT_PERSIST_SECS - 1));
+        assert!(state.heartbeat_due(10_000 + HEARTBEAT_PERSIST_SECS));
+        assert!(state.is_online(10_000 + EDGE_STALE_AFTER_SECS - 1));
+        assert!(!state.is_online(10_000 + EDGE_STALE_AFTER_SECS));
+        // A clock behind the stored time is not "due" and still online.
+        assert!(!state.heartbeat_due(9_000));
+        assert!(state.is_online(9_000));
     }
 
     #[tokio::test]
