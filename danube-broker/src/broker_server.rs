@@ -153,31 +153,7 @@ impl DanubeServerImpl {
 
         // Multiplex Admin gRPC services on the main broker listener (single port 6650)
         if let Some(ref admin) = self.admin_impl {
-            let (
-                broker_admin_service,
-                cluster_admin_service,
-                namespace_admin_service,
-                security_admin_service,
-                topic_admin_service,
-            ) = admin.admin_services();
-            server_builder = server_builder
-                .add_service(InterceptedService::new(
-                    broker_admin_service,
-                    interceptor.clone(),
-                ))
-                .add_service(InterceptedService::new(
-                    cluster_admin_service,
-                    interceptor.clone(),
-                ))
-                .add_service(InterceptedService::new(
-                    namespace_admin_service,
-                    interceptor.clone(),
-                ))
-                .add_service(InterceptedService::new(
-                    security_admin_service,
-                    interceptor.clone(),
-                ))
-                .add_service(InterceptedService::new(topic_admin_service, interceptor));
+            server_builder = admin.add_admin_services(server_builder, interceptor);
         }
 
         let server = server_builder.serve(socket_addr);

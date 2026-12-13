@@ -5,6 +5,7 @@
 
 pub mod cluster;
 pub mod diagnostics;
+pub mod edges;
 pub mod logs;
 pub mod metrics;
 pub mod schemas;

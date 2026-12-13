@@ -19,6 +19,30 @@
 * Writes start as soon as a message arrives and batch up under load, so `PUBACK` latency stays low (about 1.5 ms per message one at a time in local tests), instead of waiting for a batch timer. `mqtt.ingestion.batch_timeout_ms` is now only a fallback.
 * On SIGTERM the edge writes buffered MQTT messages and sends their `PUBACK`s before it exits. Before, nothing triggered that flush.
 * **Edges send fewer, larger batches to the cluster**, so one cluster can serve many edges. A batch now goes out at 1000 messages, about 1 MiB, or 2 s after its oldest message, whichever comes first (was 100 messages, or 1 s without a new message). 20,000 MQTT messages now reach the cluster in 20 batches instead of 200, and a slow, steady stream no longer waits for a full batch: it arrives within about 2 s. Tune with `replicator.batch_size`, `replicator.batch_timeout_ms` and the new `replicator.max_batch_bytes`.
+* **Custom MQTT mappings from a file: `danube up edge --edge-config FILE`.** Read once at startup; to change the mappings, edit the file and restart the edge. The file holds only `topic_mappings`, and is checked strictly: unknown keys, bad MQTT patterns, topics outside `/{edge-name}/`, duplicate patterns, braces in a pattern (use `+`), an empty `schema_subject`, bad `$n` captures, and mappings to one topic that disagree on schema or validation stop the edge, with every problem listed. `--dry-run` checks a changed file and prints the mappings. It wins over mappings in `--recovery-config`; without it, all MQTT goes to `/{edge-name}/ingest` as before.
+  ```yaml
+  # /etc/danube/plant-7.yaml
+  topic_mappings:
+    - mqtt_pattern: "sensors/+/telemetry"
+      danube_topic: "/plant-7/telemetry"
+      schema_subject: "telemetry-events"
+      validation_policy: enforce
+      extract_attributes: { device_id: "$1" }
+  ```
+  ```bash
+  danube up edge --data-dir /var/lib/danube-edge --name plant-7 \
+    --cloud-endpoint https://cloud:6650 --edge-config /etc/danube/plant-7.yaml
+  ```
+* **A removed mapping no longer strands messages.** Before, the edge replicated only the topics of its current mappings, so messages of a topic whose mapping was removed stayed on the edge disk. Now the edge replicates such a topic at boot until all its messages are in the cloud, then stops.
+* **See the edge fleet from the cluster: `danube edge list | status | remove`.** Any cluster broker answers, from the edge registry in Raft. `remove` forgets a decommissioned edge and keeps its cloud topics; an edge that is still online needs `--force`. MCP gains the read-only tools `list_edges` and `edge_status`.
+  ```bash
+  danube edge list
+  # NAME     STATE    LAST SEEN   TOPICS   CONFIG
+  # plant-7  online   6s ago           1        1
+  danube edge status plant-7
+  ```
+* New edge metrics: `edge_replicator_batches_sent_total`, `edge_replicator_messages_sent_total`, `edge_replicator_batch_errors_total` and `edge_replicator_connected` (per topic: 1 after a batch is acknowledged, 0 after a failed attempt).
+* **Edge heartbeats write to Raft at most once every 5 minutes per edge**, instead of every 30 s. The cluster stores an edge's last-seen time only when the stored one is 5 minutes old, so hundreds of edges no longer add steady Raft load. Registration and schema changes are still written at once.
 * **Replicated batches no longer write to Raft.** The cluster wrote a dedup marker to Raft for every edge batch. Now the topic's owner keeps it in memory and rebuilds it from the new `edge.offset` attribute of the topic's last message. Resent messages are filtered one by one, so a resend with different batch boundaries no longer writes duplicates.
 * **An edge that starts without the cloud now works.** Before, if the cloud was unreachable at boot, every MQTT topic stayed not ready until a restart, even after the WAN came back, because nothing retried the registration. Now the edge retries in the background, and caches the last confirmed registration locally, so a reboot during an outage keeps accepting MQTT into the edge WAL and replicates once the cloud is back. A topic without a schema is accepted offline even on a first boot.
 * **MQTT protocol fixes in the edge gateway:**
@@ -29,6 +53,7 @@
   * QoS 2 publishes are refused (v5 `DISCONNECT 0x9B`) instead of leaving the device waiting forever. A v5 retained publish is refused too (`0x9A`); on v3.1.1 the retain flag is ignored, as before.
   * `UNSUBSCRIBE` gets an `UNSUBACK`, and an oversized packet gets v5 `DISCONNECT 0x95`. On v5, every close by the gateway now sends `DISCONNECT` with a reason code.
   * Payloads are no longer copied on the way to the WAL.
+* **The edge WAL is trimmed once replicated.** Before, an edge never removed WAL files, so even a healthy, always-online edge filled its disk. Now a WAL file is removed once all of its messages are in the cloud, after a short history (1 hour, at most 1 GiB per topic); unreplicated messages are never removed. Edge WAL files rotate at 64 MiB or hourly, so space comes back soon after replication. `danube up edge --dry-run` shows the policy.
 * **A full edge disk refuses new messages instead of failing.** Below a free-space reserve on the WAL disk, QoS 1 publishes get no `PUBACK` (devices retry) and QoS 0 publishes are dropped and counted (`reason="disk_full"`). Unreplicated data is never deleted. Set the reserve with `danube up edge --min-free-disk 2GiB` (or a percentage, default `5%`, env `DANUBE_EDGE_MIN_FREE_DISK`; without the flag, `mqtt.min_free_disk` of a `--recovery-config` applies). New metrics: `edge_wal_disk_free_bytes`, `edge_wal_disk_total_bytes`, `edge_wal_disk_low`, and `edge_wal_head_offset` / `edge_replicated_offset` per topic (their difference is the unreplicated backlog).
 * **Edge nodes refuse Danube producers and consumers.** MQTT is the only way into an edge, and the cluster the only way out; the edge's port answers producer, consumer and topic-lookup calls with "edge nodes ingest MQTT only". This removes the start-up warning about local MQTT topics and the "No topics found" error local consumers used to get.
 * **`danube_subscription_lag_messages` keeps updating when no consumer is connected.** For shared and key-shared subscriptions the metric froze at its last value once the last consumer left, so a backlog building up with nobody consuming was invisible (exclusive and fail-over were already right).

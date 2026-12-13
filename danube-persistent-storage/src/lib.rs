@@ -29,6 +29,9 @@ pub mod frames;
 
 pub use metadata::{SegmentDescriptor, StorageMetadata};
 
+mod retention_floor;
+pub use retention_floor::RetentionFloor;
+
 mod storage_factory;
 pub use storage_factory::{
     CommitInfo, ObjectStoreConfig, RetentionConfig, SealInfo, SharedFsConfig, StorageFactory,

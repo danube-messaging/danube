@@ -1,6 +1,7 @@
 mod brokers_admin;
 mod cluster_admin;
 pub(crate) mod desired_state;
+mod edge_admin;
 mod lakehouse_admin;
 mod namespace_admin;
 mod security_admin;
@@ -13,15 +14,16 @@ use crate::{
 };
 use danube_core::admin_proto::{
     broker_admin_server::BrokerAdminServer, cluster_admin_server::ClusterAdminServer,
-    namespace_admin_server::NamespaceAdminServer, security_admin_server::SecurityAdminServer,
-    topic_admin_server::TopicAdminServer,
+    edge_admin_server::EdgeAdminServer, namespace_admin_server::NamespaceAdminServer,
+    security_admin_server::SecurityAdminServer, topic_admin_server::TopicAdminServer,
 };
 use danube_core::proto::danube_schema::schema_registry_server::SchemaRegistryServer;
 use danube_raft::leadership::LeadershipHandle;
 use danube_raft::Raft;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::task::JoinHandle;
-use tonic::service::interceptor::InterceptedService;
+use tonic::service::interceptor::{InterceptedService, Interceptor};
+use tonic::transport::server::Router;
 use tonic::transport::{Identity, Server, ServerTlsConfig};
 use tracing::warn;
 
@@ -94,17 +96,8 @@ impl DanubeAdminImpl {
             server_builder = self.configure_tls(server_builder).await;
         }
 
-        // Get schema registry service
         let schema_registry_service =
             SchemaRegistryServer::new((*self.schema_registry.as_ref()).clone());
-
-        let (
-            broker_admin_service,
-            cluster_admin_service,
-            namespace_admin_service,
-            security_admin_service,
-            topic_admin_service,
-        ) = self.admin_services();
 
         // Always attach the auth interceptor. When mode=none it creates Anonymous
         // contexts that the authorization engine allows unconditionally.
@@ -114,31 +107,11 @@ impl DanubeAdminImpl {
         );
         let interceptor = move |request| authenticate_request(request, &auth, &jwt_cache);
 
-        let server_builder = server_builder
-            .add_service(InterceptedService::new(
-                broker_admin_service,
-                interceptor.clone(),
-            ))
-            .add_service(InterceptedService::new(
-                cluster_admin_service,
-                interceptor.clone(),
-            ))
-            .add_service(InterceptedService::new(
-                namespace_admin_service,
-                interceptor.clone(),
-            ))
-            .add_service(InterceptedService::new(
-                security_admin_service,
-                interceptor.clone(),
-            ))
-            .add_service(InterceptedService::new(
-                topic_admin_service,
-                interceptor.clone(),
-            ))
-            .add_service(InterceptedService::new(
-                schema_registry_service,
-                interceptor,
-            ));
+        let router = server_builder.add_service(InterceptedService::new(
+            schema_registry_service,
+            interceptor.clone(),
+        ));
+        let server_builder = self.add_admin_services(router, interceptor);
 
         let server = server_builder.serve(socket_addr);
 
@@ -153,22 +126,38 @@ impl DanubeAdminImpl {
         handle
     }
 
-    pub(crate) fn admin_services(
-        &self,
-    ) -> (
-        BrokerAdminServer<Self>,
-        ClusterAdminServer<Self>,
-        NamespaceAdminServer<Self>,
-        SecurityAdminServer<Self>,
-        TopicAdminServer<Self>,
-    ) {
-        (
-            BrokerAdminServer::new(self.clone()),
-            ClusterAdminServer::new(self.clone()),
-            NamespaceAdminServer::new(self.clone()),
-            SecurityAdminServer::new(self.clone()),
-            TopicAdminServer::new(self.clone()),
-        )
+    /// Adds every admin gRPC service to `router`, each behind `interceptor`
+    /// (authentication). Used by the admin listener and, on a shared port,
+    /// by the broker listener.
+    pub(crate) fn add_admin_services<L, I>(&self, router: Router<L>, interceptor: I) -> Router<L>
+    where
+        I: Interceptor + Clone + Send + Sync + 'static,
+    {
+        router
+            .add_service(InterceptedService::new(
+                BrokerAdminServer::new(self.clone()),
+                interceptor.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                ClusterAdminServer::new(self.clone()),
+                interceptor.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                EdgeAdminServer::new(self.clone()),
+                interceptor.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                NamespaceAdminServer::new(self.clone()),
+                interceptor.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                SecurityAdminServer::new(self.clone()),
+                interceptor.clone(),
+            ))
+            .add_service(InterceptedService::new(
+                TopicAdminServer::new(self.clone()),
+                interceptor,
+            ))
     }
 
     async fn configure_tls(&self, server: Server) -> Server {

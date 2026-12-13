@@ -441,6 +441,6 @@ mod tests {
 
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 71);
+        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 73);
     }
 }

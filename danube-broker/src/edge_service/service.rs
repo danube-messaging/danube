@@ -30,7 +30,7 @@ use danube_core::edge_proto::{
 use danube_core::message::StreamMessage;
 use danube_core::proto::DispatchStrategy as ProtoDispatchStrategy;
 
-use super::edge_registry::{EdgeRegistry, EdgeState, EdgeTopicState};
+use super::edge_registry::{now_secs, EdgeRegistry, EdgeState, EdgeTopicState};
 use super::storage::EdgeReplicationStorage;
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::SecurityResources;
@@ -264,7 +264,7 @@ impl EdgeReplicatorService for EdgeReplicatorServiceImpl {
             _ => 1,
         };
 
-        let now = super::edge_registry::now_secs();
+        let now = now_secs();
         let edge_state = EdgeState {
             config_version,
             registered_at: now,
@@ -340,13 +340,15 @@ impl EdgeReplicatorService for EdgeReplicatorServiceImpl {
             }
         };
 
-        // Update last_heartbeat
-        if let Err(e) = self.edge_registry.touch_heartbeat(edge_name).await {
-            warn!(
-                edge_name = %edge_name,
-                error = %e,
-                "failed to update heartbeat timestamp"
-            );
+        // At most one Raft write per edge every HEARTBEAT_PERSIST_SECS.
+        if edge_state.heartbeat_due(now_secs()) {
+            if let Err(e) = self.edge_registry.touch_heartbeat(edge_name).await {
+                warn!(
+                    edge_name = %edge_name,
+                    error = %e,
+                    "failed to update heartbeat timestamp"
+                );
+            }
         }
 
         // Fast path: version matches — nothing changed

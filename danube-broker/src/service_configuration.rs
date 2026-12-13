@@ -238,7 +238,7 @@ impl ServiceConfiguration {
             bootstrap_namespaces: vec!["default".to_string(), edge_name],
             auto_create_topics: true,
             policies: Policies::new(),
-            storage: StorageConfig::single_node(base_dir),
+            storage: StorageConfig::edge(base_dir),
             auth: AuthConfig {
                 mode: AuthMode::None,
                 tls: None,
@@ -312,6 +312,32 @@ impl ServiceConfiguration {
     }
 
     /// Apply a local break-glass `--recovery-config` JSON or YAML file.
+    /// `--edge-config`: the file's mappings replace the configured ones (a
+    /// `--recovery-config`'s, or the default `#` -> `/{edge}/ingest`). The
+    /// file is checked strictly; a bad one stops the node.
+    pub(crate) fn apply_edge_mapping_file(&mut self, path: &Path) -> Result<()> {
+        let Some(edge) = self.edge_config.as_mut() else {
+            return Ok(());
+        };
+        let mappings = danube_edge::mapping_file::load(path, &edge.inline.edge.edge_name)?;
+        let Some(mqtt) = edge.inline.mqtt.as_mut() else {
+            anyhow::bail!(
+                "--edge-config needs MQTT, but the --recovery-config has no mqtt section"
+            );
+        };
+        mqtt.topic_mappings = mappings;
+        Ok(())
+    }
+
+    /// The edge's MQTT mappings, one summary line each (empty off edge mode).
+    pub(crate) fn edge_mapping_lines(&self) -> Vec<String> {
+        self.edge_config
+            .as_ref()
+            .and_then(|edge| edge.inline.mqtt.as_ref())
+            .map(|mqtt| mqtt.topic_mappings.iter().map(|m| m.describe()).collect())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn apply_recovery_config(&mut self, path: &Path) -> Result<()> {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read recovery config {}", path.display()))?;
@@ -595,6 +621,48 @@ mod tests {
             "unset flag: YAML kept"
         );
         assert_eq!(edge.edge.tls.key.as_deref(), Some("/etc/yaml-key.pem"));
+    }
+
+    #[test]
+    fn edge_config_file_replaces_the_default_mappings() {
+        let mut config = ServiceConfiguration::edge_zero_yaml(
+            Path::new("/tmp/danube-edge"),
+            Some("plant-7".to_string()),
+            "http://cloud:6650".to_string(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.edge_mapping_lines(), vec!["# -> /plant-7/ingest"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plant-7.yaml");
+        std::fs::write(
+            &file,
+            "topic_mappings:\n  - mqtt_pattern: sensors/+/t\n    danube_topic: /plant-7/t\n    schema_subject: t-events\n    validation_policy: enforce\n",
+        )
+        .unwrap();
+        config.apply_edge_mapping_file(&file).unwrap();
+        assert_eq!(
+            config.edge_mapping_lines(),
+            vec!["sensors/+/t -> /plant-7/t (schema t-events, enforce)"]
+        );
+
+        std::fs::write(
+            &file,
+            "topic_mappings:\n  - mqtt_pattern: a\n    danube_topic: /other/a\n",
+        )
+        .unwrap();
+        let err = config
+            .apply_edge_mapping_file(&file)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be under /plant-7/"), "{err}");
+        assert_eq!(
+            config.edge_mapping_lines().len(),
+            1,
+            "a bad file changes nothing"
+        );
     }
 
     #[test]

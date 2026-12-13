@@ -46,13 +46,24 @@ When asked to prepare or cut a release, follow [`docs/releasing.md`](docs/releas
 
 Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/testing.md`](docs/testing.md) that match your change: how to start the brokers, which suites to run and how to clean up. Tier 1 is required for every code change. Tier 2 is required for changes to broker, client, storage, schema, Raft or core. Report the commands you ran and their results. If a tier fails or you could not run it, say so instead of committing as if it passed.
 
+## Readability (it counts, also for code written by an agent)
+
+Check the files you change, and refactor them as part of the change when you see one of these signs:
+
+- **A file over about 1,000 lines** (for example `danube-broker/src/cli/up.rs`, `admin/topics_admin.rs`, `danube_service.rs`). Split it by responsibility into a module directory (`up.rs` -> `up/mod.rs`, `up/args.rs`, `up/summary.rs`), and move inline tests to a `*_test.rs` file (`#[path = "..._test.rs"] mod tests;`, as in `danube-edge`). Put new code for a new concern in a new file instead of growing a large one.
+- **A function over about 80 lines, or nested more than three levels** (for example `run_session` in `danube-edge/src/mqtt/session.rs` before its split). Extract steps into named functions, one job each, so the top-level function reads as the outline of what happens.
+- **Repeated blocks** that differ in one value: a helper or a table.
+- **A comment explaining what a block does**: often the block wants to be a function with that name.
+
+Keep a refactor in its own commit, behavior unchanged and tests green, before the commit that changes behavior. Do not refactor files you are not otherwise touching in the same PR: list them for a later PR instead.
+
 ## Invariants (do not break)
 
 1. **Message payloads never go through Raft.** Raft holds metadata only, and per-message work must never write to it. Per-subscription progress is debounced (about 5s). See [0001](docs/decisions/0001-raft-for-metadata-only.md).
 2. **A topic has exactly one owning broker.** Clients are redirected to the owner; brokers do not forward message data to each other. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md).
 3. **Moving a topic never deletes its data.** Only an explicit `topic delete` (a delete marker under `/cluster/deleting/` addressed to the owner) removes stored messages. Topic markers carry an `id` and are written with compare-and-swap; never overwrite or delete one blindly. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md) and [0010](docs/decisions/0010-load-manager-and-voter-cap.md).
 4. **The WAL is append-only.** Storage is reclaimed by whole segments, never by deleting individual messages. See [0004](docs/decisions/0004-append-only-wal-and-segment-retention.md).
-5. **No startup YAML.** Node-local settings are `danube up` flags or env vars. Cluster-wide settings live in Raft and change via `danube cluster ...` or `danube apply`. See [0006](docs/decisions/0006-zero-yaml-configuration-layers.md).
+5. **No startup YAML.** Node-local settings are `danube up` flags or env vars. Cluster-wide settings live in Raft and change via `danube cluster ...` or `danube apply`. One exception: an edge's MQTT mappings may come from `--edge-config FILE` (mappings only, checked strictly). See [0006](docs/decisions/0006-zero-yaml-configuration-layers.md).
 6. **Intents expand once.** `--intent` is resolved into explicit settings when the topic is created and persisted. Never re-derive settings from the intent name later. See [0007](docs/decisions/0007-stream-intents.md).
 7. **Optional dependencies stay optional.** Valkey, object storage, Prometheus and Iceberg must never become required to run a node.
 8. **`unsafe` is forbidden** workspace-wide (`[workspace.lints]`).

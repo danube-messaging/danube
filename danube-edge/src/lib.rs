@@ -12,6 +12,7 @@
 pub mod config;
 pub mod disk;
 pub mod edge_service;
+pub mod mapping_file;
 pub mod mqtt;
 pub mod readiness;
 pub mod registration;

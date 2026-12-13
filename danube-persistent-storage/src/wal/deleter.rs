@@ -12,6 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::checkpoint::{CheckpointStore, WalCheckpoint};
 use crate::metadata::StorageMetadata;
+use crate::retention_floor::RetentionFloorSlot;
 use crate::wal::writer::LogCommand;
 use danube_core::storage::PersistentStorageError;
 
@@ -39,6 +40,9 @@ pub struct Deleter {
     metadata: StorageMetadata,
     cfg: DeleterConfig,
     writer_cmd_tx: Option<mpsc::Sender<LogCommand>>,
+    /// When it holds a floor (edge nodes), it replaces durable segments as
+    /// the limit of what may be removed.
+    floor: RetentionFloorSlot,
 }
 
 impl Deleter {
@@ -54,7 +58,14 @@ impl Deleter {
             metadata,
             cfg,
             writer_cmd_tx: None,
+            floor: Default::default(),
         }
+    }
+
+    /// Use the node's retention floor (see [`crate::RetentionFloor`]).
+    pub(crate) fn with_retention_floor(mut self, floor: RetentionFloorSlot) -> Self {
+        self.floor = floor;
+        self
     }
 
     /// Attach the live WAL writer command channel so checkpoint pruning is
@@ -94,31 +105,24 @@ impl Deleter {
     /// Run one WAL retention pass for this topic.
     ///
     /// Functional flow
-    /// - Load the local WAL checkpoint and the current durable segment descriptor.
-    /// - Derive deletion candidates only from rotated files that are fully covered by durable
-    ///   history.
+    /// - Load the local WAL checkpoint and how far the topic is safe elsewhere
+    ///   ([`Self::safe_up_to`]).
+    /// - Derive deletion candidates only from rotated files that are fully covered by it.
     /// - Apply the configured time/size retention rules.
     /// - Delete selected files and rewrite the checkpoint's `rotated_files`/`start_offset` view.
     ///
     /// Safety boundary
     /// - The active file is never considered here.
-    /// - A rotated file is only eligible if its whole offset range is known to be safely exported.
+    /// - A rotated file is only eligible if its whole offset range is known to be safe elsewhere.
     pub(crate) async fn run_cycle(&self) -> Result<(), PersistentStorageError> {
-        let wal_ckpt_opt = self.ckpt_store.get_wal().await;
-        let durable_segment = self
-            .metadata
-            .get_current_segment_descriptor(&self.topic_path)
-            .await?;
-        let (mut wal_ckpt, durable_end_offset) = match (wal_ckpt_opt, durable_segment) {
-            (Some(w), Some(segment)) => (w, segment.end_offset),
-            _ => {
-                return Ok(());
-            }
+        let Some(mut wal_ckpt) = self.ckpt_store.get_wal().await else {
+            return Ok(());
+        };
+        let Some(safe_up_to) = self.safe_up_to().await? else {
+            return Ok(());
         };
 
-        let candidates = self
-            .collect_candidates(&wal_ckpt, durable_end_offset)
-            .await?;
+        let candidates = self.collect_candidates(&wal_ckpt, safe_up_to).await?;
         if candidates.is_empty() {
             debug!(target = "wal_deleter", topic = %self.topic_path, "no candidates eligible for retention");
             return Ok(());
@@ -194,16 +198,35 @@ impl Deleter {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn metadata_for_test(&self) -> StorageMetadata {
+        self.metadata.clone()
+    }
+
+    /// The last offset held somewhere else: the node's retention floor when
+    /// it has one (an edge: replicated to the cloud), else the end of the
+    /// durable segments. `None` keeps every file.
+    async fn safe_up_to(&self) -> Result<Option<u64>, PersistentStorageError> {
+        let floor = self.floor.read().expect("retention floor lock").clone();
+        if let Some(floor) = floor {
+            return Ok(floor.removable_up_to(&self.topic_path).await);
+        }
+        Ok(self
+            .metadata
+            .get_current_segment_descriptor(&self.topic_path)
+            .await?
+            .map(|segment| segment.end_offset))
+    }
+
     /// Collect rotated WAL files that are structurally eligible for deletion.
     ///
     /// For each rotated file, this reconstructs that file's offset range from the checkpoint's
     /// `first_offset` markers. A file only becomes a candidate if its computed end offset is at or
-    /// below the durable segment's end offset, meaning durable history already covers the whole
-    /// file.
+    /// below `safe_up_to`, meaning the whole file is held elsewhere.
     async fn collect_candidates(
         &self,
         wal_ckpt: &WalCheckpoint,
-        durable_end_offset: u64,
+        safe_up_to: u64,
     ) -> Result<
         Vec<(
             u64,
@@ -227,7 +250,7 @@ impl Deleter {
                 Some(next_first) if next_first > *first => next_first.saturating_sub(1),
                 _ => continue,
             };
-            if end_offset > durable_end_offset {
+            if end_offset > safe_up_to {
                 continue;
             }
             let meta = match tokio::fs::metadata(path).await {

@@ -433,4 +433,140 @@ mod tests {
         );
         wal.shutdown().await.expect("shutdown");
     }
+
+    // ---- Retention floor (edge nodes: the replication checkpoint) ----
+
+    #[derive(Debug)]
+    struct FixedFloor(Option<u64>);
+
+    #[async_trait::async_trait]
+    impl crate::RetentionFloor for FixedFloor {
+        async fn removable_up_to(&self, topic_path: &str) -> Option<u64> {
+            assert_eq!(topic_path, "edge1/ingest");
+            self.0
+        }
+    }
+
+    /// Two rotated files (offsets 0-9 and 10-19), the active one from 20,
+    /// and a deleter that removes every candidate (time retention 0).
+    async fn edge_wal(root: &PathBuf) -> (Arc<CheckpointStore>, Deleter) {
+        let store = Arc::new(CheckpointStore::new(root.join("wal.ckpt")));
+        let f1 = touch_file(root, "wal.1.log", b"a").await;
+        let f2 = touch_file(root, "wal.2.log", b"b").await;
+        let active = touch_file(root, "wal.3.log", b"c").await;
+        store
+            .update_wal(&WalCheckpoint {
+                start_offset: 0,
+                last_offset: 25,
+                file_seq: 3,
+                file_path: active.to_string_lossy().into_owned(),
+                rotated_files: vec![(1, f1, 0), (2, f2, 10)],
+                active_file_name: Some("wal.3.log".into()),
+                last_rotation_at: None,
+                active_file_first_offset: Some(20),
+            })
+            .await
+            .unwrap();
+        let cfg = DeleterConfig {
+            check_interval_minutes: 5,
+            retention_time_minutes: Some(0),
+            retention_size_mb: None,
+        };
+        let deleter = Deleter::new(
+            "edge1/ingest".into(),
+            store.clone(),
+            build_metadata().await,
+            cfg,
+        );
+        (store, deleter)
+    }
+
+    fn slot(floor: Option<u64>) -> crate::retention_floor::RetentionFloorSlot {
+        let floor: Arc<dyn crate::RetentionFloor> = Arc::new(FixedFloor(floor));
+        Arc::new(std::sync::RwLock::new(Some(floor)))
+    }
+
+    async fn rotated_seqs(store: &CheckpointStore) -> Vec<u64> {
+        let wal = store.get_wal().await.unwrap();
+        wal.rotated_files.iter().map(|(seq, ..)| *seq).collect()
+    }
+
+    #[tokio::test]
+    async fn without_a_floor_or_durable_segment_nothing_is_removed() {
+        // Before Stage 3 every edge WAL grew like this until the disk filled.
+        let tmp = TempDir::new().unwrap();
+        let (store, deleter) = edge_wal(&tmp.path().to_path_buf()).await;
+        deleter.run_cycle().await.unwrap();
+        assert_eq!(rotated_seqs(&store).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn a_floor_removes_only_files_wholly_at_or_below_it() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().to_path_buf();
+        let (store, deleter) = edge_wal(&root).await;
+        // Replicated up to 15: file 2 (10-19) is only half sent.
+        deleter
+            .with_retention_floor(slot(Some(15)))
+            .run_cycle()
+            .await
+            .unwrap();
+        assert_eq!(rotated_seqs(&store).await, vec![2]);
+        assert_eq!(store.get_wal().await.unwrap().start_offset, 10);
+        assert!(!root.join("wal.1.log").exists());
+        assert!(root.join("wal.2.log").exists());
+    }
+
+    #[tokio::test]
+    async fn a_floor_at_the_last_offset_of_a_file_frees_it() {
+        let tmp = TempDir::new().unwrap();
+        let (store, deleter) = edge_wal(&tmp.path().to_path_buf()).await;
+        deleter
+            .with_retention_floor(slot(Some(19)))
+            .run_cycle()
+            .await
+            .unwrap();
+        assert!(rotated_seqs(&store).await.is_empty());
+        assert_eq!(store.get_wal().await.unwrap().start_offset, 20);
+    }
+
+    #[tokio::test]
+    async fn nothing_replicated_yet_keeps_everything() {
+        let tmp = TempDir::new().unwrap();
+        let (store, deleter) = edge_wal(&tmp.path().to_path_buf()).await;
+        deleter
+            .with_retention_floor(slot(None))
+            .run_cycle()
+            .await
+            .unwrap();
+        assert_eq!(rotated_seqs(&store).await, vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn the_floor_wins_over_durable_segments() {
+        let tmp = TempDir::new().unwrap();
+        let (store, deleter) = edge_wal(&tmp.path().to_path_buf()).await;
+        seed_durable_segment(&deleter.metadata_for_test(), "edge1/ingest", 0, 19).await;
+        deleter
+            .with_retention_floor(slot(Some(9)))
+            .run_cycle()
+            .await
+            .unwrap();
+        assert_eq!(rotated_seqs(&store).await, vec![2]);
+    }
+
+    #[tokio::test]
+    async fn a_floor_installed_after_the_deleter_started_applies() {
+        let tmp = TempDir::new().unwrap();
+        let (store, deleter) = edge_wal(&tmp.path().to_path_buf()).await;
+        let shared: crate::retention_floor::RetentionFloorSlot = Default::default();
+        let deleter = deleter.with_retention_floor(shared.clone());
+        deleter.run_cycle().await.unwrap();
+        assert_eq!(rotated_seqs(&store).await, vec![1, 2]);
+
+        let floor: Arc<dyn crate::RetentionFloor> = Arc::new(FixedFloor(Some(9)));
+        *shared.write().unwrap() = Some(floor);
+        deleter.run_cycle().await.unwrap();
+        assert_eq!(rotated_seqs(&store).await, vec![2]);
+    }
 }

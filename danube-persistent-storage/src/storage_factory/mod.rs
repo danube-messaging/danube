@@ -35,6 +35,9 @@ pub struct StorageFactory {
     deleter_cfg: Arc<RwLock<Option<DeleterConfig>>>,
     deleters: Arc<DashMap<String, JoinHandle<Result<(), PersistentStorageError>>>>,
     deleter_tokens: Arc<DashMap<String, CancellationToken>>,
+    /// Set on edge nodes: the replication checkpoint, used instead of
+    /// durable segments to decide which WAL files may be removed.
+    retention_floor: crate::retention_floor::RetentionFloorSlot,
     metadata_root: String,
     write_buffer: Arc<RwLock<Option<WriteBufferConfig>>>,
     /// Shared Valkey client, lazily initialized on first topic with write_buffer.
@@ -51,6 +54,9 @@ pub struct CommitInfo {
     /// In export-later modes this is local WAL progress, not the durable export
     /// boundary in the segment catalog.
     pub last_committed_offset: u64,
+    /// Offset the next message will get: the number of messages ever
+    /// written, `0` for an empty WAL (where `last_committed_offset` is also 0).
+    pub next_offset: u64,
 }
 
 #[derive(Debug, Clone)]

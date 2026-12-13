@@ -1,6 +1,6 @@
 # 0006: Zero-YAML configuration layers
 
-**Status:** Accepted
+**Status:** Accepted (amended: an edge's MQTT mappings may come from a startup file, `--edge-config`)
 
 ## Context
 
@@ -32,6 +32,7 @@ Safety rails at startup:
 - The lakehouse runtime still reads an optional YAML file (`DANUBE_LAKEHOUSE_CONFIG`). Move it into Raft when that area is next reworked.
 - The MCP server accepts an optional `--config` file for log-access settings.
 - Client connection profiles (`~/.config/danube/contexts.toml`) are client-side only and never read by the server.
+- **Edge MQTT mappings: `danube up edge --edge-config FILE`.** An edge's mappings (MQTT pattern, Danube topic, schema subject, validation policy, attribute extraction) are structured data that flags cannot express, and they are node-local: each edge has its own. So they may come from a file read once at startup; a change is an edit and a restart. The file holds mappings only (unknown keys are errors), is checked strictly (a bad file stops the node, `--dry-run` checks it), and wins over mappings in a `--recovery-config`. Nothing cluster-wide may go in it. Considered and rejected for now: pushing mappings from the cluster with `danube apply` (a Raft section, delivery by heartbeat, a local cache, hot swap or "restart pending" state, and the edge's configuration would depend on the cloud being reachable). See ADR 0012.
 
 ## Rules for changes
 

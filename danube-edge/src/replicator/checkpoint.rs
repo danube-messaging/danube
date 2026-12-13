@@ -67,10 +67,39 @@ impl CheckpointStore {
     }
 }
 
+/// WAL retention on the edge: a WAL file may be removed once all of its
+/// messages are replicated (at or below the checkpoint). Unreplicated
+/// messages are never removed.
+#[async_trait::async_trait]
+impl danube_persistent_storage::RetentionFloor for CheckpointStore {
+    async fn removable_up_to(&self, topic_path: &str) -> Option<u64> {
+        // Storage paths have no leading '/'; checkpoints use topic names.
+        self.load(&format!("/{}", topic_path.trim_start_matches('/')))
+            .await
+    }
+}
+
+impl std::fmt::Debug for CheckpointStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CheckpointStore")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use danube_core::metadata::MemoryStore;
+
+    #[tokio::test]
+    async fn the_retention_floor_is_the_checkpoint_of_the_storage_path() {
+        use danube_persistent_storage::RetentionFloor;
+        let store = CheckpointStore::new(Arc::new(MemoryStore::new().await.unwrap()));
+        assert_eq!(store.removable_up_to("edge1/ingest").await, None);
+        store.save("/edge1/ingest", 41).await.unwrap();
+        assert_eq!(store.removable_up_to("edge1/ingest").await, Some(41));
+        assert_eq!(store.removable_up_to("/edge1/ingest").await, Some(41));
+        assert_eq!(store.removable_up_to("edge1/other").await, None);
+    }
 
     #[tokio::test]
     async fn offset_zero_is_a_real_checkpoint() {

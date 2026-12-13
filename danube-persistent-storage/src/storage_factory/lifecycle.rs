@@ -37,6 +37,7 @@ impl StorageFactory {
             deleter_cfg: Arc::new(std::sync::RwLock::new(deleter_cfg)),
             deleters: Arc::new(dashmap::DashMap::new()),
             deleter_tokens: Arc::new(dashmap::DashMap::new()),
+            retention_floor: Arc::new(std::sync::RwLock::new(None)),
             metadata_root: config.metadata_root,
             write_buffer: Arc::new(std::sync::RwLock::new(config.write_buffer)),
             valkey_client: Arc::new(tokio::sync::RwLock::new(None)),
@@ -48,6 +49,13 @@ impl StorageFactory {
     pub fn set_local_broker_id(&self, broker_id: u64) {
         self.local_broker_id
             .store(broker_id, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Let WAL retention remove files up to `floor` (an edge's replication
+    /// checkpoint) instead of waiting for durable segments that an edge never
+    /// writes. Applies to topics already open too.
+    pub fn set_retention_floor(&self, floor: Arc<dyn crate::RetentionFloor>) {
+        *self.retention_floor.write().expect("retention floor lock") = Some(floor);
     }
 
     pub(super) fn local_broker_id(&self) -> u64 {
@@ -586,7 +594,8 @@ impl StorageFactory {
                     self.segment_catalog.metadata().clone(),
                     cfg,
                 )
-                .with_writer_cmd_tx(topic_wal.writer_cmd_tx());
+                .with_writer_cmd_tx(topic_wal.writer_cmd_tx())
+                .with_retention_floor(self.retention_floor.clone());
                 let arc_del = Arc::new(deleter);
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let handle = arc_del.clone().start_with_cancel(cancel.clone());
@@ -703,6 +712,7 @@ impl StorageFactory {
 
         Ok(CommitInfo {
             last_committed_offset: wal.last_committed_offset(),
+            next_offset: wal.current_offset(),
         })
     }
 

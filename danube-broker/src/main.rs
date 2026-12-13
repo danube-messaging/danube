@@ -161,6 +161,10 @@ async fn main() -> Result<()> {
             init_logging(LogProfile::Client);
             admin_cli::brokers::handle(cmd).await
         }
+        Command::Edge(cmd) => {
+            init_logging(LogProfile::Client);
+            admin_cli::edges::handle(cmd).await
+        }
         Command::Auth(cmd) => {
             init_logging(LogProfile::Client);
             admin_cli::security::handle(cmd).await
@@ -211,6 +215,9 @@ async fn run_node(args: UpOptions) -> Result<()> {
     if let Some(ref recovery_path) = args.recovery_config {
         service_config.apply_recovery_config(Path::new(recovery_path))?;
         tracing::warn!(recovery_config = %recovery_path, "applied local break-glass recovery configuration override");
+    }
+    if let Some(ref mapping_path) = args.edge_config {
+        service_config.apply_edge_mapping_file(Path::new(mapping_path))?;
     }
 
     if let Some(ref wal_dir) = args.wal_dir {
@@ -435,6 +442,7 @@ async fn run_node(args: UpOptions) -> Result<()> {
                 .local_wal_root()
                 .map(str::to_string)
                 .unwrap_or_else(|| "-".to_string()),
+            edge_mappings: service_config.edge_mapping_lines(),
         };
         eprintln!("{}", cli::up::render_summary(&args, &data_dir_state, &view));
     }

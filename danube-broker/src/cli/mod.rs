@@ -75,6 +75,8 @@ pub(crate) enum Command {
     Cluster(admin::cluster::Cluster),
     #[command(visible_alias = "brokers")]
     Broker(admin::brokers::Brokers),
+    #[command(visible_alias = "edges")]
+    Edge(admin::edges::Edges),
     Auth(admin::security::Security),
     Apply(admin::apply::Apply),
 
@@ -107,7 +109,7 @@ pub(crate) const ROOT_GROUPS: &[(&str, &[&str])] = &[
     ("Resources", &["topic", "namespace", "schema"]),
     (
         "Cluster operations",
-        &["cluster", "broker", "auth", "apply"],
+        &["cluster", "broker", "edge", "auth", "apply"],
     ),
     ("Utilities", &["context", "completions", "version"]),
 ];
@@ -125,6 +127,7 @@ fn root_summary(name: &str) -> Option<&'static str> {
         "schema" => "Manage schema registry subjects",
         "cluster" => "Membership, storage, WAL and load-manager settings",
         "broker" => "Inspect, unload, activate and rebalance brokers",
+        "edge" => "List, inspect and remove registered edge nodes",
         "auth" => "Roles, bindings and tokens",
         "apply" => "Reconcile a desired-state manifest",
         "context" => "Manage saved connection profiles",
@@ -267,11 +270,24 @@ mod tests {
 
     #[test]
     fn plural_aliases_work() {
-        for alias in ["topics", "namespaces", "ns", "schemas", "brokers"] {
+        for alias in ["topics", "namespaces", "ns", "schemas", "brokers", "edges"] {
             let res = command().try_get_matches_from(["danube", alias, "--help"]);
             let err = res.unwrap_err();
             assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp, "{alias}");
         }
+    }
+
+    #[test]
+    fn edge_commands_parse() {
+        for args in [
+            vec!["danube", "edge", "list"],
+            vec!["danube", "edge", "list", "--output", "json"],
+            vec!["danube", "edge", "status", "plant-7"],
+            vec!["danube", "edge", "remove", "plant-7", "--force"],
+        ] {
+            Cli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));
+        }
+        assert!(Cli::try_parse_from(["danube", "edge", "status"]).is_err());
     }
 
     #[test]
