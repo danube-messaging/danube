@@ -6,6 +6,9 @@ on:
       - 'Cargo.lock'
       - 'Cargo.toml'
       - 'danube-broker/src/**'
+      - 'danube-broker/tests/security_e2e.rs'
+      - 'danube-broker/tests/edge_rbac_e2e.rs'
+      - 'danube-core/proto/EdgeReplicator.proto'
       - '.github/workflows/security-e2e.yml'
   workflow_dispatch:
 
@@ -96,6 +99,11 @@ jobs:
             --subject unprivileged-app --type service_account --jwt-secret "$SECRET_KEY")
           echo "DENIED_TOKEN=$DENIED_TOKEN" >> $GITHUB_ENV
 
+          # Edge node token (bound to namespace edge-sec with the Replicate permission)
+          EDGE_TOKEN=$(./target/release/danube auth token create \
+            --subject edge-sec-node --type service_account --jwt-secret "$SECRET_KEY")
+          echo "EDGE_TOKEN=$EDGE_TOKEN" >> $GITHUB_ENV
+
           echo "✅ JWT tokens generated for: admin, test-app, unprivileged-app"
 
       # =====================================================================
@@ -145,6 +153,18 @@ jobs:
           echo "Verifying bindings..."
           $ADMIN_BIN auth binding list --scope topic --resource /default/security-test --output json
 
+          echo ""
+          echo "Edge replication RBAC: namespaces, Replicate role, edge binding..."
+          $ADMIN_BIN namespace create edge-sec
+          $ADMIN_BIN namespace create edge-other
+          $ADMIN_BIN auth role create edge-replicator --permissions Replicate
+          $ADMIN_BIN auth binding create edge-sec-replicate \
+            --principal-type service_account \
+            --principal-name edge-sec-node \
+            --roles edge-replicator \
+            --scope namespace \
+            --resource edge-sec
+
           # Allow cache propagation
           sleep 2
 
@@ -163,6 +183,16 @@ jobs:
           RUST_BACKTRACE: 1
         run: |
           cargo test --release -p danube-broker --test security_e2e -- --ignored --test-threads=1 --nocapture
+
+      - name: Run edge replication RBAC tests
+        env:
+          DANUBE_BROKER_ENDPOINT: https://127.0.0.1:6650
+          DANUBE_CA_CERT: ../cert/ca-cert.pem
+          DANUBE_EDGE_TOKEN: ${{ env.EDGE_TOKEN }}
+          DANUBE_DENIED_TOKEN: ${{ env.DENIED_TOKEN }}
+          RUST_BACKTRACE: 1
+        run: |
+          cargo test --release -p danube-broker --test edge_rbac_e2e -- --ignored --test-threads=1 --nocapture
 
       - name: Test online token issue/revoke and last-admin lockout protection
         env:

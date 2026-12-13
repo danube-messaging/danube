@@ -186,6 +186,7 @@ impl DanubeService {
                 topic_cluster,
                 self.meta_store.clone(),
                 self.broker.resources.schema.clone(),
+                self.broker.resources.security.clone(),
             ))
         } else {
             None

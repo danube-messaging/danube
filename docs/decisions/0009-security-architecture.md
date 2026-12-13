@@ -9,6 +9,7 @@
   - `auto-tls`: the node generates a cluster CA, node certificate, JWT secret and a `bootstrap_admin.token` under the data dir. The CA key is stored **encrypted in Raft** (key from `DANUBE_CLUSTER_SECRET` or a local `cluster_ca.secret`) so other nodes can share it.
 - **Authentication:** JWT (HMAC, `--jwt-secret`). Tokens are issued offline (`danube auth token create`) or by the cluster (`auth token issue`). Revocation is per subject at `/auth/revoked/{subject}` and is permanent.
 - **Authorization:** RBAC with roles and bindings stored in Raft (`danube auth role|binding`). There are 10 permissions, including `ReadPayload`, which is separate so metadata admins and agents cannot read message contents by default. `--super-admin` subjects bypass RBAC.
+- **Edge nodes need `Replicate`.** `register_edge` and `edge_heartbeat` require it on namespace `/{edge-name}`, and `replicate_data` on each topic, which must be one its edge registered. A token bound to one edge's namespace cannot register as, or write into, another edge (0012).
 - **Admin surfaces share the same checks:** the CLI and MCP go through admin gRPC with the caller's token. The console backend can require its own HTTP bearer token (`--require-auth`).
 - **MCP guardrails:** destructive tools need explicit confirmation or default to dry run, and control-plane mutations are audit-logged (0014).
 
@@ -22,6 +23,7 @@
 - Consume/receive and some schema reads check permissions at **cluster** scope only, so topic- or namespace-scoped bindings are not enough for consumers.
 - Multi-node `auto-tls`: Raft uses mTLS from the first connection, but the cluster CA only syncs through Raft after the cluster forms. So `danube up` refuses `--auth auto-tls` with `--seed-nodes` or `--join` unless `ca.pem`, `ca-key.pem` and `jwt.secret` are already in `{data_dir}/tls/` (copied from the first node). Copying `jwt.secret` keeps every node's `bootstrap_admin.token` valid. For production, use `--auth tls`.
 - `danube cluster export-config` redacts the JWT secret, object-store credentials and Valkey passwords by default. `--include-secrets` produces a real recovery file (written with `0600`). The JWT secret can mint a token for any subject, including super-admins, so it must never reach logs or AI agent context: the MCP tool never asks for secrets.
+- **Rust clients with a token but no CA trust nothing.** `with_token()` enables TLS with an empty `ClientTlsConfig`, and tonic is built without a root-certificate feature, so no server certificate verifies unless `with_tls(ca)` is also set. As a result `danube up edge` (token only, no CA option) cannot connect to a cluster with auth yet. Fixed by edge-to-cloud TLS options (Danube_Edge_MQTT_Plan Stage 2) and system roots in the client.
 - `danube mcp --http` has no HTTP auth of its own; protect it with `danube console --require-auth` or a proxy.
 
 ## Rules for changes

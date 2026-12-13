@@ -4,6 +4,13 @@
 
 * **MQTT v5 devices can connect.** The gateway's v5 `CONNACK` was missing a required field, so v5 clients (for example `rumqttc`, `mosquitto_pub -V 5`) hung at connect; only v3.1.1 worked. Fixed by moving to `mqtt-frame` 0.2, which also rejects malformed packets with an error instead of a panic.
 * A real-MQTT test (v3.1.1 and v5.0, device to edge to cluster) now runs in the edge CI workflow.
+* **Edge nodes need the `Replicate` permission on clusters with auth.** Before, any valid token could register any edge name and write into any topic through edge replication. Now registration and heartbeats need `Replicate` on namespace `/{edge-name}`, and replicated data needs it on each topic, which must be one the edge registered. Clusters without auth are not affected.
+  ```bash
+  danube auth role create edge-replicator --permissions Replicate
+  danube auth binding create plant-7-edge --principal-type service_account \
+    --principal-name plant-7 --roles edge-replicator --scope namespace --resource plant-7
+  ```
+* A replicated batch with a malformed message is refused instead of ending the replication stream with a panic.
 
 <!-- v0.20.0 START -->
 ## v0.20.0 - 2026-12-12
