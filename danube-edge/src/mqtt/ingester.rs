@@ -33,6 +33,7 @@ use danube_persistent_storage::StorageFactory;
 use tokio::sync::{oneshot, Mutex, Notify};
 use tracing::{debug, error, info};
 
+use crate::disk::DiskGuard;
 use crate::mqtt::metrics;
 use crate::readiness::TopicReadiness;
 
@@ -53,6 +54,9 @@ pub enum IngestError {
     /// Payload failed schema validation. This is a permanent error —
     /// retrying the same payload will always fail.
     ValidationFailed(String),
+    /// The WAL disk is below its free-space reserve (transient: the device
+    /// retries once replication frees space or an operator adds some).
+    DiskFull,
     /// WAL write or internal error (transient).
     InternalError(anyhow::Error),
 }
@@ -63,6 +67,16 @@ impl IngestError {
     pub fn is_permanent(&self) -> bool {
         matches!(self, IngestError::ValidationFailed(_))
     }
+
+    /// The `reason` label of `mqtt_messages_dropped_total`.
+    pub fn metric_reason(&self) -> &'static str {
+        match self {
+            IngestError::NotReady(_) => "not_ready",
+            IngestError::ValidationFailed(_) => "validation_failed",
+            IngestError::DiskFull => "disk_full",
+            IngestError::InternalError(_) => "transient_error",
+        }
+    }
 }
 
 impl fmt::Display for IngestError {
@@ -70,6 +84,7 @@ impl fmt::Display for IngestError {
         match self {
             IngestError::NotReady(msg) => write!(f, "topic not ready: {}", msg),
             IngestError::ValidationFailed(msg) => write!(f, "validation failed: {}", msg),
+            IngestError::DiskFull => write!(f, "edge WAL disk below its free-space reserve"),
             IngestError::InternalError(err) => write!(f, "internal error: {}", err),
         }
     }
@@ -130,6 +145,8 @@ pub struct MqttIngester {
     /// Held while draining and writing, so a topic's batches stay in order
     /// even when the shutdown flush runs next to the flusher task.
     flush_lock: Mutex<()>,
+    /// Refuses new messages while the WAL disk is below its reserve.
+    disk: Option<Arc<DiskGuard>>,
 }
 
 impl MqttIngester {
@@ -150,7 +167,14 @@ impl MqttIngester {
             closed: AtomicBool::new(false),
             wake: Notify::new(),
             flush_lock: Mutex::new(()),
+            disk: None,
         }
+    }
+
+    /// Refuse new messages while `disk` is below its free-space reserve.
+    pub fn with_disk_guard(mut self, disk: Arc<DiskGuard>) -> Self {
+        self.disk = Some(disk);
+        self
     }
 
     /// Pre-provision a Danube topic: resolve its WAL handle and create
@@ -195,6 +219,12 @@ impl MqttIngester {
         topic_name: &str,
         mut message: StreamMessage,
     ) -> std::result::Result<CommitTicket, IngestError> {
+        // Gate: full disk. Refuse rather than write into the reserve; nothing
+        // already stored is ever deleted to make room (ADR 0012).
+        if self.disk.as_ref().is_some_and(|d| d.is_low()) {
+            return Err(IngestError::DiskFull);
+        }
+
         // Gate: reject if topic is not ready (transient — device should retry)
         if !self.readiness.is_ready(topic_name).await {
             return Err(IngestError::NotReady(format!(
@@ -359,6 +389,7 @@ impl MqttIngester {
                     "MQTT ingester: batch written to WAL"
                 );
                 metrics::batch_flushed(topic_name, count);
+                metrics::wal_head_offset(topic_name, last);
                 metrics::flush_latency_ms(topic_name, elapsed_ms);
                 true
             }

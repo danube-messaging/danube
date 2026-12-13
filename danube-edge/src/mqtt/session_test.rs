@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use super::{resolve_topic, SessionRegistry};
 use crate::config::TopicMapping;
 use crate::mqtt::bridge::TopicRouter;
-use crate::mqtt::ingester::tests::{ingester_with, MockStorage, TOPIC};
+use crate::mqtt::ingester::tests::{ingester_with_disk, MockStorage, TOPIC};
 use crate::mqtt::ingester::{MqttIngester, MqttIngesterConfig};
 
 const CONNACK: u8 = 0x20;
@@ -43,11 +43,20 @@ async fn serve(
     batch_timeout: Option<Duration>,
     max_payload_size: usize,
 ) -> Server {
+    serve_with_disk(storage, batch_timeout, max_payload_size, None).await
+}
+
+async fn serve_with_disk(
+    storage: Arc<MockStorage>,
+    batch_timeout: Option<Duration>,
+    max_payload_size: usize,
+    disk: Option<Arc<crate::disk::DiskGuard>>,
+) -> Server {
     let config = MqttIngesterConfig {
         batch_size: 100,
         batch_timeout: batch_timeout.unwrap_or(Duration::from_secs(3600)),
     };
-    let ingester = ingester_with(config, storage).await;
+    let ingester = ingester_with_disk(config, storage, disk).await;
     let router = Arc::new(TopicRouter::new(&[TopicMapping {
         mqtt_pattern: "device/#".into(),
         danube_topic: TOPIC.into(),
@@ -587,4 +596,43 @@ async fn metric_labels_use_danube_topics_not_device_topics() {
         topics.iter().all(|t| allowed.contains(&t.as_str())),
         "a device topic leaked into a metric label: {topics:?}"
     );
+}
+
+#[tokio::test]
+async fn full_disk_withholds_puback_and_drops_qos0() {
+    use crate::disk::{DiskGuard, DiskReserve};
+    let storage = Arc::new(MockStorage::default());
+    let guard = DiskGuard::new("/unused", DiskReserve::Bytes(1 << 30));
+    let server = serve_with_disk(
+        storage.clone(),
+        Some(Duration::from_millis(10)),
+        1 << 20,
+        Some(guard.clone()),
+    )
+    .await;
+    let (mut c, _) = client(&server, "full", false).await;
+
+    guard.update(0, 100 << 30); // disk full
+    c.write_all(&publish_qos1(1, b"x")).await.unwrap();
+    c.write_all(&publish(false, "device/d1/raw", 0, 0, false, None, b"q0"))
+        .await
+        .unwrap();
+    c.write_all(&[0xC0, 0x00]).await.unwrap(); // PINGREQ
+    assert_eq!(
+        read_packet(&mut c).await,
+        Some((PINGRESP, vec![])),
+        "no PUBACK first"
+    );
+    assert_eq!(read_packet(&mut c).await, None, "and none later");
+    assert_eq!(
+        storage.appended_count(),
+        0,
+        "nothing written into the reserve"
+    );
+
+    // Space freed: the device's retry is accepted. The session stayed open.
+    guard.update(10 << 30, 100 << 30);
+    c.write_all(&publish_qos1(1, b"x")).await.unwrap();
+    assert_eq!(read_packet(&mut c).await, Some(puback(1)));
+    assert_eq!(storage.appended_count(), 1);
 }

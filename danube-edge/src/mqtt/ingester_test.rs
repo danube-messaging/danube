@@ -101,6 +101,15 @@ pub(crate) async fn ingester_with(
     config: MqttIngesterConfig,
     storage: Arc<MockStorage>,
 ) -> Arc<MqttIngester> {
+    ingester_with_disk(config, storage, None).await
+}
+
+/// Like [`ingester_with`], with an optional WAL disk guard.
+pub(crate) async fn ingester_with_disk(
+    config: MqttIngesterConfig,
+    storage: Arc<MockStorage>,
+    disk: Option<Arc<crate::disk::DiskGuard>>,
+) -> Arc<MqttIngester> {
     let factory = StorageFactory::new(
         StorageFactoryConfig::local(WalConfig::default(), "/danube", None),
         Arc::new(MemoryStore::new().await.unwrap()),
@@ -111,7 +120,10 @@ pub(crate) async fn ingester_with(
     readiness.mark_cluster_registered(TOPIC).await;
     readiness.mark_schema_resolved(TOPIC, None, false).await;
 
-    let ingester = MqttIngester::new(factory, config.clone(), readiness);
+    let mut ingester = MqttIngester::new(factory, config.clone(), readiness);
+    if let Some(disk) = disk {
+        ingester = ingester.with_disk_guard(disk);
+    }
     ingester.buffers.lock().await.insert(
         TOPIC.to_string(),
         TopicBuffer {
@@ -259,5 +271,27 @@ async fn shutdown_flushes_and_refuses_new_messages() {
         !late.unwrap_err().is_permanent(),
         "must not be acknowledged"
     );
+    assert_eq!(storage.appended_count(), 1);
+}
+
+#[tokio::test]
+async fn full_disk_refuses_new_messages_and_keeps_buffered_ones() {
+    use crate::disk::{DiskGuard, DiskReserve};
+    let storage = Arc::new(MockStorage::default());
+    let guard = DiskGuard::new("/unused", DiskReserve::Bytes(1 << 30));
+    let ingester = ingester_with_disk(no_timer(100), storage.clone(), Some(guard.clone())).await;
+
+    let before = ingester.ingest(TOPIC, msg(1)).await.expect("disk fine");
+    guard.update(1 << 20, 100 << 30); // 1 MiB free, reserve 1 GiB
+    let refused = ingester.ingest(TOPIC, msg(2)).await;
+    assert!(
+        matches!(refused, Err(IngestError::DiskFull)),
+        "refused below the reserve"
+    );
+    assert_eq!(refused.unwrap_err().metric_reason(), "disk_full");
+
+    // What was accepted before still gets written and acknowledged.
+    ingester.flush_all().await;
+    assert_eq!(before.await.unwrap(), Ok(()));
     assert_eq!(storage.appended_count(), 1);
 }

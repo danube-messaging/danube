@@ -10,6 +10,7 @@
 //! - **`mqtt`** — MQTT device ingestion (TCP server, session, topic mapping, batched WAL writes)
 
 pub mod config;
+pub mod disk;
 pub mod edge_service;
 pub mod mqtt;
 pub mod readiness;

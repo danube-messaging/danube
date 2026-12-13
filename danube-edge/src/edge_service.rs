@@ -10,6 +10,7 @@
 //! to spin up all background tasks.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -22,6 +23,7 @@ use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
 use crate::config::EdgeConfig;
+use crate::disk::DiskGuard;
 use crate::mqtt::bridge::TopicRouter;
 use crate::mqtt::ingester::{MqttIngester, MqttIngesterConfig};
 use crate::readiness::TopicReadiness;
@@ -52,6 +54,8 @@ pub struct EdgeService {
     mqtt_shutdown: watch::Sender<bool>,
     /// The MQTT listener task; it returns once its sessions have finished.
     mqtt_listener: std::sync::Mutex<Option<JoinHandle<()>>>,
+    /// Free-space guard of the WAL disk (MQTT only, and only with a WAL dir).
+    disk_guard: Option<Arc<DiskGuard>>,
 }
 
 impl std::fmt::Debug for EdgeService {
@@ -71,11 +75,15 @@ impl EdgeService {
     ///
     /// `token_override` allows the `--cloud-token` CLI arg to take precedence
     /// over the config file's `edge.token` field.
+    ///
+    /// `wal_dir` is the local WAL root: MQTT ingest is refused while its disk
+    /// is below `mqtt.min_free_disk`. `None` disables the check.
     pub async fn new(
         config: EdgeConfig,
         storage_factory: StorageFactory,
         metadata_store: Arc<dyn MetadataStore>,
         token_override: Option<String>,
+        wal_dir: Option<PathBuf>,
     ) -> Result<Self> {
         // Resolve token: CLI override > config file
         let token = token_override.unwrap_or_else(|| config.edge.token.clone());
@@ -106,17 +114,23 @@ impl EdgeService {
         let readiness = TopicReadiness::new();
 
         // --- MQTT (if configured) ---
+        let disk_guard = match (&config.mqtt, wal_dir) {
+            (Some(mqtt), Some(dir)) => Some(DiskGuard::new(dir, mqtt.min_free_disk)),
+            _ => None,
+        };
+
         let (ingester, router) = if let Some(ref mqtt) = config.mqtt {
             let ingester_config = MqttIngesterConfig {
                 batch_size: mqtt.ingestion.batch_size,
                 batch_timeout: mqtt.ingestion.batch_timeout(),
             };
 
-            let ingester = Arc::new(MqttIngester::new(
-                storage_factory.clone(),
-                ingester_config,
-                readiness.clone(),
-            ));
+            let mut ingester =
+                MqttIngester::new(storage_factory.clone(), ingester_config, readiness.clone());
+            if let Some(guard) = &disk_guard {
+                ingester = ingester.with_disk_guard(guard.clone());
+            }
+            let ingester = Arc::new(ingester);
 
             let router = Arc::new(
                 TopicRouter::new(&mqtt.topic_mappings).with_edge_node_id(&config.edge.edge_name),
@@ -160,6 +174,7 @@ impl EdgeService {
             config_version: Arc::new(AtomicU64::new(0)),
             mqtt_shutdown: shutdown_tx,
             mqtt_listener: std::sync::Mutex::new(None),
+            disk_guard,
         })
     }
 
@@ -315,6 +330,11 @@ impl EdgeService {
             // Subscribe to the shutdown channel. The sender lives in self.mqtt_shutdown
             // and stays alive as long as this EdgeService exists.
             let shutdown_rx = self.mqtt_shutdown.subscribe();
+
+            // Sample the WAL disk before the listener accepts a message.
+            if let Some(guard) = &self.disk_guard {
+                guard.clone().spawn_sampler(shutdown_rx.clone());
+            }
 
             // Spawn background flush loop (shutdown-aware)
             let ingester_flush = ingester.clone();
@@ -474,8 +494,7 @@ impl EdgeService {
         &self.config.edge.edge_name
     }
 
-    /// Get the list of Danube topics required by MQTT mappings.
-    /// The broker uses this to pre-ensure topics exist locally.
+    /// The Danube topics of the MQTT mappings.
     pub fn mqtt_danube_topics(&self) -> Vec<String> {
         self.config.mqtt_danube_topics()
     }

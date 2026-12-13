@@ -29,6 +29,10 @@
   * QoS 2 publishes are refused (v5 `DISCONNECT 0x9B`) instead of leaving the device waiting forever. A v5 retained publish is refused too (`0x9A`); on v3.1.1 the retain flag is ignored, as before.
   * `UNSUBSCRIBE` gets an `UNSUBACK`, and an oversized packet gets v5 `DISCONNECT 0x95`. On v5, every close by the gateway now sends `DISCONNECT` with a reason code.
   * Payloads are no longer copied on the way to the WAL.
+* **A full edge disk refuses new messages instead of failing.** Below a free-space reserve on the WAL disk, QoS 1 publishes get no `PUBACK` (devices retry) and QoS 0 publishes are dropped and counted (`reason="disk_full"`). Unreplicated data is never deleted. Set the reserve with `danube up edge --min-free-disk 2GiB` (or a percentage, default `5%`, env `DANUBE_EDGE_MIN_FREE_DISK`). New metrics: `edge_wal_disk_free_bytes`, `edge_wal_disk_total_bytes`, `edge_wal_disk_low`, and `edge_wal_head_offset` / `edge_replicated_offset` per topic (their difference is the unreplicated backlog).
+* **Edge nodes refuse Danube producers and consumers.** MQTT is the only way into an edge, and the cluster the only way out; the edge's port answers producer, consumer and topic-lookup calls with "edge nodes ingest MQTT only". This removes the start-up warning about local MQTT topics and the "No topics found" error local consumers used to get.
+* **Edge replication no longer resends offset 0 after a restart.** A checkpoint at offset 0 was read as "nothing replicated yet".
+* `mqtt_messages_dropped_total` reports `reason="not_ready"` for topics that are not ready yet (was `transient_error`).
 * **Edge MQTT metrics no longer grow with the number of devices.** `mqtt_messages_received_total` and `mqtt_messages_dropped_total` were labeled with each device's MQTT topic, one time series per device. The `topic` label is now the mapped Danube topic, `_unmapped` or `_session`. The MQTT topic stays on each message (`mqtt.topic`).
 * Edge batches are written only by the topic's owner. Another broker answers `Unavailable` and the edge looks up the owner again. Before, any broker the edge reached wrote the batch into a WAL of its own.
 

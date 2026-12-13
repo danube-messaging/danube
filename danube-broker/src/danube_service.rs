@@ -465,7 +465,10 @@ impl DanubeService {
         // 3–4. Namespaces + auth cache
         self.initialize_metadata_and_auth().await?;
 
-        // 5. Broker gRPC (local producers/consumers for edge MQTT/client usage)
+        // 5. Broker gRPC: health, discovery, schema and admin. Producer and
+        //    consumer RPCs are refused on edge nodes (MQTT is the only ingest).
+        //    MQTT topics need no broker-side topic: the ingester writes the
+        //    WAL directly.
         let server_handle = self
             .start_broker_grpc(schema_registry, edge_service, Some(admin_impl))
             .await?;
@@ -475,19 +478,9 @@ impl DanubeService {
             Arc::clone(&edge_svc),
         );
 
-        // 6. Ensure MQTT-mapped topics exist locally in the broker
         let mqtt_topics = edge_svc.mqtt_danube_topics();
-        for topic_name in &mqtt_topics {
-            if let Err(e) = self.broker.topic_manager.ensure_local(topic_name).await {
-                warn!(
-                    topic = %topic_name,
-                    error = %e,
-                    "failed to ensure local topic for MQTT mapping"
-                );
-            }
-        }
 
-        // 7. Start all edge background tasks (replicator + MQTT gateway).
+        // 6. Start all edge background tasks (replicator + MQTT gateway).
         // EdgeService handles: topic reconciliation, MQTT provisioning,
         // flush loop, and TCP listener — all in one call.
         let existing_topics = self.broker.topic_registry.get_all_topics();

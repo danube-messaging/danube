@@ -66,6 +66,12 @@ pub fn batch_flushed(topic: &str, size: usize) {
     histogram!("mqtt_ingester_batch_size", "topic" => topic.to_string()).record(size as f64);
 }
 
+/// Last offset written to a topic's WAL. With `edge_replicated_offset`
+/// (set by the replicator): unreplicated messages = head - replicated.
+pub fn wal_head_offset(topic: &str, offset: u64) {
+    gauge!("edge_wal_head_offset", "topic" => topic.to_string()).set(offset as f64);
+}
+
 /// Record flush latency in milliseconds.
 pub fn flush_latency_ms(topic: &str, duration_ms: f64) {
     histogram!("mqtt_ingester_flush_latency_ms", "topic" => topic.to_string()).record(duration_ms);

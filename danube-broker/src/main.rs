@@ -617,11 +617,20 @@ async fn run_node(args: UpOptions) -> Result<()> {
             .as_ref()
             .expect("edge_config required in edge mode");
 
+        let mut inline = edge_config.inline.clone();
+        if let Some(mqtt) = inline.mqtt.as_mut() {
+            mqtt.min_free_disk = args.min_free_disk;
+        }
+        let wal_dir = service_config
+            .storage
+            .local_wal_root()
+            .map(std::path::PathBuf::from);
         let edge_svc = EdgeService::new(
-            edge_config.inline.clone(),
+            inline,
             storage_factory.clone(),
             Arc::new(metadata_store.clone()),
             edge_config.token_override.clone(),
+            wal_dir,
         )
         .await
         .context("failed to create EdgeService")?;

@@ -125,6 +125,12 @@ pub struct MqttSection {
     /// Maximum concurrent MQTT connections. Default: 10000.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
+
+    /// Free space to keep on the WAL disk (`"5%"`, `"2GiB"`). Below it, new
+    /// messages are refused: QoS 1 gets no PUBACK, QoS 0 is dropped.
+    /// Unreplicated data is never deleted to make room. Default: `5%`.
+    #[serde(default)]
+    pub min_free_disk: crate::disk::DiskReserve,
 }
 
 /// A single MQTT-to-Danube topic mapping rule.
@@ -236,6 +242,7 @@ impl EdgeConfig {
                 ingestion: IngestionConfig::default(),
                 max_payload_size: default_max_payload_size(),
                 max_connections: default_max_connections(),
+                min_free_disk: Default::default(),
             }),
         }
     }

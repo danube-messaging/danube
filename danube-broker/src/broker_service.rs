@@ -72,6 +72,11 @@ pub(crate) struct BrokerService {
 }
 
 impl BrokerService {
+    /// `true` on a `danube up edge` node.
+    pub(crate) fn is_edge_node(&self) -> bool {
+        self.edge_replicator.is_some()
+    }
+
     /// Constructs a new BrokerService and wires its delegates (TopicManager, WorkerPool, Resources).
     ///
     /// `broker_id` is the stable Raft node ID (auto-generated on first boot and

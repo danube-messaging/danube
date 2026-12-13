@@ -30,7 +30,12 @@ futures = { workspace = true }
 tokio-util = { version = "0.7", features = ["codec"] }
 serde_yaml = "0.9"
 
+# statvfs for the WAL disk free-space reserve (safe API, no `unsafe` here).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
 [dev-dependencies]
+tempfile = { workspace = true }
 # MQTT client for the real-MQTT smoke test; no TLS, so no extra crypto provider.
 rumqttc = { version = "0.24", default-features = false }
 

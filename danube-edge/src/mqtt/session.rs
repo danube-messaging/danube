@@ -514,18 +514,25 @@ pub async fn run_session(
                                 // Fall through to PUBACK (with reason_code for v5)
                             }
                             Err(e) => {
-                                // Transient error (not ready, WAL failure, etc.).
-                                // Withhold PUBACK so QoS 1 clients retry later.
-                                warn!(
-                                    peer = %peer,
-                                    client_id = %client_id,
-                                    mqtt_topic = %mqtt_topic,
-                                    error = %e,
-                                    "ingestion failed (transient), withholding PUBACK"
-                                );
+                                // Transient error (not ready, full disk, WAL
+                                // failure). Withhold PUBACK so QoS 1 clients
+                                // retry later; a QoS 0 message is dropped.
+                                if matches!(e, IngestError::DiskFull) {
+                                    // DiskGuard logs the transition once; one
+                                    // line per message would flood the log.
+                                    debug!(peer = %peer, mqtt_topic = %mqtt_topic, "WAL disk full, message refused");
+                                } else {
+                                    warn!(
+                                        peer = %peer,
+                                        client_id = %client_id,
+                                        mqtt_topic = %mqtt_topic,
+                                        error = %e,
+                                        "ingestion failed (transient), withholding PUBACK"
+                                    );
+                                }
                                 metrics::message_dropped(
                                     &match_result.danube_topic,
-                                    "transient_error",
+                                    e.metric_reason(),
                                 );
                                 continue;
                             }

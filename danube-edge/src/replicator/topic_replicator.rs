@@ -62,17 +62,15 @@ impl TopicReplicator {
 
         loop {
             // Load last checkpoint (resume from where we left off)
-            let start_offset = checkpoint.load(&topic_name).await.unwrap_or(0);
-            let start_pos = if start_offset > 0 {
-                StartPosition::Offset(start_offset + 1)
-            } else {
-                // First run (no checkpoint): start from the very beginning of the WAL
-                // so we don't miss messages written before the replicator attached.
-                StartPosition::Offset(0)
-            };
+            // No checkpoint: start at the beginning of the WAL, so messages
+            // written before the replicator attached are not missed.
+            let last_replicated = checkpoint.load(&topic_name).await;
+            let start_offset = CheckpointStore::resume_offset(last_replicated);
+            let start_pos = StartPosition::Offset(start_offset);
 
             info!(
                 topic = %topic_name,
+                ?last_replicated,
                 start_offset,
                 "resuming replication from checkpoint"
             );

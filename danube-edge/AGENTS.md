@@ -19,7 +19,10 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 - Device topics are consolidated. Never create one cloud topic per device or per MQTT topic.
 - QoS 1 PUBACK is sent only after the message's WAL batch is synced (`CommitTicket` in `mqtt/ingester.rs`, fsync by default, `--mqtt-durability os-cache` by flag). Never send PUBACK before the ticket resolves `Ok`, and keep PUBACKs in PUBLISH order (`mqtt/session.rs` writer task). ADR 0012.
 - One flusher writes the buffers (natural batching, `flush_lock`); do not hold the buffer lock across a WAL write.
-- Replication is resumable from checkpoints and must not duplicate or skip offsets.
+- Replication is resumable from checkpoints and must not duplicate or skip offsets. The checkpoint is the last replicated offset, `None` when nothing was sent: resume at `CheckpointStore::resume_offset` (offset 0 is a real checkpoint).
+- Full disk (`src/disk.rs`): below `--min-free-disk` the ingester refuses (`IngestError::DiskFull`, no PUBACK for QoS 1, QoS 0 dropped). Never delete or skip unreplicated data to make room.
+- No Danube producers or consumers on an edge: `danube-broker/src/broker_server.rs` refuses producer, consumer and discovery RPCs on edge nodes. MQTT topics have no broker-side topic; the ingester writes the WAL directly.
+- Metric labels are bounded: Danube topics, `_unmapped` or `_session`, never device topics (`src/mqtt/metrics.rs`).
 
 ## Pitfalls
 
@@ -31,7 +34,7 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 
 ```bash
 cargo test -p danube-edge --lib
-cargo test -p danube-edge --test edge_replication_basic -- --ignored   # needs a running cloud broker + edge
+cargo test -p danube-edge --test edge_replication_basic -- --ignored   # MQTT in, cloud out; needs a cloud broker + edge
 cargo test -p danube-edge --test mqtt_smoke -- --ignored               # real MQTT v3.1.1 + v5.0 through the edge
 ```
 
