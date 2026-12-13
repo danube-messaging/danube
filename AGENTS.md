@@ -56,7 +56,8 @@ Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/
 6. **Intents expand once.** `--intent` is resolved into explicit settings when the topic is created and persisted. Never re-derive settings from the intent name later. See [0007](docs/decisions/0007-stream-intents.md).
 7. **Optional dependencies stay optional.** Valkey, object storage, Prometheus and Iceberg must never become required to run a node.
 8. **`unsafe` is forbidden** workspace-wide (`[workspace.lints]`).
-9. **CLI shape:** the clap tree lives in `danube-broker/src/cli` plus the `Args` structs in `danube-admin/src/cli`. Keep `cli::` tests green, and every command needs an `about` and examples.
+9. **MQTT stays in edge mode.** Only `danube up edge` opens an MQTT listener. `up cluster` and `up standalone` never parse MQTT, and an edge node never joins the cloud Raft group. The gateway is ingest-only: no MQTT subscriptions, retained messages or QoS 2. See [0012](docs/decisions/0012-edge-gateway.md).
+10. **CLI shape:** the clap tree lives in `danube-broker/src/cli` plus the `Args` structs in `danube-admin/src/cli`. Keep `cli::` tests green, and every command needs an `about` and examples.
 
 ## Key decisions (index)
 
@@ -71,7 +72,7 @@ Run `cargo fmt --all` (CI checks formatting). Then run the test tiers in [`docs/
 - [0009](docs/decisions/0009-security-architecture.md) Security: auth mode fixed at startup, JWT + RBAC in Raft, auto-TLS CA encrypted in Raft.
 - [0010](docs/decisions/0010-load-manager-and-voter-cap.md) Load manager placement and rebalancing, voter cap with learners.
 - [0011](docs/decisions/0011-embedded-schema-registry.md) Schema registry embedded, state in Raft, served on the broker port.
-- [0012](docs/decisions/0012-edge-gateway.md) Edge consolidates MQTT into one ingest topic per edge node.
+- [0012](docs/decisions/0012-edge-gateway.md) Edge consolidates MQTT into one ingest topic per edge node; MQTT runs only in edge mode, ingest-only.
 - [0013](docs/decisions/0013-lakehouse-isolation.md) Lakehouse export reads sealed segments on an isolated runtime.
 - [0014](docs/decisions/0014-single-binary-cli-and-mcp.md) One binary, one CLI tree, MCP with guardrails.
 

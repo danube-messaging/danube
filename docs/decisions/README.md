@@ -15,6 +15,6 @@ Format: **Status, Context, Decision, Why, Trade-offs, Rejected alternatives, Rev
 - [0009](0009-security-architecture.md) Security architecture (known gaps listed)
 - [0010](0010-load-manager-and-voter-cap.md) Load manager and Raft voter cap
 - [0011](0011-embedded-schema-registry.md) Embedded schema registry
-- [0012](0012-edge-gateway.md) Edge gateway consolidates MQTT
+- [0012](0012-edge-gateway.md) Edge gateway consolidates MQTT, runs only in edge mode
 - [0013](0013-lakehouse-isolation.md) Lakehouse export isolation
 - [0014](0014-single-binary-cli-and-mcp.md) Single binary, one CLI tree, guarded MCP

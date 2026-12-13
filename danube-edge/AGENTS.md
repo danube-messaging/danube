@@ -12,8 +12,10 @@ MQTT v3.1.1/v5.0 gateway and WAL-backed replicator behind `danube up edge`. Read
 
 ## Invariants
 
+- MQTT lives only here and in the edge boot path. Never wire this crate or `mqtt-frame` into `up cluster` or `up standalone`, and never make an edge node a cloud Raft member (ADR 0012).
+- Ingest only: SUBSCRIBE is rejected (SUBACK `0x80`). No retained messages, MQTT subscriber queues or QoS 2.
 - Device topics are consolidated. Never create one cloud topic per device or per MQTT topic.
-- Writes go to the local WAL before PUBACK, so the edge survives WAN loss.
+- Writes go to the local WAL before PUBACK, so the edge survives WAN loss. Known gap: QoS 1 PUBACK is sent once the message is buffered, before the batch flush (ADR 0012). Fix it, do not rely on it.
 - Replication is resumable from checkpoints and must not duplicate or skip offsets.
 
 ## Pitfalls
