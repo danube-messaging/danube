@@ -3,5 +3,6 @@
 pub mod batch;
 pub mod checkpoint;
 pub mod cluster_client;
+mod metrics;
 pub mod replicator;
 pub mod topic_replicator;

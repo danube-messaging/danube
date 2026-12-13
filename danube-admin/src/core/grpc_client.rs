@@ -11,7 +11,7 @@ use super::config::GrpcClientConfig;
 /// Shared by the `danube` CLI, `danube console` and `danube mcp`.
 #[derive(Clone)]
 pub struct AdminGrpcClient {
-    channel: Channel,
+    pub(super) channel: Channel,
     timeout: Duration,
     token: Option<String>,
     /// Effective connection settings, reused to reach other brokers with the
@@ -108,7 +108,7 @@ impl AdminGrpcClient {
         }
     }
 
-    fn auth_interceptor(
+    pub(super) fn auth_interceptor(
         &self,
     ) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone + 'static {
         let token = self.token.clone();
@@ -123,7 +123,7 @@ impl AdminGrpcClient {
     }
 
     /// Helper: Execute request with timeout
-    async fn execute_with_timeout<F, T>(&self, fut: F) -> Result<T>
+    pub(super) async fn execute_with_timeout<F, T>(&self, fut: F) -> Result<T>
     where
         F: std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
     {

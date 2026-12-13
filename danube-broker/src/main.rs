@@ -161,6 +161,10 @@ async fn main() -> Result<()> {
             init_logging(LogProfile::Client);
             admin_cli::brokers::handle(cmd).await
         }
+        Command::Edge(cmd) => {
+            init_logging(LogProfile::Client);
+            admin_cli::edges::handle(cmd).await
+        }
         Command::Auth(cmd) => {
             init_logging(LogProfile::Client);
             admin_cli::security::handle(cmd).await

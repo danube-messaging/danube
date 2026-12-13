@@ -224,6 +224,7 @@ impl TopicReplicator {
                         acked_offset,
                         "batch acked by cloud"
                     );
+                    super::metrics::batch_sent(topic_name, batch_len);
                     // Checkpoint the acked offset
                     if let Err(e) = checkpoint.save(topic_name, acked_offset).await {
                         warn!(
@@ -235,6 +236,7 @@ impl TopicReplicator {
                     return true;
                 }
                 Err(e) => {
+                    super::metrics::batch_failed(topic_name);
                     let backoff = retry.calculate_backoff(attempt);
                     warn!(
                         topic = %topic_name,

@@ -1,4 +1,5 @@
 pub mod config;
+mod edge_client;
 pub mod grpc_client;
 
 pub use config::GrpcClientConfig;

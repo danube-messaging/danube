@@ -80,7 +80,7 @@ danube up edge --data-dir ./edge --name plant-7 \
 # devices publish to port 1883, the cluster reads /plant-7/ingest
 ```
 
-Devices can connect over TLS and authenticate with a token or a certificate, each limited to its own topics (`--mqtt-tls-cert`, `--mqtt-auth jwt|mtls`, `--mqtt-allowed-topics 'devices/{id}/#'`).
+Devices can connect over TLS and authenticate with a token or a certificate, each limited to its own topics (`--mqtt-tls-cert`, `--mqtt-auth jwt|mtls`, `--mqtt-allowed-topics 'devices/{id}/#'`). On the cluster, `danube edge list` shows which edges are online, and `danube edge status plant-7` shows the topics an edge registered.
 
 **Lakehouse: topics become Apache Iceberg tables.** On a cluster with object or shared-filesystem storage, the broker that owns a topic writes it to Iceberg, so Spark, Trino, DuckDB, Snowflake or Athena can query it. No Kafka Connect, no Flink job.
 

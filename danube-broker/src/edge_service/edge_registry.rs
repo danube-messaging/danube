@@ -201,6 +201,29 @@ impl<S: MetadataStore> EdgeRegistry<S> {
         Ok(wrote)
     }
 
+    /// Every registered edge with its state, sorted by name.
+    pub(crate) async fn list_edges(&self) -> Result<Vec<(String, EdgeState)>> {
+        let mut edges = Vec::new();
+        for name in self.list_edge_names().await? {
+            if let Some(state) = self.load_edge_state(&name).await? {
+                edges.push((name, state));
+            }
+        }
+        edges.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(edges)
+    }
+
+    /// Forget an edge. Returns `false` if it was not registered. Its cloud
+    /// topics and their data are not touched.
+    pub(crate) async fn remove_edge(&self, edge_name: &str) -> Result<bool> {
+        if self.load_edge_state(edge_name).await?.is_none() {
+            return Ok(false);
+        }
+        self.store.delete(&Self::edge_key(edge_name)).await?;
+        info!(edge_name = %edge_name, "edge registration removed");
+        Ok(true)
+    }
+
     /// List all registered edge names.
     pub(crate) async fn list_edge_names(&self) -> Result<Vec<String>> {
         let entries = self
@@ -395,6 +418,28 @@ mod tests {
         let mut names = reg.list_edge_names().await.unwrap();
         names.sort();
         assert_eq!(names, vec!["alpha", "beta", "gamma"]);
+    }
+
+    #[tokio::test]
+    async fn list_edges_is_sorted_and_remove_forgets_one() {
+        let reg = test_registry().await;
+        let state = make_edge_state(vec![("/b/ingest", None)]);
+        reg.store_edge_state("beta", &state).await.unwrap();
+        reg.store_edge_state("alpha", &state).await.unwrap();
+
+        let names: Vec<_> = reg
+            .list_edges()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+
+        assert!(reg.remove_edge("alpha").await.unwrap());
+        assert!(!reg.remove_edge("alpha").await.unwrap(), "already gone");
+        assert!(reg.load_edge_state("alpha").await.unwrap().is_none());
+        assert_eq!(reg.list_edges().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

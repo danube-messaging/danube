@@ -57,7 +57,7 @@ None open. Closed: the edge WAL was never trimmed, also after replication (fixed
 - Anything that creates cloud topics per device or per MQTT topic needs a new decision record.
 - Do not add an MQTT listener, MQTT parsing or `mqtt-frame` to the cluster or standalone boot path. Changing this needs a new decision record that supersedes this one.
 - Do not add MQTT subscriptions, retained messages or QoS 2 to the gateway.
-- New edge features reach the cluster only through `EdgeReplicatorService` or the admin API, never through Raft membership.
+- New edge features reach the cluster only through `EdgeReplicatorService` or the admin API, never through Raft membership. The fleet view (`danube edge list | status | remove`, `EdgeAdmin` in `DanubeAdmin.proto`) reads the edge registry in Raft; removing an edge never touches its cloud topics.
 - The cloud namespace for the edge must exist (`danube namespace create <edge-name>`) before replication.
 
 ## Revisit if

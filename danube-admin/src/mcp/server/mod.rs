@@ -5,6 +5,7 @@
 
 mod cluster;
 mod diagnostics;
+mod edges;
 mod logs;
 mod metrics;
 mod schemas;
@@ -31,6 +32,7 @@ pub struct DanubeMcpServer {
 impl DanubeMcpServer {
     pub fn new(client: Arc<AdminGrpcClient>, config: McpConfig, metrics: MetricsClient) -> Self {
         let tool_router = Self::cluster_tools()
+            + Self::edge_tools()
             + Self::topic_tools()
             + Self::schema_tools()
             + Self::security_tools()
@@ -133,6 +135,7 @@ mod tests {
 
     fn combined_router() -> rmcp::handler::server::tool::ToolRouter<DanubeMcpServer> {
         DanubeMcpServer::cluster_tools()
+            + DanubeMcpServer::edge_tools()
             + DanubeMcpServer::topic_tools()
             + DanubeMcpServer::schema_tools()
             + DanubeMcpServer::security_tools()
@@ -160,7 +163,7 @@ mod tests {
     fn combined_router_registers_all_tools_with_annotations() {
         let router = combined_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 71, "expected all 71 Danube MCP tools");
+        assert_eq!(tools.len(), 73, "expected all 73 Danube MCP tools");
 
         let mut names = HashSet::new();
         for tool in &tools {
@@ -190,6 +193,11 @@ mod tests {
         let list_brokers_ann = by_name("list_brokers").annotations.as_ref().unwrap();
         assert_eq!(list_brokers_ann.read_only_hint, Some(true));
         assert_eq!(list_brokers_ann.destructive_hint, Some(false));
+
+        for name in ["list_edges", "edge_status"] {
+            let ann = by_name(name).annotations.as_ref().unwrap();
+            assert_eq!(ann.read_only_hint, Some(true), "{name}");
+        }
 
         let delete_topic_ann = by_name("delete_topic").annotations.as_ref().unwrap();
         assert_eq!(delete_topic_ann.read_only_hint, Some(false));

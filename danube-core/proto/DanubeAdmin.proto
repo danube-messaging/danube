@@ -132,6 +132,18 @@ service TopicAdmin {
   rpc ReplayDlq(ReplayDlqRequest) returns (ReplayDlqResponse);
 }
 
+// ─── Edge fleet (`danube edge ...`) ──────────────────────────────────────────
+
+// Edge nodes registered with this cluster. Read from Raft, so any broker answers.
+service EdgeAdmin {
+  // Every registered edge, online or stale.
+  rpc ListEdges(Empty) returns (EdgeListResponse);
+  // One edge and its registered topics.
+  rpc GetEdgeStatus(EdgeRequest) returns (EdgeStatusResponse);
+  // Forget a decommissioned edge. Its cloud topics and their data are kept.
+  rpc RemoveEdge(RemoveEdgeRequest) returns (RemoveEdgeResponse);
+}
+
 // ─── Security / Authorization Admin ──────────────────────────────────────────
 
 service SecurityAdmin {
@@ -986,4 +998,50 @@ message LakehouseTopicStatus {
 message LakehouseStatusResponse {
   repeated LakehouseTopicStatus topics = 1;
   repeated string notes = 2;
+}
+
+// ─── Edge fleet messages ─────────────────────────────────────────────────────
+
+message EdgeRequest {
+  string name = 1;
+}
+
+message RemoveEdgeRequest {
+  string name = 1;
+  // Remove an edge that is still online (it registers again at its next restart).
+  bool force = 2;
+}
+
+message EdgeSummary {
+  string name = 1;
+  // Heard from within stale_after_secs.
+  bool online = 2;
+  // Unix seconds. Stored at most every 5 minutes, so it can lag by that much.
+  uint64 last_heartbeat = 3;
+  uint64 registered_at = 4;
+  uint64 config_version = 5;
+  uint32 topic_count = 6;
+}
+
+message EdgeListResponse {
+  repeated EdgeSummary edges = 1;
+  // An edge not heard from for this long is stale.
+  uint64 stale_after_secs = 2;
+}
+
+message EdgeTopicStatus {
+  string topic = 1;
+  optional string schema_subject = 2;
+  optional uint32 schema_version = 3;
+  optional uint64 schema_id = 4;
+}
+
+message EdgeStatusResponse {
+  EdgeSummary edge = 1;
+  repeated EdgeTopicStatus topics = 2;
+  uint64 stale_after_secs = 3;
+}
+
+message RemoveEdgeResponse {
+  bool removed = 1;
 }

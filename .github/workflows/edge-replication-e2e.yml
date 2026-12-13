@@ -10,6 +10,9 @@ on:
       - 'danube-broker/src/broker_service.rs'
       - 'danube-broker/src/edge_service/**'
       - 'danube-core/proto/EdgeReplicator.proto'
+      - 'danube-core/proto/DanubeAdmin.proto'
+      - 'danube-broker/src/admin/edge_admin.rs'
+      - 'danube-admin/src/cli/edges.rs'
       - 'danube-schema/**'
       - '.github/workflows/edge-replication-e2e.yml'
   workflow_dispatch:
@@ -211,6 +214,23 @@ jobs:
 
       - name: Run MQTT E2E tests
         run: python3 scripts/edge-e2e/test_mqtt_ingestion.py
+
+      # =====================================================================
+      # Fleet view: danube edge list | status (asked from any cluster broker)
+      # =====================================================================
+      - name: Check danube edge list and status
+        run: |
+          D=./target/release/danube
+          $D edge list --endpoint http://127.0.0.1:6651 | tee temp/edge_list.txt
+          grep -E '^edge1 +online' temp/edge_list.txt
+          $D edge status edge1 --endpoint http://127.0.0.1:6652 | tee temp/edge_status.txt
+          grep -E '/edge1/telemetry  schema telemetry-events v[0-9]+' temp/edge_status.txt
+          grep -F '/edge1/raw  no schema' temp/edge_status.txt
+          if $D edge remove edge1 --endpoint http://127.0.0.1:6650 2> temp/edge_remove.txt; then
+            echo "❌ removing an online edge must be refused"; exit 1
+          fi
+          grep -F -- '--force' temp/edge_remove.txt
+          echo "✅ edge list, status and the online-remove guard work"
 
       # =====================================================================
       # Zero-YAML Edge Mode Smoke Test
