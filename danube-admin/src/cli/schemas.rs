@@ -300,7 +300,11 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
             let result = match (id, subject, version) {
                 (Some(schema_id), _, version) => {
                     client
-                        .get_schema(GetSchemaRequest { schema_id, version })
+                        .get_schema(GetSchemaRequest {
+                            schema_id,
+                            version,
+                            subject: None,
+                        })
                         .await?
                 }
                 (None, Some(subject), None) => {
@@ -308,14 +312,13 @@ pub async fn handle(cmd: Schemas) -> Result<()> {
                         .get_latest_schema(GetLatestSchemaRequest { subject })
                         .await?
                 }
+                // By subject: works for soft-deleted versions too.
                 (None, Some(subject), Some(version)) => {
-                    let latest = client
-                        .get_latest_schema(GetLatestSchemaRequest { subject })
-                        .await?;
                     client
                         .get_schema(GetSchemaRequest {
-                            schema_id: latest.schema_id,
+                            schema_id: 0,
                             version: Some(version),
+                            subject: Some(subject),
                         })
                         .await?
                 }

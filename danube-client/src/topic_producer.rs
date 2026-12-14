@@ -305,6 +305,16 @@ impl TopicProducer {
         &mut self,
         schema_ref: &SchemaReference,
     ) -> Result<(u64, u32)> {
+        // Versions start at 1: a zero version is a caller bug, caught before any RPC.
+        if let Some(VersionRef::PinnedVersion(0) | VersionRef::MinVersion(0)) =
+            &schema_ref.version_ref
+        {
+            return Err(DanubeError::SchemaError(format!(
+                "schema version 0 is not valid for subject '{}'; versions start at 1",
+                schema_ref.subject
+            )));
+        }
+
         let schema_client = self.client.schema();
 
         // Resolve based on version_ref

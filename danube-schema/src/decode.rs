@@ -45,6 +45,18 @@ pub fn decode_avro(schema: &apache_avro::Schema, payload: &[u8]) -> Result<Value
     Value::try_from(value).map_err(|e| anyhow!("Avro value has no JSON form: {}", e))
 }
 
+/// Encode a JSON value as one raw Avro datum (`danube produce` with an Avro
+/// subject). JSON numbers, strings and objects are resolved against the schema,
+/// so `{"age": 31}` fits an `int` field and a record.
+pub fn encode_json_as_avro(raw_schema: &str, json: &Value) -> Result<Vec<u8>> {
+    let schema = apache_avro::Schema::parse_str(raw_schema)
+        .map_err(|e| anyhow!("failed to parse Avro schema: {}", e))?;
+    let value = apache_avro::types::Value::from(json.clone())
+        .resolve(&schema)
+        .map_err(|e| anyhow!("JSON does not match the Avro schema: {}", e))?;
+    apache_avro::to_avro_datum(&schema, value).map_err(|e| anyhow!("Avro encoding failed: {}", e))
+}
+
 /// Parse `number` payload text (UTF-8, no whitespace, finite).
 pub fn parse_number(payload: &[u8]) -> Result<f64> {
     crate::validator::NumberValidator::parse(payload)
@@ -78,5 +90,17 @@ mod tests {
             decode_to_json(&def, &bytes).unwrap(),
             serde_json::json!({"a": 7})
         );
+    }
+
+    #[test]
+    fn json_round_trips_through_avro() {
+        let raw = r#"{"type":"record","name":"U","fields":[
+            {"name":"name","type":"string"},{"name":"age","type":"int"},
+            {"name":"note","type":["null","string"],"default":null}]}"#;
+        let input = serde_json::json!({"name": "ana", "age": 31, "note": null});
+        let bytes = encode_json_as_avro(raw, &input).unwrap();
+        let def = SchemaDefinition::Avro(AvroSchema::new(raw.to_string(), String::new()));
+        assert_eq!(decode_to_json(&def, &bytes).unwrap(), input);
+        assert!(encode_json_as_avro(raw, &serde_json::json!({"name": "ana"})).is_err());
     }
 }

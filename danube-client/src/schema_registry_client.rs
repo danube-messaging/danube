@@ -90,6 +90,7 @@ impl SchemaRegistryClient {
         let request = GetSchemaRequest {
             schema_id,
             version: None,
+            subject: None,
         };
         let (req, mut client) = self.prepare_request(request).await?;
         let response = client
@@ -108,7 +109,11 @@ impl SchemaRegistryClient {
         schema_id: u64,
         version: Option<u32>,
     ) -> Result<SchemaInfo> {
-        let request = GetSchemaRequest { schema_id, version };
+        let request = GetSchemaRequest {
+            schema_id,
+            version,
+            subject: None,
+        };
         let (req, mut client) = self.prepare_request(request).await?;
         let response = client
             .get_schema(req)
@@ -206,9 +211,18 @@ impl SchemaRegistryClient {
         subject: impl Into<String>,
         version: u32,
     ) -> Result<SchemaInfo> {
-        let latest = self.get_latest_schema(subject).await?;
-        self.get_schema_version(latest.schema_id, Some(version))
+        let request = GetSchemaRequest {
+            schema_id: 0,
+            version: Some(version),
+            subject: Some(subject.into()),
+        };
+        let (req, mut client) = self.prepare_request(request).await?;
+        let response = client
+            .get_schema(req)
             .await
+            .map_err(DanubeError::FromStatus)?
+            .into_inner();
+        Ok(SchemaInfo::from(response))
     }
 
     /// List subjects that have at least one active version.

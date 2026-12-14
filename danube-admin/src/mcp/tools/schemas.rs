@@ -402,6 +402,7 @@ pub async fn get_schema_by_id(
     let req = danube_core::proto::danube_schema::GetSchemaRequest {
         schema_id: params.schema_id,
         version: params.version,
+        subject: None,
     };
 
     match client.get_schema(req).await {

@@ -20,9 +20,9 @@ danube schema list
 * **Clearer errors.** A message rejected by its schema returns `InvalidArgument` (was `PermissionDenied`). Registry errors map to `InvalidArgument`, `NotFound`, `FailedPrecondition` and `Aborted`.
 * **RBAC:** reading schemas needs any data-plane permission or the new `ReadSchema`; changing them needs `ManageSchema` on the `schema_subject` scope or the cluster.
 * **Limits:** schemas up to 256 KiB; subject names without `/`, `..`, whitespace or a leading `_`.
-* **CLI:** `schema list-subjects` is now `schema list`; `schema get --subject S --version V`; `schema check` exits 1 when incompatible and supports `--output json`; `danube consume` decodes Avro and validates against the exact version each message was written with.
+* **CLI:** `schema list-subjects` is now `schema list`; `schema get --subject S --version V` (soft-deleted versions too); `schema check` exits 1 when incompatible and supports `--output json`; `danube produce` takes JSON for an Avro subject and encodes it; `--schema-type` takes `json_schema` (not `json-schema` or `int64`); `danube consume` decodes Avro and validates against the exact version each message was written with.
 * **Lakehouse:** `number` and `string` subjects export a typed `value` column; a corrupt Avro message becomes a row of nulls instead of failing the batch; mixed-version batches use the newest version.
-* **Rust client:** `SchemaType::Protobuf` removed; new `list_subjects`, `delete_version`, `delete_subject` and `get_subject_version`; a producer resolves its schema before it registers with the broker.
+* **Rust client:** `SchemaType::Protobuf` removed; new `list_subjects`, `delete_version`, `delete_subject` and `get_subject_version`; a producer resolves its schema before it registers with the broker, and rejects version 0.
 * **Metadata reads after a write** on a follower now see the write (the follower waits until it has applied it).
 
 <!-- v0.21.0 START -->

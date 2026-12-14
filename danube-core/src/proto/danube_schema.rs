@@ -41,14 +41,17 @@ pub struct RegisterSchemaResponse {
 }
 /// Request to get a schema by ID
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetSchemaRequest {
-    /// Schema ID of a subject
+    /// Schema ID of a subject (ignored when subject is set)
     #[prost(uint64, tag = "1")]
     pub schema_id: u64,
     /// Version (soft-deleted ones included); omitted: latest active
     #[prost(uint32, optional, tag = "2")]
     pub version: ::core::option::Option<u32>,
+    /// Look up by subject instead of schema_id
+    #[prost(string, optional, tag = "3")]
+    pub subject: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// Response containing schema details
 #[allow(clippy::all)]

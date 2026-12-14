@@ -182,24 +182,37 @@ fn on_off(enabled: bool) -> &'static str {
 
 /// Apply `/topics/*/schema_config` changes to locally owned topics.
 ///
-/// The watch covers all of `/topics`, so most events (subscription cursors,
-/// producers) are skipped by key. If the stream lags, every local topic is
-/// re-read so no change is missed.
-pub(crate) fn spawn_topic_schema_watcher(meta_store: MetadataStorage, manager: TopicManager) {
+/// The watch is opened before this returns: call it before the broker loads its
+/// topics, so a change written while they load is not missed. The watch covers all
+/// of `/topics`, so most events (subscription cursors, producers) are skipped by
+/// key. If the stream lags or has to be reopened, every local topic is re-read.
+pub(crate) async fn start_topic_schema_watcher(meta_store: MetadataStorage, manager: TopicManager) {
+    let first = meta_store.watch(TOPICS_PREFIX).await;
     tokio::spawn(async move {
+        let mut watch = first;
         loop {
-            let watch = match meta_store.watch("/topics/").await {
-                Ok(w) => w,
-                Err(e) => {
-                    warn!(error = %e, "failed to watch topic schema configs; retrying");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    continue;
+            match watch {
+                Ok(stream) => {
+                    run_watch(stream, &manager).await;
+                    warn!("topic schema config watch ended; reopening");
                 }
-            };
-            run_watch(watch, &manager).await;
+                Err(e) => warn!(error = %e, "failed to watch topic schema configs; retrying"),
+            }
             tokio::time::sleep(Duration::from_secs(1)).await;
+            watch = meta_store.watch(TOPICS_PREFIX).await;
+            if watch.is_ok() {
+                resync_local_topics(&manager).await;
+            }
         }
     });
+}
+
+const TOPICS_PREFIX: &str = "/topics/";
+
+async fn resync_local_topics(manager: &TopicManager) {
+    for topic in manager.topic_registry.get_all_topics() {
+        manager.apply_schema_config_locally(&topic).await;
+    }
 }
 
 async fn run_watch(mut watch: WatchStream, manager: &TopicManager) {
@@ -213,9 +226,7 @@ async fn run_watch(mut watch: WatchStream, manager: &TopicManager) {
             }
             Err(e) => {
                 warn!(error = %e, "topic schema config watch error; re-reading local topics");
-                for topic in manager.topic_registry.get_all_topics() {
-                    manager.apply_schema_config_locally(&topic).await;
-                }
+                resync_local_topics(manager).await;
             }
         }
     }

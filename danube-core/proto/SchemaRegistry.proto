@@ -64,8 +64,9 @@ message RegisterSchemaResponse {
 
 // Request to get a schema by ID
 message GetSchemaRequest {
-    uint64 schema_id = 1;            // Schema ID of a subject
+    uint64 schema_id = 1;            // Schema ID of a subject (ignored when subject is set)
     optional uint32 version = 2;     // Version (soft-deleted ones included); omitted: latest active
+    optional string subject = 3;     // Look up by subject instead of schema_id
 }
 
 // Response containing schema details

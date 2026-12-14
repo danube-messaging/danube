@@ -3,6 +3,7 @@
 //! Reads need any data-plane permission (`authz::enforce_schema_read`); changes
 //! need `ManageSchema` on the subject (`schema_subject` scope) or the topic.
 
+use crate::broker_service::normalize_topic_path;
 use crate::edge_service::edge_registry::EdgeRegistry;
 use crate::resources::SecurityResources;
 use crate::security::authn::{get_security_context, SecurityContext};
@@ -152,10 +153,14 @@ impl SchemaRegistryService {
         )))
     }
 
-    /// True if `version` is the only version left (active or soft-deleted).
-    async fn is_last_version(&self, subject: &str, version: u32) -> Result<bool, Status> {
+    /// True if no other active version would remain after removing `version`:
+    /// the subject would then have nothing for its topics and edges to resolve.
+    async fn is_last_active_version(&self, subject: &str, version: u32) -> Result<bool, Status> {
         let meta = self.registry.subject(subject).await.map_err(to_status)?;
-        Ok(meta.versions.len() == 1 && meta.versions.contains_key(&version))
+        Ok(!meta
+            .versions
+            .iter()
+            .any(|(&v, entry)| v != version && !entry.deleted))
     }
 }
 
@@ -210,11 +215,13 @@ impl SchemaRegistryTrait for SchemaRegistryService {
     ) -> Result<Response<GetSchemaResponse>, Status> {
         enforce_schema_read(&get_security_context(&request)?, &self.security).await?;
         let req = request.into_inner();
-        let resolved = self
-            .registry
-            .get_by_id(req.schema_id, req.version)
-            .await
-            .map_err(to_status)?;
+        let resolved = match (req.subject.as_deref(), req.version) {
+            // By subject and version: soft-deleted versions included.
+            (Some(subject), Some(version)) => self.registry.get_version(subject, version).await,
+            (Some(subject), None) => self.registry.get_latest(subject).await,
+            (None, version) => self.registry.get_by_id(req.schema_id, version).await,
+        }
+        .map_err(to_status)?;
         Ok(Response::new(to_response(resolved)))
     }
 
@@ -296,7 +303,11 @@ impl SchemaRegistryTrait for SchemaRegistryService {
                 "force applies only to a permanent delete",
             ));
         }
-        if req.permanent && self.is_last_version(&req.subject, req.version).await? {
+        if req.permanent
+            && self
+                .is_last_active_version(&req.subject, req.version)
+                .await?
+        {
             self.guard_in_use(&req.subject, req.force).await?;
         }
 
@@ -385,7 +396,8 @@ impl SchemaRegistryTrait for SchemaRegistryService {
         request: Request<ConfigureTopicSchemaRequest>,
     ) -> Result<Response<ConfigureTopicSchemaResponse>, Status> {
         let context = get_security_context(&request)?;
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        req.topic_name = normalize_topic_path(&req.topic_name)?;
         self.require_manage_topic(&context, &req.topic_name).await?;
         let policy = parse_validation_policy(&req.validation_policy)?;
         // Binding needs an active version to validate against.
@@ -414,7 +426,8 @@ impl SchemaRegistryTrait for SchemaRegistryService {
         request: Request<UpdateTopicValidationPolicyRequest>,
     ) -> Result<Response<UpdateTopicValidationPolicyResponse>, Status> {
         let context = get_security_context(&request)?;
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        req.topic_name = normalize_topic_path(&req.topic_name)?;
         self.require_manage_topic(&context, &req.topic_name).await?;
         let policy = parse_validation_policy(&req.validation_policy)?;
 
@@ -433,7 +446,8 @@ impl SchemaRegistryTrait for SchemaRegistryService {
         request: Request<GetTopicSchemaConfigRequest>,
     ) -> Result<Response<GetTopicSchemaConfigResponse>, Status> {
         enforce_schema_read(&get_security_context(&request)?, &self.security).await?;
-        let req = request.into_inner();
+        let mut req = request.into_inner();
+        req.topic_name = normalize_topic_path(&req.topic_name)?;
         let Some(config) = self
             .topic_manager
             .get_topic_schema_config(&req.topic_name)
