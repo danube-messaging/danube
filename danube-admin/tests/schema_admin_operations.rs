@@ -45,7 +45,7 @@ use std::fs;
 ///     ETCD Metadata
 ///         ├─→ /schemas/{subject}/compatibility
 ///         ├─→ /schemas/{subject}/versions/{version}
-///         └─→ /topics/{name}/schema_config
+///         └─→ /schema_bindings/{namespace}/{name}
 /// ```
 #[test]
 fn schema_admin_operations() {

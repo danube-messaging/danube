@@ -12,6 +12,7 @@ pub(crate) use namespace::{partition_base, NamespaceResources};
 pub(crate) use security::SecurityResources;
 pub(crate) use topic::{
     schema_config_topic, topic_from_schema_config_key, TopicResources, TopicSchemaConfig,
+    SCHEMA_BINDINGS_PREFIX,
 };
 
 pub(crate) static BASE_CLUSTER_PATH: &str = "/cluster";

@@ -54,6 +54,27 @@ pub enum SchemaMode {
     },
 }
 
+/// The envelope's raw payload column. Required, so its presence marks an envelope table.
+pub const ENVELOPE_PAYLOAD_COLUMN: &str = "payload";
+
+/// The mode to export with, given the table's current schema (`None`: no table yet).
+///
+/// A table with a required `payload` column was created in envelope mode and keeps
+/// it: typed batches lack that column, so writing them would fail on every retry.
+pub fn mode_for_table(
+    resolved: SchemaMode,
+    table_schema: Option<&iceberg::spec::Schema>,
+) -> SchemaMode {
+    let is_envelope_table = table_schema
+        .and_then(|s| s.field_by_name(ENVELOPE_PAYLOAD_COLUMN))
+        .is_some_and(|f| f.required);
+    if is_envelope_table {
+        SchemaMode::Envelope
+    } else {
+        resolved
+    }
+}
+
 /// Build the fixed envelope Arrow schema.
 ///
 /// Every Danube message can be represented as this schema — it's the
@@ -66,7 +87,7 @@ pub fn envelope_schema() -> Arc<Schema> {
         Field::new("routing_key", DataType::Utf8, true),
         Field::new("schema_id", DataType::Int64, true),
         Field::new("schema_version", DataType::Int64, true),
-        Field::new("payload", DataType::Binary, false),
+        Field::new(ENVELOPE_PAYLOAD_COLUMN, DataType::Binary, false),
         Field::new("attributes_json", DataType::Utf8, true),
     ]))
 }

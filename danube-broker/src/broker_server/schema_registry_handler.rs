@@ -215,7 +215,9 @@ impl SchemaRegistryTrait for SchemaRegistryService {
     ) -> Result<Response<GetSchemaResponse>, Status> {
         enforce_schema_read(&get_security_context(&request)?, &self.security).await?;
         let req = request.into_inner();
-        let resolved = match (req.subject.as_deref(), req.version) {
+        // An empty subject means "not set": look up by schema_id.
+        let subject = req.subject.as_deref().filter(|s| !s.is_empty());
+        let resolved = match (subject, req.version) {
             // By subject and version: soft-deleted versions included.
             (Some(subject), Some(version)) => self.registry.get_version(subject, version).await,
             (Some(subject), None) => self.registry.get_latest(subject).await,

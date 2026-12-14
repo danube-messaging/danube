@@ -1,8 +1,9 @@
 //! Topic schema binding: which subject a topic uses and how it is validated.
 //!
-//! The binding lives in Raft at `/topics/{topic}/schema_config` (the base topic for a
-//! partitioned topic), so any broker can read and change it. The broker that owns a
-//! topic applies changes through a metadata watch, without a restart.
+//! The binding lives in Raft at `/schema_bindings/{namespace}/{topic}` (the base topic
+//! for a partitioned topic), so any broker can read and change it. The broker that owns
+//! a topic applies changes through a watch on that prefix, without a restart. The prefix
+//! holds only bindings, so the watch never sees cursor or producer traffic.
 
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use tracing::{info, warn};
 
 use crate::resources::{
     partition_base, schema_config_topic, topic_from_schema_config_key, TopicSchemaConfig,
+    SCHEMA_BINDINGS_PREFIX,
 };
 use crate::topic_control::TopicManager;
 
@@ -180,14 +182,14 @@ fn on_off(enabled: bool) -> &'static str {
     }
 }
 
-/// Apply `/topics/*/schema_config` changes to locally owned topics.
+/// Apply `/schema_bindings/` changes to locally owned topics.
 ///
 /// The watch is opened before this returns: call it before the broker loads its
 /// topics, so a change written while they load is not missed. The watch covers all
 /// of `/topics`, so most events (subscription cursors, producers) are skipped by
 /// key. If the stream lags or has to be reopened, every local topic is re-read.
 pub(crate) async fn start_topic_schema_watcher(meta_store: MetadataStorage, manager: TopicManager) {
-    let first = meta_store.watch(TOPICS_PREFIX).await;
+    let first = meta_store.watch(SCHEMA_BINDINGS_PREFIX).await;
     tokio::spawn(async move {
         let mut watch = first;
         loop {
@@ -199,15 +201,13 @@ pub(crate) async fn start_topic_schema_watcher(meta_store: MetadataStorage, mana
                 Err(e) => warn!(error = %e, "failed to watch topic schema configs; retrying"),
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            watch = meta_store.watch(TOPICS_PREFIX).await;
+            watch = meta_store.watch(SCHEMA_BINDINGS_PREFIX).await;
             if watch.is_ok() {
                 resync_local_topics(&manager).await;
             }
         }
     });
 }
-
-const TOPICS_PREFIX: &str = "/topics/";
 
 async fn resync_local_topics(manager: &TopicManager) {
     for topic in manager.topic_registry.get_all_topics() {

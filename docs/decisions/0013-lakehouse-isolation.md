@@ -8,6 +8,7 @@
 - It reads **sealed segments** (never the live dispatch path), decodes WAL frames, resolves schemas from the registry (0011), writes ZSTD Parquet with column stats, and commits to an Iceberg catalog.
 - It runs on a dedicated `danube-lakehouse` Tokio runtime with bounded threads, so Arrow/Parquet work cannot cause latency spikes in message delivery. The runtime exists only while something is exported.
 - Schema-less topics use a fixed envelope (offset, publish_time, producer_name, routing_key, schema_id, schema_version, payload, attributes_json). Every row also gets `publish_ts` (timestamp, UTC) and, for partitioned topics, `partition_id`.
+- A table keeps the mode it was created in. An envelope table (its `payload` column is required) stays in envelope mode when the topic is later bound to a schema, because typed rows cannot fill that column. Typed columns for such a topic need a new table; moving an existing envelope table to typed columns is not built.
 
 ## Cluster-managed export
 

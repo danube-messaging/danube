@@ -75,17 +75,23 @@ pub struct Produce {
     #[arg(long, conflicts_with = "schema_file", help_heading = "Schema")]
     pub schema_subject: Option<String>,
 
-    /// Pin an exact schema version
+    /// Pin an exact schema version (versions start at 1)
     #[arg(
         long,
+        value_parser = clap::value_parser!(u32).range(1..),
         requires = "schema_subject",
         conflicts_with = "schema_min_version",
         help_heading = "Schema"
     )]
     pub schema_version: Option<u32>,
 
-    /// Require at least this schema version
-    #[arg(long, requires = "schema_subject", help_heading = "Schema")]
+    /// Require at least this schema version (versions start at 1)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        requires = "schema_subject",
+        help_heading = "Schema"
+    )]
     pub schema_min_version: Option<u32>,
 
     /// Register this schema file and publish with it

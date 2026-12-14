@@ -379,3 +379,59 @@ fn partition_of_topic_parses_suffix() {
     assert_eq!(partition_of_topic("/default/orders"), None);
     assert_eq!(partition_of_topic("/default/orders-part-x"), None);
 }
+
+// ---------------------------------------------------------------------------
+// mode_for_table: an envelope table keeps envelope mode
+// ---------------------------------------------------------------------------
+
+fn registry_mode() -> SchemaMode {
+    SchemaMode::Registry {
+        schema_id: 7,
+        schema_version: 1,
+        schema: Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)])),
+        payload_format: PayloadFormat::Json,
+    }
+}
+
+fn iceberg_schema_of(arrow: &Schema) -> iceberg::spec::Schema {
+    crate::iceberg_schema::arrow_to_iceberg_schema(arrow).unwrap()
+}
+
+#[test]
+fn envelope_table_keeps_envelope_mode() {
+    let table = iceberg_schema_of(&envelope_schema());
+    assert!(matches!(
+        mode_for_table(registry_mode(), Some(&table)),
+        SchemaMode::Envelope
+    ));
+}
+
+#[test]
+fn typed_table_or_no_table_keeps_registry_mode() {
+    let typed = iceberg_schema_of(&Schema::new(vec![
+        Field::new("offset", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    assert!(matches!(
+        mode_for_table(registry_mode(), Some(&typed)),
+        SchemaMode::Registry { schema_id: 7, .. }
+    ));
+    assert!(matches!(
+        mode_for_table(registry_mode(), None),
+        SchemaMode::Registry { schema_id: 7, .. }
+    ));
+}
+
+#[test]
+fn optional_payload_column_is_not_an_envelope_table() {
+    // A typed table that later gained an optional `payload` column (envelope rows
+    // written after a binding was removed) stays typed.
+    let table = iceberg_schema_of(&Schema::new(vec![
+        Field::new("name", DataType::Utf8, true),
+        Field::new("payload", DataType::Binary, true),
+    ]));
+    assert!(matches!(
+        mode_for_table(registry_mode(), Some(&table)),
+        SchemaMode::Registry { .. }
+    ));
+}

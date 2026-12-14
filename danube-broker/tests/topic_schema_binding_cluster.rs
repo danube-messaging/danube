@@ -1,6 +1,6 @@
 //! Topic schema bindings across brokers.
 //!
-//! A binding lives in Raft (`/topics/{topic}/schema_config`) and can be changed
+//! A binding lives in Raft (`/schema_bindings/{namespace}/{topic}`) and can be changed
 //! through any broker. The broker that owns the topic must apply it live, through
 //! its metadata watch, without a restart.
 
