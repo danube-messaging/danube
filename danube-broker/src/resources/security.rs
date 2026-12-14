@@ -269,6 +269,15 @@ impl SecurityResources {
             }
         }
 
+        if scope == "schema_subject" && !resource_name.is_empty() {
+            if let Some(subject_bindings) = cache
+                .bindings
+                .get(&("schema_subject".to_string(), resource_name.to_string()))
+            {
+                all.extend(subject_bindings.iter().cloned());
+            }
+        }
+
         if scope == "topic" && !resource_name.is_empty() {
             if let Some(topic_bindings) = cache
                 .bindings

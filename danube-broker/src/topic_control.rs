@@ -4,7 +4,6 @@ use std::time::Duration;
 use anyhow::{anyhow, Result};
 use dashmap::DashMap;
 use metrics::gauge;
-use tonic::Status;
 use tracing::{debug, error, info, warn};
 
 use crate::broker_metrics::{TOPIC_ACTIVE_CONSUMERS, TOPIC_ACTIVE_PRODUCERS};
@@ -22,7 +21,6 @@ use crate::{
 };
 use danube_core::dispatch_strategy::ConfigDispatchStrategy;
 use danube_persistent_storage::StorageFactory;
-use danube_schema::ValidationPolicy;
 
 /// Manages topics and their associated producers and consumers.
 #[derive(Debug, Clone)]
@@ -187,7 +185,7 @@ impl TopicManager {
                 .get_dispatch_strategy(topic_name)
                 .await
                 .ok_or_else(|| anyhow!("topic exists locally but dispatch strategy is missing"))?;
-            let schema_subject = self.resources.topic.get_schema_subject(topic_name).await;
+            let schema_subject = self.schema_subject_of(topic_name).await;
             return Ok((dispatch_strategy, schema_subject));
         }
 
@@ -277,7 +275,7 @@ impl TopicManager {
             }
         }
 
-        // Load schema configuration if it exists
+        // Schema binding from Raft (the base topic's key for a partition).
         let schema_config = self
             .resources
             .topic
@@ -285,38 +283,8 @@ impl TopicManager {
             .await
             .ok()
             .flatten();
-
-        if let Some(config) = schema_config {
-            info!(
-                topic = %topic_name,
-                subject = %config.subject,
-                policy = ?config.validation_policy,
-                "loading persisted schema config for topic"
-            );
-
-            // Apply schema configuration to the topic
-            if let Err(e) = new_topic
-                .set_schema_ref(danube_core::proto::SchemaReference {
-                    subject: config.subject.clone(),
-                    version_ref: None,
-                })
-                .await
-            {
-                warn!(
-                    topic = %topic_name,
-                    subject = %config.subject,
-                    error = %e,
-                    "Failed to apply persisted schema subject to topic"
-                );
-            }
-
-            new_topic
-                .configure_schema_validation(
-                    config.validation_policy,
-                    config.enable_payload_validation,
-                )
-                .await;
-        }
+        new_topic.apply_schema_config(schema_config.as_ref());
+        let schema_subject = schema_config.map(|c| c.subject);
 
         // Wrap topic in Arc for concurrent access
         let new_topic_arc = Arc::new(new_topic);
@@ -327,29 +295,19 @@ impl TopicManager {
 
         gauge!(BROKER_TOPICS_OWNED.name).increment(1);
 
-        // Get schema subject from metadata if topic has one
-        let schema_subject = self.resources.topic.get_schema_subject(topic_name).await;
-
         Ok((dispatch_strategy, schema_subject))
     }
 
-    /// Get schema information for logging (from Raft state machine)
+    async fn schema_subject_of(&self, topic_name: &str) -> Option<String> {
+        let config = self.resources.topic.get_schema_config(topic_name).await;
+        config.ok().flatten().map(|c| c.subject)
+    }
+
+    /// `(subject, schema_id, schema_type)` of the topic's binding, for logging.
     pub(crate) async fn get_schema_info(&self, topic_name: &str) -> Option<(String, u64, String)> {
-        // Get schema subject from topic metadata
-        let schema_subject = self.resources.topic.get_schema_subject(topic_name).await?;
-
-        // Get schema details from registry
-        let schema_details = self
-            .resources
-            .schema
-            .get_schema_by_subject(&schema_subject)
-            .await?;
-
-        Some((
-            schema_subject,
-            schema_details.schema_id,
-            schema_details.schema_type,
-        ))
+        let subject = self.schema_subject_of(topic_name).await?;
+        let stored = self.resources.schema.get_subject(&subject).await.ok()??;
+        Some((subject, stored.meta.id, stored.meta.schema_type.to_string()))
     }
 
     /// Seal persistent storage after flushing hot state and draining background workers.
@@ -926,186 +884,6 @@ impl TopicManager {
         Err(anyhow!(
             "Unable to unsubscribe as the subscription {} has active consumers",
             subscription_name
-        ))
-    }
-
-    // ===== Schema Configuration Operations (Admin) =====
-
-    /// Configure schema settings for a topic (admin-only).
-    ///
-    /// This allows administrators to assign or change a topic's schema subject
-    /// and validation settings, overriding first producer's assignment.
-    pub(crate) async fn configure_topic_schema(
-        &self,
-        topic_name: &str,
-        schema_subject: String,
-        validation_policy: ValidationPolicy,
-        enable_payload_validation: bool,
-    ) -> Result<String, Status> {
-        info!(
-            topic = %topic_name,
-            subject = %schema_subject,
-            policy = ?validation_policy,
-            "configuring schema for topic"
-        );
-
-        // Get the topic from the registry
-        let topic = self.topic_registry.get_topic(topic_name).ok_or_else(|| {
-            Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
-        })?;
-
-        // Set schema subject for the topic
-        topic
-            .set_schema_ref(danube_core::proto::SchemaReference {
-                subject: schema_subject.clone(),
-                version_ref: None,
-            })
-            .await
-            .map_err(|e| {
-                Status::internal(format!(
-                    "Failed to set schema subject '{}': {}",
-                    schema_subject, e
-                ))
-            })?;
-
-        // Configure validation settings
-        topic
-            .configure_schema_validation(validation_policy, enable_payload_validation)
-            .await;
-
-        // Persist configuration to store
-        let config = crate::resources::TopicSchemaConfig {
-            subject: schema_subject.clone(),
-            validation_policy,
-            enable_payload_validation,
-        };
-        self.resources
-            .topic
-            .store_schema_config(topic_name, &config)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to persist schema config: {}", e)))?;
-
-        info!(
-            topic = %topic_name,
-            subject = %schema_subject,
-            "successfully configured topic with schema (persisted to ETCD)"
-        );
-
-        Ok(format!(
-            "Topic '{}' configured with schema '{}', validation policy '{:?}', payload validation {}",
-            topic_name,
-            schema_subject,
-            validation_policy,
-            if enable_payload_validation { "enabled" } else { "disabled" }
-        ))
-    }
-
-    /// Update validation policy for a topic (admin-only).
-    ///
-    /// This allows administrators to adjust validation strictness without
-    /// changing the schema subject.
-    pub(crate) async fn update_topic_validation_policy(
-        &self,
-        topic_name: &str,
-        validation_policy: ValidationPolicy,
-        enable_payload_validation: bool,
-    ) -> Result<String, Status> {
-        info!(
-            topic = %topic_name,
-            policy = ?validation_policy,
-            "updating validation policy for topic"
-        );
-
-        // Get the topic from the registry
-        let topic = self.topic_registry.get_topic(topic_name).ok_or_else(|| {
-            Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
-        })?;
-
-        // Update validation settings
-        topic
-            .configure_schema_validation(validation_policy, enable_payload_validation)
-            .await;
-
-        // Get current schema subject (required for ETCD storage)
-        let schema_subject = topic.get_schema_subject().await.ok_or_else(|| {
-            Status::failed_precondition(format!(
-                "Topic '{}' has no schema subject configured. Use ConfigureTopicSchema first.",
-                topic_name
-            ))
-        })?;
-
-        // Persist updated configuration to store
-        let config = crate::resources::TopicSchemaConfig {
-            subject: schema_subject,
-            validation_policy,
-            enable_payload_validation,
-        };
-        self.resources
-            .topic
-            .store_schema_config(topic_name, &config)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to persist validation policy: {}", e)))?;
-
-        info!(
-            topic = %topic_name,
-            "successfully updated validation policy (persisted to ETCD)"
-        );
-
-        Ok(format!(
-            "Validation policy updated to '{:?}', payload validation {}",
-            validation_policy,
-            if enable_payload_validation {
-                "enabled"
-            } else {
-                "disabled"
-            }
-        ))
-    }
-
-    /// Get current schema configuration for a topic.
-    ///
-    /// Returns the schema subject, validation policy, payload validation setting,
-    /// and subject's schema_id (base ID for the subject, not version-specific).
-    /// Note: Topics can have messages with multiple schema versions from the same subject.
-    pub(crate) async fn get_topic_schema_config(
-        &self,
-        topic_name: &str,
-    ) -> Result<(String, ValidationPolicy, bool, u64), Status> {
-        info!(topic = %topic_name, "getting schema config for topic");
-
-        // Get the topic from registry
-        let topic = self.topic_registry.get_topic(topic_name).ok_or_else(|| {
-            Status::not_found(format!("Topic '{}' not found on this broker", topic_name))
-        })?;
-
-        // Get schema subject
-        let schema_subject = topic
-            .get_schema_subject()
-            .await
-            .unwrap_or_else(|| String::from(""));
-
-        // Get validation policy
-        let validation_policy = topic.get_validation_policy().await;
-
-        // Get payload validation setting
-        let enable_payload_validation = topic.get_payload_validation_enabled().await;
-
-        // Get subject's schema_id (base ID for the subject, not version-specific)
-        let schema_id = topic.get_subject_schema_id().await.unwrap_or(0);
-
-        info!(
-            topic = %topic_name,
-            subject = %schema_subject,
-            policy = ?validation_policy,
-            subject_schema_id = %schema_id,
-            "topic schema config"
-        );
-
-        Ok((
-            schema_subject,
-            validation_policy,
-            enable_payload_validation,
-            schema_id,
         ))
     }
 }

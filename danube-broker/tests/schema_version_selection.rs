@@ -7,7 +7,7 @@
 //! - Multiple producers with different versions
 
 use anyhow::Result;
-use danube_client::{SchemaType, SubType};
+use danube_client::{CompatibilityMode, SchemaType, SubType};
 use serde_json::json;
 use tokio::time::{sleep, timeout, Duration};
 
@@ -376,7 +376,8 @@ async fn producer_minimum_version_at_boundary() -> Result<()> {
 
     let subject = "boundary-test";
 
-    // Register V1, V2, V3
+    // Register V1, V2, V3. Each `const` change breaks compatibility, so the
+    // subject's mode is `none` after V1.
     for i in 1..=3 {
         let schema = format!(
             r#"{{"type": "object", "properties": {{"v": {{"type": "integer", "const": {}}}}}}}"#,
@@ -388,6 +389,11 @@ async fn producer_minimum_version_at_boundary() -> Result<()> {
             .with_schema_data(schema.as_bytes())
             .execute()
             .await?;
+        if i == 1 {
+            schema_client
+                .set_compatibility_mode(subject, CompatibilityMode::None)
+                .await?;
+        }
     }
 
     // Require minimum V3 (which is also latest)

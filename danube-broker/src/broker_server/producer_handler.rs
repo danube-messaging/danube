@@ -200,14 +200,26 @@ impl ProducerService for DanubeServerImpl {
             .publish_message_async(topic_name.clone(), stream_message)
             .await
             .map_err(|err| {
+                // A schema rejection is the client's data, not its permissions.
+                let (status, code) = if err
+                    .downcast_ref::<danube_schema::SchemaValidationError>()
+                    .is_some()
+                {
+                    (Status::invalid_argument(err.to_string()), "InvalidArgument")
+                } else {
+                    (
+                        Status::permission_denied(format!("Unable to publish the message: {}", err)),
+                        "PermissionDenied",
+                    )
+                };
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"producer", "method"=>"send_message", "result"=>"error").increment(1);
                 counter!(
                     PRODUCER_SEND_TOTAL.name,
                     "topic"=> topic_name.clone(),
                     "result"=> "error",
-                    "error_code"=> "PermissionDenied"
+                    "error_code"=> code
                 ).increment(1);
-                Status::permission_denied(format!("Unable to publish the message: {}", err))
+                status
             })?;
 
         // Measure the elapsed time in milliseconds

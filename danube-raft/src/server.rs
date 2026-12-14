@@ -132,6 +132,7 @@ impl RaftTransport for RaftTransportHandler {
         Ok(Response::new(ClientWriteReply {
             data,
             error: String::new(),
+            log_index: resp.log_id.index,
         }))
     }
 }

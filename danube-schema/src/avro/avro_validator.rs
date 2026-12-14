@@ -1,73 +1,108 @@
 use crate::validator::PayloadValidator;
 use anyhow::{anyhow, Result};
+use std::io::Cursor;
 
-/// Avro validator (validates against Avro schema)
+/// Validates raw Avro datum bytes (`to_avro_datum`) against a schema.
+///
+/// Danube carries `(schema_id, schema_version)` in the message metadata, so payloads
+/// never embed the schema: no Object Container File header, no magic byte.
 #[derive(Debug)]
 pub struct AvroValidator {
     schema: apache_avro::Schema,
-    #[allow(dead_code)]
-    raw_schema: String,
 }
 
 impl AvroValidator {
-    pub fn new(raw_schema: String) -> Result<Self> {
-        let schema = apache_avro::Schema::parse_str(&raw_schema)
-            .map_err(|e| anyhow!("Failed to parse Avro schema: {}", e))?;
-
-        Ok(Self { schema, raw_schema })
-    }
-
-    #[allow(dead_code)]
-    pub fn schema(&self) -> &apache_avro::Schema {
-        &self.schema
+    pub fn new(raw_schema: &str) -> Result<Self> {
+        let schema = apache_avro::Schema::parse_str(raw_schema)
+            .map_err(|e| anyhow!("failed to parse Avro schema: {}", e))?;
+        Ok(Self { schema })
     }
 }
 
 impl PayloadValidator for AvroValidator {
     fn validate(&self, data: &[u8]) -> Result<()> {
-        // Try to decode the data using the Avro schema
-        let reader = apache_avro::Reader::with_schema(&self.schema, data)
-            .map_err(|e| anyhow!("Avro validation failed: {}", e))?;
-
-        // Attempt to read at least one value to ensure it's valid
-        for value in reader {
-            match value {
-                Ok(_) => return Ok(()),
-                Err(e) => return Err(anyhow!("Avro validation failed: {}", e)),
-            }
+        let mut cursor = Cursor::new(data);
+        apache_avro::from_avro_datum(&self.schema, &mut cursor, None)
+            .map_err(|e| anyhow!("invalid Avro datum: {}", e))?;
+        let read = cursor.position() as usize;
+        if read != data.len() {
+            return Err(anyhow!(
+                "invalid Avro datum: {} trailing bytes after the record",
+                data.len() - read
+            ));
         }
-
-        Err(anyhow!("Avro validation failed: no data found"))
+        Ok(())
     }
 
     fn schema_type(&self) -> &str {
         "avro"
-    }
-
-    fn description(&self) -> String {
-        format!(
-            "Avro validator: {}",
-            self.raw_schema.chars().take(100).collect::<String>()
-        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apache_avro::types::{Record, Value};
+
+    const USER: &str = r#"{
+        "type": "record", "name": "User",
+        "fields": [ {"name": "name", "type": "string"}, {"name": "age", "type": "int"} ]
+    }"#;
+
+    fn encode(name: &str, age: i32) -> Vec<u8> {
+        let schema = apache_avro::Schema::parse_str(USER).unwrap();
+        let mut record = Record::new(&schema).unwrap();
+        record.put("name", name);
+        record.put("age", age);
+        apache_avro::to_avro_datum(&schema, record).unwrap()
+    }
 
     #[test]
-    fn test_avro_validator_with_record() {
-        let schema = r#"{
-            "type": "record",
-            "name": "User",
-            "fields": [
-                {"name": "name", "type": "string"},
-                {"name": "age", "type": "int"}
-            ]
-        }"#;
+    fn accepts_a_valid_datum() {
+        let v = AvroValidator::new(USER).unwrap();
+        v.validate(&encode("ana", 31)).unwrap();
+    }
 
-        let validator = AvroValidator::new(schema.to_string()).unwrap();
-        assert_eq!(validator.schema_type(), "avro");
+    #[test]
+    fn rejects_truncated_payload() {
+        let v = AvroValidator::new(USER).unwrap();
+        let bytes = encode("ana", 31);
+        assert!(v.validate(&bytes[..bytes.len() - 1]).is_err());
+        assert!(v.validate(&[]).is_err());
+    }
+
+    #[test]
+    fn rejects_trailing_bytes() {
+        let v = AvroValidator::new(USER).unwrap();
+        let mut bytes = encode("ana", 31);
+        bytes.extend_from_slice(&[1, 2, 3]);
+        let err = v.validate(&bytes).unwrap_err().to_string();
+        assert!(err.contains("trailing"), "{}", err);
+    }
+
+    #[test]
+    fn rejects_datum_of_another_shape() {
+        let v = AvroValidator::new(USER).unwrap();
+        // A lone boolean `true` is one byte (1): decoding a string length from it
+        // reads past the end.
+        let other = apache_avro::Schema::parse_str(r#""boolean""#).unwrap();
+        let bytes = apache_avro::to_avro_datum(&other, Value::Boolean(true)).unwrap();
+        assert!(v.validate(&bytes).is_err());
+    }
+
+    #[test]
+    fn rejects_object_container_file() {
+        let v = AvroValidator::new(USER).unwrap();
+        let schema = apache_avro::Schema::parse_str(USER).unwrap();
+        let mut writer = apache_avro::Writer::new(&schema, Vec::new());
+        let mut record = Record::new(&schema).unwrap();
+        record.put("name", "ana");
+        record.put("age", 31);
+        writer.append(record).unwrap();
+        let ocf = writer.into_inner().unwrap();
+        assert!(
+            v.validate(&ocf).is_err(),
+            "OCF framing is not the wire format"
+        );
     }
 }

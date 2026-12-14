@@ -1,8 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use danube_client::{InitialPosition, SchemaInfo, SubType};
+use danube_client::{InitialPosition, SchemaRegistryClient, SubType};
 use danube_core::message::StreamMessage;
-use serde_json::{from_slice, json, Value};
+use danube_schema::metadata::SchemaDefinition;
+use danube_schema::{PayloadValidator, ValidatorFactory};
+use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::str::from_utf8;
 
@@ -13,7 +15,8 @@ use super::ClientArgs;
     about = "Subscribe and stream messages from a topic",
     long_about = "Subscribe to a topic and print messages as they arrive.\n\n\
 Runs until interrupted (Ctrl-C) unless --limit is set. Messages with a registered \
-schema are decoded and validated before printing.\n\n\
+schema are decoded (Avro to JSON) and validated against the exact version they \
+were written with; a failed check prints a warning and the message is still shown.\n\n\
 A new subscription starts at the end of the topic. Use --initial-position earliest \
 to read what the topic already holds; an existing subscription keeps its position.",
     after_help = "Examples:
@@ -157,8 +160,7 @@ pub async fn handle(consume: Consume) -> Result<()> {
         .await
         .context("Failed to start receiving messages")?;
 
-    let mut schema_cache: HashMap<u64, (SchemaInfo, Option<jsonschema::Validator>)> =
-        HashMap::new();
+    let mut schemas = SchemaCache::default();
     let mut received_count: u64 = 0;
 
     // Stop on Ctrl-C or SIGTERM too, so the consumer is closed on the broker: a
@@ -174,33 +176,8 @@ pub async fn handle(consume: Consume) -> Result<()> {
             },
             _ = &mut shutdown => break,
         };
-        if let Some(schema_id) = stream_message.schema_id {
-            if !schema_cache.contains_key(&schema_id) {
-                let schema_info = schema_client
-                    .get_schema_by_id(schema_id)
-                    .await
-                    .context("Failed to fetch schema from registry")?;
-                let validator = if schema_info.schema_type == "json_schema" {
-                    schema_info
-                        .schema_definition_as_string()
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                        .and_then(|v| jsonschema::validator_for(&v).ok())
-                } else {
-                    None
-                };
-                schema_cache.insert(schema_id, (schema_info, validator));
-            }
-        }
-
-        let schema_entry = stream_message
-            .schema_id
-            .and_then(|id| schema_cache.get(&id));
-        render_message(
-            &stream_message,
-            schema_entry.map(|(info, _)| info),
-            schema_entry.and_then(|(_, v)| v.as_ref()),
-            consume.output,
-        )?;
+        let schema = schemas.get(&schema_client, &stream_message).await?;
+        render_message(&stream_message, schema, consume.output)?;
 
         if let Err(e) = consumer.ack(&stream_message).await {
             eprintln!("Failed to acknowledge message: {:?}", e);
@@ -239,30 +216,70 @@ async fn shutdown_signal() {
     }
 }
 
+/// A registered schema version, parsed once.
+struct CachedSchema {
+    subject: String,
+    definition: SchemaDefinition,
+    validator: Box<dyn PayloadValidator>,
+}
+
+/// Schemas keyed by `(schema_id, version)`: one id covers every version of a subject.
+#[derive(Default)]
+struct SchemaCache {
+    entries: HashMap<(u64, u32), CachedSchema>,
+}
+
+impl SchemaCache {
+    async fn get(
+        &mut self,
+        client: &SchemaRegistryClient,
+        msg: &StreamMessage,
+    ) -> Result<Option<&CachedSchema>> {
+        let (Some(id), Some(version)) = (msg.schema_id, msg.schema_version) else {
+            return Ok(None);
+        };
+        if !self.entries.contains_key(&(id, version)) {
+            let info = client
+                .get_schema_version(id, Some(version))
+                .await
+                .with_context(|| format!("failed to fetch schema id {} version {}", id, version))?;
+            let definition =
+                danube_schema::parse_schema(&info.schema_type, &info.schema_definition)
+                    .map_err(|e| anyhow::anyhow!("registry returned an unusable schema: {}", e))?;
+            let validator = ValidatorFactory::create(&definition)?;
+            self.entries.insert(
+                (id, version),
+                CachedSchema {
+                    subject: info.subject,
+                    definition,
+                    validator,
+                },
+            );
+        }
+        Ok(self.entries.get(&(id, version)))
+    }
+}
+
 fn render_message(
     msg: &StreamMessage,
-    schema_info: Option<&SchemaInfo>,
-    validator: Option<&jsonschema::Validator>,
+    schema: Option<&CachedSchema>,
     output: ConsumeOutput,
 ) -> Result<()> {
-    let payload_str = match schema_info {
-        Some(info) if info.schema_type == "json_schema" || info.schema_type == "avro" => {
-            if let Ok(json_val) = from_slice::<Value>(&msg.payload) {
-                if let Some(val) = validator {
-                    if !val.is_valid(&json_val) {
-                        eprintln!("Schema validation warning for message {}", msg.msg_id);
-                    }
-                }
-                if output == ConsumeOutput::Jsonl {
-                    serde_json::to_string(&json_val).unwrap_or_default()
-                } else {
-                    serde_json::to_string_pretty(&json_val).unwrap_or_default()
-                }
-            } else {
-                String::from_utf8_lossy(&msg.payload).into_owned()
-            }
+    if let Some(schema) = schema {
+        if let Err(e) = schema.validator.validate(&msg.payload) {
+            eprintln!(
+                "Schema validation warning for message {} ({}): {}",
+                msg.msg_id, schema.subject, e
+            );
         }
-        _ => match from_utf8(&msg.payload) {
+    }
+    let decoded =
+        schema.and_then(|s| danube_schema::decode_to_json(&s.definition, &msg.payload).ok());
+    let payload_str = match decoded {
+        Some(Value::String(text)) => text,
+        Some(value) if output == ConsumeOutput::Jsonl => serde_json::to_string(&value)?,
+        Some(value) => serde_json::to_string_pretty(&value)?,
+        None => match from_utf8(&msg.payload) {
             Ok(text) => text.to_string(),
             Err(_) => format!("[Binary {} bytes]", msg.payload.len()),
         },
@@ -279,6 +296,9 @@ fn render_message(
                 "routing_key": msg.routing_key,
                 "delivery_count": msg.delivery_count,
                 "attributes": msg.attributes,
+                "schema_subject": schema.map(|s| s.subject.as_str()),
+                "schema_id": msg.schema_id,
+                "schema_version": msg.schema_version,
                 "payload": payload_str,
             });
             println!("{}", line);

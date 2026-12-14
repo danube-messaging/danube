@@ -105,7 +105,6 @@ pub enum SchemaTypeArg {
     Number,
     JsonSchema,
     Avro,
-    Protobuf,
 }
 
 impl From<SchemaTypeArg> for SchemaType {
@@ -116,7 +115,6 @@ impl From<SchemaTypeArg> for SchemaType {
             SchemaTypeArg::Number => SchemaType::Number,
             SchemaTypeArg::JsonSchema => SchemaType::JsonSchema,
             SchemaTypeArg::Avro => SchemaType::Avro,
-            SchemaTypeArg::Protobuf => SchemaType::Protobuf,
         }
     }
 }

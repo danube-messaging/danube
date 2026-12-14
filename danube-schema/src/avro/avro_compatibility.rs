@@ -1,9 +1,15 @@
 use crate::metadata::{AvroSchema, CompatibilityResult};
 use crate::types::CompatibilityMode;
 use anyhow::{anyhow, Result};
+use apache_avro::schema_compatibility::SchemaCompatibility;
+use apache_avro::Schema;
 
-/// Avro-specific compatibility checker
-#[derive(Debug)]
+/// Avro compatibility, delegated to the Avro resolution rules of `apache_avro`.
+///
+/// - Backward: the new schema can read data written with the old one.
+/// - Forward: the old schema can read data written with the new one.
+/// - Full: both.
+#[derive(Debug, Default)]
 pub struct AvroCompatibilityChecker;
 
 impl AvroCompatibilityChecker {
@@ -11,183 +17,110 @@ impl AvroCompatibilityChecker {
         Self
     }
 
-    /// Check Avro schema compatibility
     pub fn check(
         &self,
         old: &AvroSchema,
         new: &AvroSchema,
         mode: CompatibilityMode,
     ) -> Result<CompatibilityResult> {
-        let old_schema = apache_avro::Schema::parse_str(&old.raw_schema)
-            .map_err(|e| anyhow!("Failed to parse old Avro schema: {}", e))?;
+        let old = Schema::parse_str(&old.raw_schema)
+            .map_err(|e| anyhow!("stored Avro schema does not parse: {}", e))?;
+        let new = Schema::parse_str(&new.raw_schema)
+            .map_err(|e| anyhow!("new Avro schema does not parse: {}", e))?;
 
-        let new_schema = apache_avro::Schema::parse_str(&new.raw_schema)
-            .map_err(|e| anyhow!("Failed to parse new Avro schema: {}", e))?;
-
-        match mode {
-            CompatibilityMode::None => Ok(CompatibilityResult::compatible()),
-
-            CompatibilityMode::Backward => self.check_backward(&old_schema, &new_schema),
-
-            CompatibilityMode::Forward => self.check_forward(&old_schema, &new_schema),
-
-            CompatibilityMode::Full => {
-                let backward = self.check_backward(&old_schema, &new_schema)?;
-                if !backward.is_compatible {
-                    return Ok(backward);
-                }
-                self.check_forward(&old_schema, &new_schema)
+        let mut errors = Vec::new();
+        if matches!(mode, CompatibilityMode::Backward | CompatibilityMode::Full) {
+            if let Err(e) = SchemaCompatibility::can_read(&old, &new) {
+                errors.push(format!(
+                    "backward incompatible: the new schema cannot read data written with the old one: {}",
+                    e
+                ));
             }
         }
-    }
-
-    fn check_backward(
-        &self,
-        writer_schema: &apache_avro::Schema,
-        reader_schema: &apache_avro::Schema,
-    ) -> Result<CompatibilityResult> {
-        match Self::check_schema_compatibility(reader_schema, writer_schema) {
-            Ok(true) => Ok(CompatibilityResult::compatible()),
-            Ok(false) => Ok(CompatibilityResult::incompatible(vec![
-                "Reader schema cannot read data written with writer schema".to_string(),
-            ])),
-            Err(e) => Ok(CompatibilityResult::incompatible(vec![format!(
-                "Backward incompatible: {}",
-                e
-            )])),
-        }
-    }
-
-    fn check_forward(
-        &self,
-        reader_schema: &apache_avro::Schema,
-        writer_schema: &apache_avro::Schema,
-    ) -> Result<CompatibilityResult> {
-        match Self::check_schema_compatibility(reader_schema, writer_schema) {
-            Ok(true) => Ok(CompatibilityResult::compatible()),
-            Ok(false) => Ok(CompatibilityResult::incompatible(vec![
-                "Old schema cannot read data written with new schema".to_string(),
-            ])),
-            Err(e) => Ok(CompatibilityResult::incompatible(vec![format!(
-                "Forward incompatible: {}",
-                e
-            )])),
-        }
-    }
-
-    fn check_schema_compatibility(
-        reader_schema: &apache_avro::Schema,
-        writer_schema: &apache_avro::Schema,
-    ) -> Result<bool> {
-        use apache_avro::Schema;
-
-        match (reader_schema, writer_schema) {
-            (r, w) if r == w => Ok(true),
-            (Schema::Union(_), _) => Ok(true),
-            (_, Schema::Union(_)) => Ok(true),
-            (Schema::Long, Schema::Int) => Ok(true),
-            (Schema::Double, Schema::Float) => Ok(true),
-            (Schema::Double, Schema::Long) => Ok(true),
-            (Schema::Double, Schema::Int) => Ok(true),
-            (Schema::String, Schema::Bytes) => Ok(true),
-            (Schema::Bytes, Schema::String) => Ok(true),
-            (Schema::Record(r_rec), Schema::Record(w_rec)) => {
-                if r_rec.name != w_rec.name {
-                    return Ok(false);
-                }
-                for reader_field in &r_rec.fields {
-                    let field_exists_in_writer =
-                        w_rec.fields.iter().any(|wf| wf.name == reader_field.name);
-                    if !field_exists_in_writer {
-                        let has_default = match &reader_field.schema {
-                            Schema::Union(union_schema) => union_schema
-                                .variants()
-                                .iter()
-                                .any(|s| matches!(s, Schema::Null)),
-                            _ => reader_field.default.is_some(),
-                        };
-                        if !has_default {
-                            return Ok(false);
-                        }
-                    }
-                }
-                Ok(true)
+        if matches!(mode, CompatibilityMode::Forward | CompatibilityMode::Full) {
+            if let Err(e) = SchemaCompatibility::can_read(&new, &old) {
+                errors.push(format!(
+                    "forward incompatible: the old schema cannot read data written with the new one: {}",
+                    e
+                ));
             }
-            (Schema::Array(r_arr), Schema::Array(w_arr)) => {
-                Self::check_schema_compatibility(&r_arr.items, &w_arr.items)
-            }
-            (Schema::Map(r_map), Schema::Map(w_map)) => {
-                Self::check_schema_compatibility(&r_map.types, &w_map.types)
-            }
-            _ => Ok(false),
         }
-    }
-}
-
-impl Default for AvroCompatibilityChecker {
-    fn default() -> Self {
-        Self::new()
+        Ok(if errors.is_empty() {
+            CompatibilityResult::compatible()
+        } else {
+            CompatibilityResult::incompatible(errors)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metadata::AvroSchema;
 
-    fn create_avro_schema(fields: &str) -> AvroSchema {
-        let raw = format!(r#"{{"type":"record","name":"Test","fields":[{}]}}"#, fields);
-        AvroSchema::new(raw, "fingerprint".to_string())
+    fn avro(text: &str) -> AvroSchema {
+        AvroSchema::new(text.to_string(), "fp".to_string())
+    }
+
+    fn check(old: &str, new: &str, mode: CompatibilityMode) -> CompatibilityResult {
+        AvroCompatibilityChecker::new()
+            .check(&avro(old), &avro(new), mode)
+            .unwrap()
+    }
+
+    const V1: &str = r#"{"type":"record","name":"User","fields":[
+        {"name":"name","type":"string"},{"name":"age","type":"int"}]}"#;
+
+    #[test]
+    fn adding_field_with_default_is_fully_compatible() {
+        let v2 = r#"{"type":"record","name":"User","fields":[
+            {"name":"name","type":"string"},{"name":"age","type":"int"},
+            {"name":"email","type":"string","default":""}]}"#;
+        assert!(check(V1, v2, CompatibilityMode::Full).is_compatible);
     }
 
     #[test]
-    fn test_avro_backward_compatible_adding_optional_field() {
-        let checker = AvroCompatibilityChecker::new();
-        let old_schema = create_avro_schema(r#"{"name":"name","type":"string"}"#);
-        let new_schema = create_avro_schema(
-            r#"{"name":"name","type":"string"},{"name":"age","type":["null","int"],"default":null}"#,
-        );
-        let result = checker
-            .check(&old_schema, &new_schema, CompatibilityMode::Backward)
-            .unwrap();
-        assert!(result.is_compatible);
+    fn adding_field_without_default_breaks_backward() {
+        let v2 = r#"{"type":"record","name":"User","fields":[
+            {"name":"name","type":"string"},{"name":"age","type":"int"},
+            {"name":"email","type":"string"}]}"#;
+        assert!(!check(V1, v2, CompatibilityMode::Backward).is_compatible);
+        assert!(check(V1, v2, CompatibilityMode::Forward).is_compatible);
     }
 
     #[test]
-    fn test_avro_backward_incompatible_removing_field() {
-        let checker = AvroCompatibilityChecker::new();
-        let old_schema =
-            create_avro_schema(r#"{"name":"name","type":"string"},{"name":"age","type":"int"}"#);
-        let new_schema = create_avro_schema(r#"{"name":"name","type":"string"}"#);
-        let result = checker
-            .check(&old_schema, &new_schema, CompatibilityMode::Backward)
-            .unwrap();
-        assert!(result.is_compatible);
+    fn changing_field_type_int_to_string_is_rejected() {
+        let v2 = r#"{"type":"record","name":"User","fields":[
+            {"name":"name","type":"string"},{"name":"age","type":"string"}]}"#;
+        for mode in [
+            CompatibilityMode::Backward,
+            CompatibilityMode::Forward,
+            CompatibilityMode::Full,
+        ] {
+            assert!(!check(V1, v2, mode).is_compatible, "{:?}", mode);
+        }
     }
 
     #[test]
-    fn test_avro_forward_compatible_adding_field_with_default() {
-        let checker = AvroCompatibilityChecker::new();
-        let old_schema = create_avro_schema(r#"{"name":"name","type":"string"}"#);
-        let new_schema = create_avro_schema(
-            r#"{"name":"name","type":"string"},{"name":"age","type":"int","default":0}"#,
-        );
-        let result = checker
-            .check(&old_schema, &new_schema, CompatibilityMode::Forward)
-            .unwrap();
-        assert!(result.is_compatible);
+    fn int_to_long_promotion_is_backward_only() {
+        let v2 = r#"{"type":"record","name":"User","fields":[
+            {"name":"name","type":"string"},{"name":"age","type":"long"}]}"#;
+        assert!(check(V1, v2, CompatibilityMode::Backward).is_compatible);
+        assert!(!check(V1, v2, CompatibilityMode::Forward).is_compatible);
     }
 
     #[test]
-    fn test_avro_full_compatibility_requires_both_directions() {
-        let checker = AvroCompatibilityChecker::new();
-        let old_schema = create_avro_schema(r#"{"name":"name","type":"string"}"#);
-        let new_schema = create_avro_schema(
-            r#"{"name":"name","type":"string"},{"name":"email","type":["null","string"],"default":null}"#,
-        );
-        let result = checker
-            .check(&old_schema, &new_schema, CompatibilityMode::Full)
-            .unwrap();
-        assert!(result.is_compatible);
+    fn narrowing_a_union_breaks_backward() {
+        let old = r#"{"type":"record","name":"R","fields":[{"name":"x","type":["null","string","int"]}]}"#;
+        let new =
+            r#"{"type":"record","name":"R","fields":[{"name":"x","type":["null","string"]}]}"#;
+        assert!(!check(old, new, CompatibilityMode::Backward).is_compatible);
+        assert!(check(old, new, CompatibilityMode::Forward).is_compatible);
+    }
+
+    #[test]
+    fn removing_field_without_default_breaks_forward() {
+        let v2 = r#"{"type":"record","name":"User","fields":[{"name":"name","type":"string"}]}"#;
+        assert!(check(V1, v2, CompatibilityMode::Backward).is_compatible);
+        assert!(!check(V1, v2, CompatibilityMode::Forward).is_compatible);
     }
 }

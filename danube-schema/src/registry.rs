@@ -1,303 +1,526 @@
+//! The schema registry: registration, lookup, compatibility and deletion.
+//!
+//! Every write is one metadata-store transaction conditioned on the subject metadata
+//! read just before. If a concurrent writer got there first, the write is retried on
+//! fresh state, so concurrent registrations dedupe or get distinct versions, and a
+//! version body can never be overwritten.
+
 use crate::avro::AvroHandler;
 use crate::compatibility::CompatibilityChecker;
+use crate::error::{SchemaError, SchemaResult};
 use crate::json::JsonHandler;
-use crate::metadata::{CompatibilityResult, SchemaDefinition, SchemaMetadata, SchemaVersion};
-use crate::protobuf::ProtobufHandler;
-use crate::resources::SchemaResources;
+use crate::metadata::{CompatibilityResult, SchemaDefinition, SchemaVersion, SubjectMetadata};
+use crate::resources::{metadata_path, ops, version_path, SchemaResources, StoredSubject};
 use crate::types::{CompatibilityMode, SchemaType};
-use anyhow::{anyhow, Result};
-use std::sync::Arc;
-use tokio::time::{sleep, Duration, Instant};
+use danube_core::metadata::TxnCondition;
 use tracing::info;
 
+/// Largest accepted schema definition. Schemas live in Raft (ADR 0001, 0011).
+pub const MAX_SCHEMA_BYTES: usize = 256 * 1024;
+/// Longest accepted subject name.
+pub const MAX_SUBJECT_LEN: usize = 255;
+/// Attempts before a write gives up under contention.
+const MAX_ATTEMPTS: usize = 10;
+
+/// Outcome of [`SchemaRegistry::register_schema`].
+#[derive(Debug, Clone)]
+pub struct RegisterOutcome {
+    pub schema_id: u64,
+    pub version: u32,
+    /// `false` when an identical active version already existed.
+    pub is_new_version: bool,
+    pub fingerprint: String,
+}
+
+/// A subject together with one of its versions.
+#[derive(Debug, Clone)]
+pub struct ResolvedSchema {
+    pub subject: SubjectMetadata,
+    pub version: SchemaVersion,
+}
+
+/// Outcome of a delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteOutcome {
+    /// The subject itself is gone (its last version was permanently deleted).
+    pub subject_removed: bool,
+}
+
 /// Core schema registry managing all schemas in the cluster
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SchemaRegistry {
-    /// Storage backend using Resources pattern
-    storage: Arc<SchemaResources>,
-    /// Compatibility checker
-    compatibility_checker: Arc<CompatibilityChecker>,
+    storage: SchemaResources,
+    compatibility: CompatibilityChecker,
 }
 
 impl SchemaRegistry {
-    const LOCAL_METADATA_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
-    const LOCAL_METADATA_SYNC_POLL_INTERVAL: Duration = Duration::from_millis(20);
-
-    pub fn new(storage: Arc<SchemaResources>) -> Self {
+    pub fn new(storage: SchemaResources) -> Self {
         Self {
             storage,
-            compatibility_checker: Arc::new(CompatibilityChecker::new()),
+            compatibility: CompatibilityChecker::new(),
         }
     }
 
-    async fn generate_schema_id(&self) -> Result<u64> {
-        let id = self.storage.allocate_next_schema_id().await?;
-        info!(schema_id = %id, "generated new schema_id for new subject");
-        Ok(id)
+    pub fn resources(&self) -> &SchemaResources {
+        &self.storage
     }
 
-    async fn wait_for_local_metadata_version(
-        &self,
-        subject: &str,
-        expected_version: u32,
-    ) -> Result<SchemaMetadata> {
-        let deadline = Instant::now() + Self::LOCAL_METADATA_SYNC_TIMEOUT;
-        loop {
-            if let Ok(metadata) = self.storage.get_metadata(subject).await {
-                if metadata.latest_version >= expected_version {
-                    return Ok(metadata);
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(anyhow!(
-                    "Timed out waiting for local schema metadata for subject '{}' to reach version {}",
-                    subject,
-                    expected_version
-                ));
-            }
-            sleep(Self::LOCAL_METADATA_SYNC_POLL_INTERVAL).await;
-        }
-    }
-
-    async fn wait_for_local_metadata_compatibility_mode(
-        &self,
-        subject: &str,
-        expected_mode: CompatibilityMode,
-    ) -> Result<SchemaMetadata> {
-        let deadline = Instant::now() + Self::LOCAL_METADATA_SYNC_TIMEOUT;
-        loop {
-            if let Ok(metadata) = self.storage.get_metadata(subject).await {
-                if metadata.compatibility_mode == expected_mode {
-                    return Ok(metadata);
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(anyhow!(
-                    "Timed out waiting for local schema metadata for subject '{}' to reach compatibility mode {:?}",
-                    subject,
-                    expected_mode
-                ));
-            }
-            sleep(Self::LOCAL_METADATA_SYNC_POLL_INTERVAL).await;
-        }
-    }
-
-    /// Register a new schema or return existing schema ID if identical schema exists
+    /// Register a schema under `subject`, or return the existing active version with
+    /// the same fingerprint.
+    ///
+    /// - A new subject gets a fresh `schema_id` and version 1.
+    /// - A subject whose versions are all soft-deleted keeps its `schema_id`, continues
+    ///   at `max_version + 1` and skips the compatibility check (nothing active to break).
     pub async fn register_schema(
         &self,
         subject: &str,
         schema_type: &str,
-        schema_def_bytes: &[u8],
+        definition: &[u8],
         description: String,
         created_by: String,
         tags: Vec<String>,
-    ) -> Result<(u64, u32, bool, SchemaMetadata)> {
-        let schema_def = self.parse_schema(schema_type, schema_def_bytes)?;
-        let fingerprint = Self::get_fingerprint(&schema_def);
-        let subject_exists = self.storage.subject_exists(subject).await?;
+    ) -> SchemaResult<RegisterOutcome> {
+        validate_subject(subject)?;
+        let schema_def = parse_schema(schema_type, definition)?;
+        let fingerprint = schema_def.fingerprint();
+        let mut allocated_id = None;
 
-        if subject_exists {
-            let mut metadata = self.storage.get_metadata(subject).await?;
-            for version in &metadata.versions {
-                if version.fingerprint == fingerprint {
-                    return Ok((metadata.id, version.version, false, metadata.clone()));
+        for _ in 0..MAX_ATTEMPTS {
+            let committed = match self.storage.get_subject(subject).await? {
+                None => {
+                    let id = match allocated_id {
+                        Some(id) => id,
+                        None => *allocated_id.insert(self.storage.allocate_schema_id().await?),
+                    };
+                    let first = SchemaVersion::new(
+                        1,
+                        schema_def.clone(),
+                        created_by.clone(),
+                        description.clone(),
+                        tags.clone(),
+                    );
+                    let meta = SubjectMetadata::new(id, subject.to_string(), &first);
+                    let conditions = vec![
+                        TxnCondition::absent(metadata_path(subject)),
+                        TxnCondition::absent(version_path(subject, 1)),
+                    ];
+                    let writes = vec![
+                        ops::put_metadata(&meta)?,
+                        ops::put_version(subject, &first)?,
+                        ops::put_index(id, subject),
+                    ];
+                    self.storage
+                        .commit(conditions, writes)
+                        .await?
+                        .then_some((id, 1))
                 }
-            }
-            let compatibility_mode = metadata.compatibility_mode;
-            if !matches!(compatibility_mode, CompatibilityMode::None) {
-                let compat_result = self
-                    .check_compatibility_internal(&metadata, &schema_def, compatibility_mode)
-                    .await?;
-                if !compat_result.is_compatible {
-                    return Err(anyhow!(
-                        "Schema is not compatible with subject '{}' (mode: {:?}): {}",
-                        subject,
-                        compatibility_mode,
-                        compat_result.errors.join("; ")
-                    ));
+                Some(stored) => {
+                    if let Some(version) = stored.meta.active_version_with_fingerprint(&fingerprint)
+                    {
+                        return Ok(RegisterOutcome {
+                            schema_id: stored.meta.id,
+                            version,
+                            is_new_version: false,
+                            fingerprint,
+                        });
+                    }
+                    self.ensure_registrable(&stored, &schema_def).await?;
+                    let mut meta = stored.meta.clone();
+                    let number = meta.next_version();
+                    let version = SchemaVersion::new(
+                        number,
+                        schema_def.clone(),
+                        created_by.clone(),
+                        description.clone(),
+                        tags.clone(),
+                    );
+                    meta.add_version(&version);
+                    let conditions = vec![
+                        ops::unchanged(&stored),
+                        TxnCondition::absent(version_path(subject, number)),
+                    ];
+                    let writes = vec![
+                        ops::put_metadata(&meta)?,
+                        ops::put_version(subject, &version)?,
+                    ];
+                    self.storage
+                        .commit(conditions, writes)
+                        .await?
+                        .then_some((meta.id, number))
                 }
+            };
+            if let Some((schema_id, version)) = committed {
+                info!(subject, schema_id, version, "registered schema version");
+                return Ok(RegisterOutcome {
+                    schema_id,
+                    version,
+                    is_new_version: true,
+                    fingerprint,
+                });
             }
-            let new_version_number = metadata.latest_version + 1;
-            let new_version = SchemaVersion::new(
-                new_version_number,
-                schema_def.clone(),
-                fingerprint.clone(),
-                created_by,
-                description,
-            )
-            .with_tags(tags);
-            self.storage
-                .store_schema_version(subject, &new_version)
-                .await?;
-            metadata.add_version(new_version.clone());
-            self.storage.update_metadata(&metadata).await?;
-            let synced_metadata = self
-                .wait_for_local_metadata_version(subject, new_version_number)
-                .await?;
-            Ok((metadata.id, new_version_number, true, synced_metadata))
-        } else {
-            let schema_id = self.generate_schema_id().await?;
-            let first_version = SchemaVersion::new(
-                1,
-                schema_def,
-                fingerprint.clone(),
-                created_by.clone(),
-                description,
-            )
-            .with_tags(tags);
-            let metadata = SchemaMetadata::new(
-                schema_id,
-                subject.to_string(),
-                first_version.clone(),
-                created_by,
-            );
-            self.storage
-                .store_schema_version(subject, &first_version)
-                .await?;
-            self.storage.store_schema_metadata(&metadata).await?;
-            self.storage
-                .store_schema_id_index(schema_id, subject)
-                .await?;
-            let synced_metadata = self.wait_for_local_metadata_version(subject, 1).await?;
-            info!(subject = %subject, schema_id = %schema_id, "registered new subject");
-            Ok((schema_id, 1, true, synced_metadata))
         }
+        Err(contended(subject))
     }
 
-    /// Get a specific schema by ID and optional version
-    pub async fn get_schema(
+    /// A new version must keep the subject's type and pass its compatibility mode
+    /// against the latest active version.
+    async fn ensure_registrable(
+        &self,
+        stored: &StoredSubject,
+        schema_def: &SchemaDefinition,
+    ) -> SchemaResult<()> {
+        let meta = &stored.meta;
+        if !meta.has_active_versions() {
+            return Ok(());
+        }
+        if meta.schema_type != schema_def.schema_type() {
+            return Err(SchemaError::Incompatible(format!(
+                "subject '{}' holds {} schemas; a {} schema cannot be added",
+                meta.subject,
+                meta.schema_type,
+                schema_def.schema_type()
+            )));
+        }
+        let result = self
+            .check_against_latest(meta, schema_def, meta.compatibility_mode)
+            .await?;
+        if !result.is_compatible {
+            return Err(SchemaError::Incompatible(format!(
+                "schema is not {} compatible with subject '{}': {}",
+                meta.compatibility_mode,
+                meta.subject,
+                result.errors.join("; ")
+            )));
+        }
+        Ok(())
+    }
+
+    async fn check_against_latest(
+        &self,
+        meta: &SubjectMetadata,
+        schema_def: &SchemaDefinition,
+        mode: CompatibilityMode,
+    ) -> SchemaResult<CompatibilityResult> {
+        if matches!(mode, CompatibilityMode::None) || !meta.has_active_versions() {
+            return Ok(CompatibilityResult::compatible());
+        }
+        let latest = self.load_version(meta, meta.latest_version).await?;
+        self.compatibility
+            .check(&latest.schema_def, schema_def, mode)
+            .map_err(|e| SchemaError::Internal(e.to_string()))
+    }
+
+    /// Look up by schema id. With a version, soft-deleted versions are still returned
+    /// so data already stored stays decodable; without one, the latest active version.
+    pub async fn get_by_id(
         &self,
         schema_id: u64,
         version: Option<u32>,
-    ) -> Result<(String, SchemaVersion)> {
-        let subject = self.storage.fetch_subject_by_schema_id(schema_id).await?;
-        let schema_version = match version {
-            Some(v) => self.get_schema_version(&subject, v).await?,
-            None => self.get_latest_schema(&subject).await?,
-        };
-        Ok((subject, schema_version))
+    ) -> SchemaResult<ResolvedSchema> {
+        let subject = self
+            .storage
+            .subject_by_id(schema_id)
+            .await?
+            .ok_or_else(|| SchemaError::NotFound(format!("schema id {} not found", schema_id)))?;
+        match version {
+            Some(v) => self.get_version(&subject, v).await,
+            None => self.get_latest(&subject).await,
+        }
     }
 
-    /// Get the latest schema for a subject
-    pub async fn get_latest_schema(&self, subject: &str) -> Result<SchemaVersion> {
-        let metadata = self.storage.get_metadata(subject).await?;
-        metadata
-            .get_latest_version()
-            .cloned()
-            .ok_or_else(|| anyhow!("No versions found for subject: {}", subject))
+    /// Latest active version of a subject.
+    pub async fn get_latest(&self, subject: &str) -> SchemaResult<ResolvedSchema> {
+        let meta = self.storage.require_subject(subject).await?.meta;
+        if !meta.has_active_versions() {
+            return Err(SchemaError::NotFound(format!(
+                "subject '{}' has no active versions",
+                subject
+            )));
+        }
+        let version = self.load_version(&meta, meta.latest_version).await?;
+        Ok(ResolvedSchema {
+            subject: meta,
+            version,
+        })
     }
 
-    /// Get a specific version of a schema for a subject
-    pub async fn get_schema_version(&self, subject: &str, version: u32) -> Result<SchemaVersion> {
-        self.storage.get_version(subject, version).await
+    /// A specific version, soft-deleted or not.
+    pub async fn get_version(&self, subject: &str, version: u32) -> SchemaResult<ResolvedSchema> {
+        let meta = self.storage.require_subject(subject).await?.meta;
+        let version = self.load_version(&meta, version).await?;
+        Ok(ResolvedSchema {
+            subject: meta,
+            version,
+        })
     }
 
-    /// List all versions for a subject
-    pub async fn list_versions(&self, subject: &str) -> Result<Vec<u32>> {
-        self.storage.list_version_numbers(subject).await
+    async fn load_version(
+        &self,
+        meta: &SubjectMetadata,
+        version: u32,
+    ) -> SchemaResult<SchemaVersion> {
+        self.storage
+            .get_version(&meta.subject, version)
+            .await?
+            .ok_or_else(|| {
+                SchemaError::NotFound(format!(
+                    "version {} of subject '{}' not found",
+                    version, meta.subject
+                ))
+            })
     }
 
-    /// Check compatibility of a new schema with existing versions
+    /// Subject metadata, or `NotFound`.
+    pub async fn subject(&self, subject: &str) -> SchemaResult<SubjectMetadata> {
+        Ok(self.storage.require_subject(subject).await?.meta)
+    }
+
+    /// Active versions of a subject, oldest first.
+    pub async fn list_versions(&self, subject: &str) -> SchemaResult<Vec<ResolvedSchema>> {
+        let meta = self.storage.require_subject(subject).await?.meta;
+        let mut out = Vec::new();
+        for number in meta.active_versions() {
+            let version = self.load_version(&meta, number).await?;
+            out.push(ResolvedSchema {
+                subject: meta.clone(),
+                version,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Subjects with at least one active version, each with its latest version.
+    pub async fn list_subjects(&self) -> SchemaResult<Vec<ResolvedSchema>> {
+        let mut out = Vec::new();
+        for name in self.storage.list_subject_names().await? {
+            if let Ok(resolved) = self.get_latest(&name).await {
+                out.push(resolved);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Check a candidate schema against the subject's latest active version.
     pub async fn check_compatibility(
         &self,
         subject: &str,
-        new_schema_type: &str,
-        new_schema_bytes: &[u8],
-        compatibility_mode: Option<CompatibilityMode>,
-    ) -> Result<CompatibilityResult> {
-        let new_schema_def = self.parse_schema(new_schema_type, new_schema_bytes)?;
-        let metadata = self.storage.get_metadata(subject).await?;
-        let mode = compatibility_mode.unwrap_or(metadata.compatibility_mode);
-        self.check_compatibility_internal(&metadata, &new_schema_def, mode)
-            .await
-    }
-
-    async fn check_compatibility_internal(
-        &self,
-        metadata: &SchemaMetadata,
-        new_schema: &SchemaDefinition,
-        mode: CompatibilityMode,
-    ) -> Result<CompatibilityResult> {
-        if matches!(mode, CompatibilityMode::None) {
-            return Ok(CompatibilityResult::compatible());
+        schema_type: &str,
+        definition: &[u8],
+        mode: Option<CompatibilityMode>,
+    ) -> SchemaResult<CompatibilityResult> {
+        let schema_def = parse_schema(schema_type, definition)?;
+        let meta = self.storage.require_subject(subject).await?.meta;
+        if meta.has_active_versions() && meta.schema_type != schema_def.schema_type() {
+            return Ok(CompatibilityResult::incompatible(vec![format!(
+                "subject '{}' holds {} schemas, not {}",
+                subject,
+                meta.schema_type,
+                schema_def.schema_type()
+            )]));
         }
-        let latest_version = metadata
-            .get_latest_version()
-            .ok_or_else(|| anyhow!("No existing versions found"))?;
-        self.compatibility_checker
-            .check(&latest_version.schema_def, new_schema, mode)
+        let mode = mode.unwrap_or(meta.compatibility_mode);
+        self.check_against_latest(&meta, &schema_def, mode).await
     }
 
-    /// Set compatibility mode for a subject
     pub async fn set_compatibility_mode(
         &self,
         subject: &str,
         mode: CompatibilityMode,
-    ) -> Result<()> {
-        self.storage
-            .store_compatibility_mode(subject, &mode.to_string())
-            .await?;
-        let mut metadata = self.storage.get_metadata(subject).await?;
-        metadata.set_compatibility_mode(mode);
-        self.storage.update_metadata(&metadata).await?;
-        self.wait_for_local_metadata_compatibility_mode(subject, mode)
-            .await?;
-        Ok(())
+    ) -> SchemaResult<()> {
+        self.update_subject(subject, |meta| {
+            meta.set_compatibility_mode(mode);
+            Ok(())
+        })
+        .await
     }
 
-    /// Delete a specific schema version
-    pub async fn delete_schema_version(&self, subject: &str, version: u32) -> Result<()> {
-        self.storage.delete_version(subject, version).await
-    }
-
-    /// List all subjects
-    #[allow(dead_code)]
-    pub async fn list_subjects(&self) -> Result<Vec<String>> {
-        self.storage.list_subjects().await
-    }
-
-    /// Get schema metadata for a subject
-    pub async fn get_metadata(&self, subject: &str) -> Result<SchemaMetadata> {
-        self.storage.get_metadata(subject).await
-    }
-
-    /// Parse schema based on type
-    fn parse_schema(&self, schema_type: &str, schema_bytes: &[u8]) -> Result<SchemaDefinition> {
-        let schema_type_enum = SchemaType::from_str(schema_type)
-            .ok_or_else(|| anyhow!("Unknown schema type: {}", schema_type))?;
-        match schema_type_enum {
-            SchemaType::Bytes => Ok(SchemaDefinition::Bytes),
-            SchemaType::String => Ok(SchemaDefinition::String),
-            SchemaType::Number => Ok(SchemaDefinition::Number),
-            SchemaType::Avro => {
-                let avro_schema = AvroHandler::parse(schema_bytes)?;
-                Ok(SchemaDefinition::Avro(avro_schema))
-            }
-            SchemaType::JsonSchema => {
-                let json_schema = JsonHandler::parse(schema_bytes)?;
-                Ok(SchemaDefinition::JsonSchema(json_schema))
-            }
-            SchemaType::Protobuf => {
-                let message_name = "DefaultMessage".to_string();
-                let proto_schema = ProtobufHandler::parse(schema_bytes, message_name)?;
-                Ok(SchemaDefinition::Protobuf(proto_schema))
+    /// Delete one version.
+    ///
+    /// - Soft: the version is hidden from listings, latest and dedupe, but stays
+    ///   readable by `(schema_id, version)`. Idempotent.
+    /// - Permanent: the body is removed. Removing the last version removes the
+    ///   subject and its schema id.
+    ///
+    /// Callers check whether the subject is still referenced before a permanent delete.
+    pub async fn delete_version(
+        &self,
+        subject: &str,
+        version: u32,
+        permanent: bool,
+    ) -> SchemaResult<DeleteOutcome> {
+        for _ in 0..MAX_ATTEMPTS {
+            let stored = self.storage.require_subject(subject).await?;
+            let mut meta = stored.meta.clone();
+            let Some(entry) = meta.versions.get(&version) else {
+                return Err(SchemaError::NotFound(format!(
+                    "version {} of subject '{}' not found",
+                    version, subject
+                )));
+            };
+            let (writes, subject_removed) = if permanent {
+                meta.remove_version(version);
+                if meta.versions.is_empty() {
+                    (self.remove_subject_ops(&stored.meta), true)
+                } else {
+                    let writes = vec![
+                        ops::put_metadata(&meta)?,
+                        ops::delete(version_path(subject, version)),
+                    ];
+                    (writes, false)
+                }
+            } else {
+                if entry.deleted {
+                    return Ok(DeleteOutcome {
+                        subject_removed: false,
+                    });
+                }
+                meta.set_deleted(version);
+                (vec![ops::put_metadata(&meta)?], false)
+            };
+            if self
+                .storage
+                .commit(vec![ops::unchanged(&stored)], writes)
+                .await?
+            {
+                info!(subject, version, permanent, "deleted schema version");
+                return Ok(DeleteOutcome { subject_removed });
             }
         }
+        Err(contended(subject))
     }
 
-    fn get_fingerprint(schema_def: &SchemaDefinition) -> String {
-        match schema_def {
-            SchemaDefinition::Bytes => "bytes".to_string(),
-            SchemaDefinition::String => "string".to_string(),
-            SchemaDefinition::Number => "number".to_string(),
-            SchemaDefinition::Avro(avro) => avro.fingerprint.clone(),
-            SchemaDefinition::JsonSchema(json) => json.fingerprint.clone(),
-            SchemaDefinition::Protobuf(proto) => proto.fingerprint.clone(),
+    /// Delete every version of a subject: soft (all hidden) or permanent (gone,
+    /// including its schema id).
+    pub async fn delete_subject(
+        &self,
+        subject: &str,
+        permanent: bool,
+    ) -> SchemaResult<DeleteOutcome> {
+        for _ in 0..MAX_ATTEMPTS {
+            let stored = self.storage.require_subject(subject).await?;
+            let writes = if permanent {
+                self.remove_subject_ops(&stored.meta)
+            } else {
+                let mut meta = stored.meta.clone();
+                let versions: Vec<u32> = meta.versions.keys().copied().collect();
+                for v in versions {
+                    meta.set_deleted(v);
+                }
+                vec![ops::put_metadata(&meta)?]
+            };
+            if self
+                .storage
+                .commit(vec![ops::unchanged(&stored)], writes)
+                .await?
+            {
+                info!(subject, permanent, "deleted schema subject");
+                return Ok(DeleteOutcome {
+                    subject_removed: permanent,
+                });
+            }
         }
+        Err(contended(subject))
     }
+
+    fn remove_subject_ops(&self, meta: &SubjectMetadata) -> Vec<danube_core::metadata::TxnOp> {
+        let mut writes: Vec<_> = meta
+            .versions
+            .keys()
+            .map(|v| ops::delete(version_path(&meta.subject, *v)))
+            .collect();
+        writes.push(ops::delete(metadata_path(&meta.subject)));
+        writes.push(ops::delete(crate::resources::index_path(meta.id)));
+        writes
+    }
+
+    /// Read-modify-write of the subject metadata alone, retried under contention.
+    async fn update_subject(
+        &self,
+        subject: &str,
+        change: impl Fn(&mut SubjectMetadata) -> SchemaResult<()>,
+    ) -> SchemaResult<()> {
+        for _ in 0..MAX_ATTEMPTS {
+            let stored = self.storage.require_subject(subject).await?;
+            let mut meta = stored.meta.clone();
+            change(&mut meta)?;
+            if self
+                .storage
+                .commit(
+                    vec![ops::unchanged(&stored)],
+                    vec![ops::put_metadata(&meta)?],
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        Err(contended(subject))
+    }
+}
+
+fn contended(subject: &str) -> SchemaError {
+    SchemaError::Conflict(format!(
+        "subject '{}' kept changing concurrently; retry",
+        subject
+    ))
+}
+
+/// Subject names are path segments in Raft: no `/`, no `..`, no reserved `_` prefix.
+pub fn validate_subject(subject: &str) -> SchemaResult<()> {
+    let problem = if subject.is_empty() {
+        Some("must not be empty")
+    } else if subject.len() > MAX_SUBJECT_LEN {
+        Some("is longer than 255 bytes")
+    } else if subject.starts_with('_') {
+        Some("must not start with '_' (reserved)")
+    } else if subject.contains('/') || subject.contains("..") {
+        Some("must not contain '/' or '..'")
+    } else if subject.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Some("must not contain whitespace or control characters")
+    } else {
+        None
+    };
+    match problem {
+        Some(p) => Err(SchemaError::InvalidArgument(format!(
+            "invalid subject '{}': {}",
+            subject, p
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Parse a schema of the given wire type. Primitive types take no definition.
+pub fn parse_schema(schema_type: &str, definition: &[u8]) -> SchemaResult<SchemaDefinition> {
+    let schema_type = SchemaType::parse(schema_type)?;
+    if definition.len() > MAX_SCHEMA_BYTES {
+        return Err(SchemaError::InvalidArgument(format!(
+            "schema definition is {} bytes; the limit is {} bytes",
+            definition.len(),
+            MAX_SCHEMA_BYTES
+        )));
+    }
+    if schema_type.is_primitive() {
+        if !definition.is_empty() {
+            return Err(SchemaError::InvalidArgument(format!(
+                "a {} schema takes no definition; send it empty",
+                schema_type
+            )));
+        }
+        return Ok(match schema_type {
+            SchemaType::Bytes => SchemaDefinition::Bytes,
+            SchemaType::String => SchemaDefinition::String,
+            _ => SchemaDefinition::Number,
+        });
+    }
+    let invalid = |e: anyhow::Error| SchemaError::InvalidArgument(e.to_string());
+    Ok(match schema_type {
+        SchemaType::Avro => {
+            SchemaDefinition::Avro(AvroHandler::parse(definition).map_err(invalid)?)
+        }
+        _ => SchemaDefinition::JsonSchema(JsonHandler::parse(definition).map_err(invalid)?),
+    })
 }
 
 #[cfg(test)]
-mod tests {
-    // Note: Full integration tests require a real MetadataStorage
-}
+#[path = "registry_test.rs"]
+mod tests;

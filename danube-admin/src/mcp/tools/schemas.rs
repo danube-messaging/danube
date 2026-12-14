@@ -12,23 +12,24 @@ pub struct RegisterSchemaParams {
     /// Example: "user-events", "user-events-value", "analytics-key"
     pub subject: String,
 
-    /// Schema type determining the format and validation rules.
-    /// Options: "json_schema" (JSON Schema draft-07), "avro" (Apache Avro),
-    /// "protobuf" (Protocol Buffers), "string" (plain text), "number" (numeric values), "bytes" (binary).
-    /// Most common: "json_schema" for structured JSON data.
+    /// Schema type: "json_schema" (JSON Schema), "avro" (Apache Avro),
+    /// "string" (UTF-8 text), "number" (UTF-8 decimal text such as "21.5"),
+    /// or "bytes" (anything). Most common: "json_schema".
     pub schema_type: String,
 
-    /// Schema definition as a string.
-    /// For json_schema: Valid JSON Schema definition.
-    /// For avro: Avro schema in JSON format.
-    /// For protobuf: .proto file contents.
+    /// Schema definition, for json_schema and avro only. Leave empty for
+    /// string, number and bytes.
     /// Example (json_schema): '{"type":"object","properties":{"name":{"type":"string"}}}'
+    #[serde(default)]
     pub schema_definition: String,
 
-    /// Human-readable description explaining the schema's purpose and usage.
-    /// Appears in schema registry listings for documentation.
+    /// Human-readable description of the schema version.
     /// Example: "User profile update events schema v2"
     pub description: Option<String>,
+
+    /// Tags for categorization. Example: ["analytics", "pii"]
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 pub async fn register_schema(
@@ -41,7 +42,7 @@ pub async fn register_schema(
         schema_definition: params.schema_definition.into_bytes(),
         description: params.description.unwrap_or_default(),
         created_by: "mcp-server".to_string(),
-        tags: vec![],
+        tags: params.tags,
     };
 
     match client.register_schema(req).await {
@@ -165,15 +166,18 @@ pub struct CheckCompatibilityParams {
     /// Example: "user-events", "user-events-value"
     pub subject: String,
 
-    /// Schema type of the new schema being validated.
-    /// Must match the type of existing schemas in the subject.
-    /// Options: "json_schema", "avro", "protobuf", "string", "number", "bytes"
+    /// Schema type of the new schema. Must match the subject's type.
+    /// Options: "json_schema", "avro", "string", "number", "bytes"
     pub schema_type: String,
 
-    /// New schema definition to validate for compatibility.
-    /// Should be the updated schema you want to register.
+    /// New schema definition to check (empty for string, number and bytes).
     /// Example: '{"type":"object","properties":{"name":{"type":"string"},"age":{"type":"integer"}}}'
+    #[serde(default)]
     pub schema_definition: String,
+
+    /// Check with this compatibility mode instead of the subject's own:
+    /// "none", "backward", "forward" or "full".
+    pub mode: Option<String>,
 }
 
 pub async fn check_compatibility(
@@ -184,7 +188,7 @@ pub async fn check_compatibility(
         subject: params.subject.clone(),
         new_schema_definition: params.schema_definition.into_bytes(),
         schema_type: params.schema_type,
-        compatibility_mode: None,
+        compatibility_mode: params.mode,
     };
 
     match client.check_compatibility(req).await {
@@ -225,8 +229,7 @@ pub async fn get_compatibility_mode(
         Ok(response) => {
             format!(
                 "Compatibility mode for subject '{}':\n  Mode: {}",
-                params.subject,
-                response.compatibility_mode.to_uppercase()
+                params.subject, response.compatibility_mode
             )
         }
         Err(e) => format!("Error getting compatibility mode: {}", e),
@@ -255,7 +258,7 @@ pub async fn set_compatibility_mode(
 ) -> String {
     let req = danube_core::proto::danube_schema::SetCompatibilityModeRequest {
         subject: params.subject.clone(),
-        compatibility_mode: params.mode.to_uppercase(),
+        compatibility_mode: params.mode.to_lowercase(),
     };
 
     match client.set_compatibility_mode(req).await {
@@ -264,7 +267,7 @@ pub async fn set_compatibility_mode(
                 format!(
                     "✓ Compatibility mode set for subject '{}'\n  Mode: {}",
                     params.subject,
-                    params.mode.to_uppercase()
+                    params.mode.to_lowercase()
                 )
             } else {
                 format!(
@@ -278,51 +281,68 @@ pub async fn set_compatibility_mode(
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
-pub struct DeleteSchemaVersionParams {
-    /// Schema subject name containing the version to delete.
-    /// Example: "user-events", "user-events-value"
+pub struct DeleteSchemaParams {
+    /// Schema subject name. Example: "user-events"
     pub subject: String,
 
-    /// Specific version number to delete.
-    /// Use list_schema_versions to discover available versions.
-    /// WARNING: Deleting versions may break topics using this schema.
-    /// Example: 2, 5
-    pub version: u32,
+    /// Version to delete. Omit to delete every version of the subject.
+    pub version: Option<u32>,
 
-    /// Must be true to permanently delete the schema version.
+    /// false (default): soft delete. The version is hidden from listings and from
+    /// "latest", but stored messages that use it stay decodable.
+    /// true: remove it from the registry.
+    #[serde(default)]
+    pub permanent: bool,
+
+    /// Allow a permanent delete of a subject (or its last version) that topics or
+    /// edges still use. Only with permanent = true.
+    #[serde(default)]
+    pub force: bool,
+
+    /// Must be true to delete.
     #[serde(default)]
     pub confirm_destructive: bool,
 }
 
-pub async fn delete_schema_version(
-    client: &Arc<AdminGrpcClient>,
-    params: DeleteSchemaVersionParams,
-) -> String {
+pub async fn delete_schema(client: &Arc<AdminGrpcClient>, params: DeleteSchemaParams) -> String {
     if let Some(refused) =
-        super::require_destructive_confirmation(params.confirm_destructive, "delete_schema_version")
+        super::require_destructive_confirmation(params.confirm_destructive, "delete_schema")
     {
         return refused;
     }
-    let req = danube_core::proto::danube_schema::DeleteSchemaVersionRequest {
-        subject: params.subject.clone(),
-        version: params.version,
+    if params.force && !params.permanent {
+        return "Error: force applies only to a permanent delete (set permanent = true)"
+            .to_string();
+    }
+    let how = if params.permanent {
+        "permanently deleted"
+    } else {
+        "soft-deleted"
     };
-
-    match client.delete_schema_version(req).await {
-        Ok(response) => {
-            if response.success {
-                format!(
-                    "✓ Successfully deleted version {} of schema '{}'",
-                    params.version, params.subject
-                )
-            } else {
-                format!(
-                    "✗ Failed to delete version {}: {}",
-                    params.version, response.message
-                )
-            }
-        }
-        Err(e) => format!("Error deleting schema version: {}", e),
+    let result = match params.version {
+        Some(version) => client
+            .delete_schema_version(
+                danube_core::proto::danube_schema::DeleteSchemaVersionRequest {
+                    subject: params.subject.clone(),
+                    version,
+                    permanent: params.permanent,
+                    force: params.force,
+                },
+            )
+            .await
+            .map(|r| r.message),
+        None => client
+            .delete_subject(danube_core::proto::danube_schema::DeleteSubjectRequest {
+                subject: params.subject.clone(),
+                permanent: params.permanent,
+                force: params.force,
+            })
+            .await
+            .map(|r| r.message),
+    };
+    match result {
+        Ok(message) => format!("✓ {}: {}", how, message),
+        Err(e) => format!("Error deleting schema: {}", e),
     }
 }
 

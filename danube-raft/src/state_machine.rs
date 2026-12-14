@@ -28,7 +28,7 @@ use tracing::{debug, info};
 
 use danube_core::metadata::WatchEvent;
 
-use crate::commands::{RaftCommand, RaftResponse, VersionedValue};
+use crate::commands::{RaftCommand, RaftResponse, TxnCheck, TxnWrite, VersionedValue};
 use crate::typ::TypeConfig;
 
 // Type aliases for readability — openraft 0.9 generics use NodeId + Node, not TypeConfig.
@@ -323,7 +323,33 @@ fn apply_command(d: &mut StateMachineData, cmd: RaftCommand) -> RaftResponse {
             *counter += 1;
             RaftResponse::AllocatedId(*counter)
         }
+
+        RaftCommand::Txn { conditions, ops } => apply_txn(d, conditions, ops),
     }
+}
+
+/// Check every condition against the current state, then apply all writes.
+/// Either every write lands or none does: this runs under the state machine lock.
+fn apply_txn(
+    d: &mut StateMachineData,
+    conditions: Vec<TxnCheck>,
+    ops: Vec<TxnWrite>,
+) -> RaftResponse {
+    let holds = conditions.iter().all(|c| {
+        let current = d.kv.get(&c.key).map(|v| &v.value);
+        current == c.expected.as_ref()
+    });
+    if !holds {
+        return RaftResponse::TxnFailed;
+    }
+    for op in ops {
+        let cmd = match op {
+            TxnWrite::Put { key, value } => RaftCommand::Put { key, value },
+            TxnWrite::Delete { key } => RaftCommand::Delete { key },
+        };
+        apply_command(d, cmd);
+    }
+    RaftResponse::Ok
 }
 
 fn notify_watchers(watchers: &DashMap<String, broadcast::Sender<WatchEvent>>, event: WatchEvent) {

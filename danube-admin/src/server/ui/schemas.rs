@@ -45,7 +45,7 @@ pub struct SchemaDetailDto {
     pub version: u32,
     pub subject: String,
     pub schema_type: String,
-    pub schema_definition: String, // Stringified JSON/Avro/Proto
+    pub schema_definition: String, // JSON Schema or Avro text; empty for primitives
     pub description: String,
     pub created_at: u64,
     pub created_by: String,
@@ -294,6 +294,8 @@ pub async fn schema_actions(
             let request = DeleteSchemaVersionRequest {
                 subject: req.subject.clone(),
                 version,
+                permanent: false,
+                force: false,
             };
             state
                 .client

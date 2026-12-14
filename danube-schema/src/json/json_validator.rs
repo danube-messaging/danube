@@ -4,20 +4,15 @@ use anyhow::{anyhow, Result};
 #[derive(Debug)]
 pub struct JsonValidator {
     validator: jsonschema::Validator,
-    #[allow(dead_code)]
-    raw_schema: String,
 }
 
 impl JsonValidator {
-    pub fn new(raw_schema: String) -> Result<Self> {
-        let schema_value: serde_json::Value = serde_json::from_str(&raw_schema)
+    pub fn new(raw_schema: &str) -> Result<Self> {
+        let schema_value: serde_json::Value = serde_json::from_str(raw_schema)
             .map_err(|e| anyhow!("Failed to parse JSON schema: {}", e))?;
         let validator = jsonschema::validator_for(&schema_value)
             .map_err(|e| anyhow!("Failed to compile JSON schema: {}", e))?;
-        Ok(Self {
-            validator,
-            raw_schema,
-        })
+        Ok(Self { validator })
     }
 }
 
@@ -43,13 +38,6 @@ impl PayloadValidator for JsonValidator {
     fn schema_type(&self) -> &str {
         "json_schema"
     }
-
-    fn description(&self) -> String {
-        format!(
-            "JSON Schema validator: {}",
-            self.raw_schema.chars().take(100).collect::<String>()
-        )
-    }
 }
 
 #[cfg(test)]
@@ -59,7 +47,7 @@ mod tests {
     #[test]
     fn test_json_schema_validator_validates_structure() {
         let schema = r#"{"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}"#;
-        let validator = JsonValidator::new(schema.to_string()).unwrap();
+        let validator = JsonValidator::new(schema).unwrap();
         assert!(validator.validate(br#"{"name": "John"}"#).is_ok());
         assert!(validator.validate(br#"{"name": 123}"#).is_err());
         assert!(validator.validate(br#"{"age": 30}"#).is_err());

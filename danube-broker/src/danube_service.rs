@@ -403,6 +403,12 @@ impl DanubeService {
         self.reconcile_cluster_config(None, &storage_applier).await;
         spawn_storage_config_watcher(storage_watch, storage_applier);
 
+        // 4c. Topic schema bindings live in Raft; apply changes to topics owned here.
+        crate::topic_schema_binding::spawn_topic_schema_watcher(
+            self.meta_store.clone(),
+            self.broker.topic_manager.clone(),
+        );
+
         // 5. Broker gRPC + replicator
         let server_handle = self
             .start_broker_grpc(schema_registry, edge_service, Some(admin_impl))

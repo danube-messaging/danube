@@ -20,7 +20,7 @@ use std::fs;
 ///    - schema_id (global unique ID)
 ///    - schema_version (version number)
 ///    - schema_type (json_schema, avro, etc.)
-///    - compatibility_mode (BACKWARD, FORWARD, FULL, NONE)
+///    - compatibility_mode (backward, forward, full, none)
 /// 6. **Backward Compatibility** - Create topic without schema (optional schema support)
 /// 7. **Schema Validation** - Verify topics without schemas return null schema fields
 /// 8. **Compatibility Check** - Test schema compatibility validation (optional)
@@ -185,7 +185,7 @@ fn schema_registry_lifecycle() {
     assert_eq!(topic_info["schema_type"].as_str().unwrap(), "json_schema");
     assert_eq!(
         topic_info["compatibility_mode"].as_str().unwrap(),
-        "BACKWARD"
+        "backward"
     );
 
     // ============================================================================
@@ -217,8 +217,8 @@ fn schema_registry_lifecycle() {
     // STEP 7: Test schema compatibility checking (optional feature)
     // Tests: schemas check command - validates schema evolution compatibility
     // ============================================================================
-    let mut check_cmd = cli();
-    let _ = check_cmd
+    // The registered schema is compatible with itself
+    cli()
         .args([
             "schema",
             "check",
@@ -227,8 +227,34 @@ fn schema_registry_lifecycle() {
             schema_file.to_str().unwrap(),
             "--schema-type",
             "json_schema",
+            "--output",
+            "json",
         ])
-        .output(); // Don't assert - command may not be fully implemented yet
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("\"is_compatible\": true"));
+
+    // Changing a field's type is not, and `check` exits non-zero
+    let breaking = r#"{"type":"object","required":["event_type","timestamp"],"properties":{"event_type":{"type":"integer"},"timestamp":{"type":"integer"}}}"#;
+    cli()
+        .args([
+            "schema",
+            "check",
+            schema_subject,
+            "--schema",
+            breaking,
+            "--schema-type",
+            "json_schema",
+        ])
+        .assert()
+        .failure();
+
+    // `schema list` shows the subject
+    cli()
+        .args(["schema", "list", "--output", "json"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains(schema_subject));
 
     // ============================================================================
     // CLEANUP: Remove test artifacts

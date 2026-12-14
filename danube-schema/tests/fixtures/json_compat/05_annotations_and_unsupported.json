@@ -1,0 +1,23 @@
+[
+  {"name": "annotation-only edits", "backward": true, "forward": true,
+   "old": {"$schema": "http://json-schema.org/draft-07/schema#", "title": "A", "description": "old", "type": "object",
+           "properties": {"id": {"type": "string", "description": "id", "examples": ["x"], "default": "a", "deprecated": false, "readOnly": true, "writeOnly": false, "$comment": "c"}}},
+   "new": {"$schema": "http://json-schema.org/draft-07/schema#", "$id": "urn:a", "title": "B", "description": "new", "type": "object",
+           "properties": {"id": {"type": "string", "description": "the id", "examples": ["y"], "default": "b", "deprecated": true, "readOnly": false, "writeOnly": true, "$comment": "d"}}}},
+
+  {"name": "unchanged oneOf is fine", "backward": true, "forward": true,
+   "old": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+   "new": {"oneOf": [{"type": "string"}, {"type": "integer"}]}},
+
+  {"name": "changed oneOf is unsupported", "backward": false, "forward": false,
+   "old": {"oneOf": [{"type": "string"}, {"type": "integer"}]},
+   "new": {"oneOf": [{"type": "string"}]}},
+
+  {"name": "added patternProperties is unsupported", "backward": false, "forward": false,
+   "old": {"type": "object"},
+   "new": {"type": "object", "patternProperties": {"^x-": {"type": "string"}}}},
+
+  {"name": "boolean true schema accepts everything", "backward": true, "forward": false,
+   "old": {"type": "string"},
+   "new": true}
+]

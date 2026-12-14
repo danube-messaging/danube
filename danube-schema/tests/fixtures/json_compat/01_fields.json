@@ -1,0 +1,45 @@
+[
+  {"name": "identical", "backward": true, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+
+  {"name": "add optional field", "backward": true, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}, "email": {"type": "string"}}}},
+
+  {"name": "add new required field", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}, "email": {"type": "string"}}, "required": ["id", "email"]}},
+
+  {"name": "make optional field required", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}, "age": {"type": "integer"}}, "required": ["id"]},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}, "age": {"type": "integer"}}, "required": ["id", "age"]}},
+
+  {"name": "remove required field (open model)", "backward": true, "forward": false,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}, "age": {"type": "integer"}}, "required": ["id", "age"]},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
+
+  {"name": "make required field optional", "backward": true, "forward": false,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}}},
+
+  {"name": "remove optional field (open model)", "backward": true, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}, "note": {"type": "string"}}},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}}},
+
+  {"name": "remove field from closed new schema", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}, "note": {"type": "string"}}},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false}},
+
+  {"name": "close additionalProperties", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false}},
+
+  {"name": "open additionalProperties", "backward": true, "forward": false,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}}},
+
+  {"name": "add field to closed old schema", "backward": true, "forward": false,
+   "old": {"type": "object", "properties": {"id": {"type": "string"}}, "additionalProperties": false},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}, "email": {"type": "string"}}, "additionalProperties": false}}
+]

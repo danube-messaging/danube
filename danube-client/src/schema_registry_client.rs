@@ -8,9 +8,10 @@ use crate::{
 };
 use danube_core::proto::danube_schema::{
     schema_registry_client::SchemaRegistryClient as GrpcSchemaRegistryClient,
-    CheckCompatibilityRequest, CheckCompatibilityResponse, GetLatestSchemaRequest,
-    GetSchemaRequest, ListVersionsRequest, RegisterSchemaRequest, RegisterSchemaResponse,
-    SetCompatibilityModeRequest, SetCompatibilityModeResponse,
+    CheckCompatibilityRequest, CheckCompatibilityResponse, DeleteSchemaVersionRequest,
+    DeleteSubjectRequest, GetLatestSchemaRequest, GetSchemaRequest, ListSubjectsRequest,
+    ListVersionsRequest, RegisterSchemaRequest, RegisterSchemaResponse,
+    SetCompatibilityModeRequest, SetCompatibilityModeResponse, SubjectSummary,
 };
 use tonic::transport::Uri;
 
@@ -138,7 +139,7 @@ impl SchemaRegistryClient {
     /// # Arguments
     /// * `subject` - Schema subject name
     /// * `schema_data` - Raw schema content
-    /// * `schema_type` - Schema type (Avro, JsonSchema, Protobuf)
+    /// * `schema_type` - Schema type (must match the subject's)
     /// * `mode` - Optional compatibility mode override (uses subject's default if None)
     pub async fn check_compatibility(
         &self,
@@ -197,6 +198,76 @@ impl SchemaRegistryClient {
             .map_err(|status| DanubeError::FromStatus(status))?
             .into_inner();
         Ok(response.versions.into_iter().map(|v| v.version).collect())
+    }
+
+    /// Get a specific version of a subject (soft-deleted versions included).
+    pub async fn get_subject_version(
+        &self,
+        subject: impl Into<String>,
+        version: u32,
+    ) -> Result<SchemaInfo> {
+        let latest = self.get_latest_schema(subject).await?;
+        self.get_schema_version(latest.schema_id, Some(version))
+            .await
+    }
+
+    /// List subjects that have at least one active version.
+    pub async fn list_subjects(&self) -> Result<Vec<SubjectSummary>> {
+        let (req, mut client) = self.prepare_request(ListSubjectsRequest {}).await?;
+        let response = client
+            .list_subjects(req)
+            .await
+            .map_err(DanubeError::FromStatus)?
+            .into_inner();
+        Ok(response.subjects)
+    }
+
+    /// Delete one version of a subject.
+    ///
+    /// A soft delete (`permanent = false`) hides the version from listings and from
+    /// "latest"; messages already written with it stay decodable. `force` allows a
+    /// permanent delete of the last version while topics or edges use the subject.
+    pub async fn delete_version(
+        &self,
+        subject: impl Into<String>,
+        version: u32,
+        permanent: bool,
+        force: bool,
+    ) -> Result<String> {
+        let request = DeleteSchemaVersionRequest {
+            subject: subject.into(),
+            version,
+            permanent,
+            force,
+        };
+        let (req, mut client) = self.prepare_request(request).await?;
+        let response = client
+            .delete_schema_version(req)
+            .await
+            .map_err(DanubeError::FromStatus)?
+            .into_inner();
+        Ok(response.message)
+    }
+
+    /// Delete every version of a subject (see [`Self::delete_version`]).
+    pub async fn delete_subject(
+        &self,
+        subject: impl Into<String>,
+        permanent: bool,
+        force: bool,
+    ) -> Result<String> {
+        let request = DeleteSubjectRequest {
+            subject: subject.into(),
+            permanent,
+            force,
+        };
+        let (req, mut client) = self.prepare_request(request).await?;
+        let response = client
+            .delete_subject(req)
+            .await
+            .map_err(DanubeError::FromStatus)?
+            .into_inner();
+        Ok(response.message)
     }
 
     /// Internal method to register schema via gRPC.
@@ -274,7 +345,8 @@ impl<'a> SchemaRegistrationBuilder<'a> {
         self
     }
 
-    /// Set the schema data (raw schema content)
+    /// Set the schema data (JSON Schema or Avro JSON). Not used for string,
+    /// number and bytes.
     pub fn with_schema_data(mut self, data: impl Into<Vec<u8>>) -> Self {
         self.schema_data = Some(data.into());
         self
@@ -303,9 +375,23 @@ impl<'a> SchemaRegistrationBuilder<'a> {
         let schema_type = self
             .schema_type
             .ok_or_else(|| DanubeError::SchemaError("Schema type is required".into()))?;
-        let schema_data = self
-            .schema_data
-            .ok_or_else(|| DanubeError::SchemaError("Schema data is required".into()))?;
+        let schema_data = match (schema_type.has_definition(), self.schema_data) {
+            (true, Some(data)) => data,
+            (true, None) => {
+                return Err(DanubeError::SchemaError(format!(
+                    "a {} schema needs schema data",
+                    schema_type
+                )))
+            }
+            (false, None) => Vec::new(),
+            (false, Some(data)) if data.is_empty() => data,
+            (false, Some(_)) => {
+                return Err(DanubeError::SchemaError(format!(
+                    "a {} schema takes no schema data",
+                    schema_type
+                )))
+            }
+        };
 
         let response = self
             .client

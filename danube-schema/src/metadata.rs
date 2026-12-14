@@ -1,21 +1,27 @@
+//! Stored shapes of the schema registry.
+//!
+//! Raft layout (one copy of everything):
+//! - `/schemas/{subject}/metadata`: [`SubjectMetadata`], small, rewritten on every change.
+//! - `/schemas/{subject}/versions/{v}`: [`SchemaVersion`], the immutable version body.
+//! - `/schemas/_index/by_id/{id}`: reverse index from schema id to subject.
+
 use crate::types::{CompatibilityMode, SchemaType};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// Schema definition wrapping different format-specific schemas
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A parsed schema. Structured types keep the exact text that was registered.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum SchemaDefinition {
-    /// Raw bytes schema (no validation)
+    /// Opaque bytes, no validation.
     Bytes,
-    /// String schema (UTF-8 validation only)
+    /// UTF-8 text.
     String,
-    /// Number schema (supports int, long, float, double)
+    /// UTF-8 finite numeric text.
     Number,
-    /// Avro schema
+    /// Avro schema.
     Avro(AvroSchema),
-    /// JSON Schema
+    /// JSON Schema.
     JsonSchema(JsonSchemaDefinition),
-    /// Protocol Buffers schema (future)
-    Protobuf(ProtobufDefinition),
 }
 
 impl SchemaDefinition {
@@ -26,20 +32,38 @@ impl SchemaDefinition {
             SchemaDefinition::Number => SchemaType::Number,
             SchemaDefinition::Avro(_) => SchemaType::Avro,
             SchemaDefinition::JsonSchema(_) => SchemaType::JsonSchema,
-            SchemaDefinition::Protobuf(_) => SchemaType::Protobuf,
+        }
+    }
+
+    /// The schema bytes exactly as registered: the wire form of `schema_definition`.
+    /// Empty for primitive types.
+    pub fn raw_bytes(&self) -> &[u8] {
+        match self {
+            SchemaDefinition::Bytes | SchemaDefinition::String | SchemaDefinition::Number => &[],
+            SchemaDefinition::Avro(avro) => avro.raw_schema.as_bytes(),
+            SchemaDefinition::JsonSchema(json) => json.raw_schema.as_bytes(),
+        }
+    }
+
+    /// Fingerprint of the canonical form, used to deduplicate registrations.
+    pub fn fingerprint(&self) -> String {
+        match self {
+            SchemaDefinition::Bytes => "bytes".to_string(),
+            SchemaDefinition::String => "string".to_string(),
+            SchemaDefinition::Number => "number".to_string(),
+            SchemaDefinition::Avro(avro) => avro.fingerprint.clone(),
+            SchemaDefinition::JsonSchema(json) => json.fingerprint.clone(),
         }
     }
 }
 
 /// Avro schema representation
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AvroSchema {
-    /// Raw Avro schema JSON
+    /// Avro schema JSON exactly as registered
     pub raw_schema: String,
-    /// SHA-256 fingerprint of the schema
+    /// SHA-256 of the normalized schema
     pub fingerprint: String,
-    // Note: We don't store the parsed apache_avro::Schema here because it's not serializable
-    // It will be compiled on-demand by the validator
 }
 
 impl AvroSchema {
@@ -52,13 +76,12 @@ impl AvroSchema {
 }
 
 /// JSON Schema representation
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct JsonSchemaDefinition {
-    /// Raw JSON Schema as string
+    /// JSON Schema text exactly as registered
     pub raw_schema: String,
-    /// SHA-256 fingerprint of the schema
+    /// SHA-256 of the canonical JSON (sorted keys, no whitespace)
     pub fingerprint: String,
-    // Note: jsonschema::Validator is not serializable, will be compiled on-demand
 }
 
 impl JsonSchemaDefinition {
@@ -70,152 +93,153 @@ impl JsonSchemaDefinition {
     }
 }
 
-/// Protocol Buffers schema representation (future)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProtobufDefinition {
-    /// Raw .proto file content
-    pub raw_proto: String,
-    /// Message type name
-    pub message_name: String,
-    /// SHA-256 fingerprint of the schema
-    pub fingerprint: String,
-}
-
-impl ProtobufDefinition {
-    #[allow(dead_code)]
-    pub fn new(raw_proto: String, message_name: String, fingerprint: String) -> Self {
-        Self {
-            raw_proto,
-            message_name,
-            fingerprint,
-        }
-    }
-}
-
-/// A specific version of a schema
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One immutable version of a subject, stored at `/schemas/{subject}/versions/{v}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SchemaVersion {
-    /// Version number (starts at 1, increments)
+    /// Version number (starts at 1, never reused within a subject)
     pub version: u32,
-    /// Schema definition for this version
     pub schema_def: SchemaDefinition,
-    /// SHA-256 fingerprint for deduplication
     pub fingerprint: String,
-    /// When this version was created (Unix timestamp)
+    /// Unix timestamp (seconds)
     pub created_at: u64,
-    /// Who created this version
     pub created_by: String,
-    /// Human-readable description
     pub description: String,
-    /// Tags for categorization
     pub tags: Vec<String>,
-    /// Whether this version is deprecated
-    pub is_deprecated: bool,
-    /// Deprecation message if deprecated
-    pub deprecation_message: Option<String>,
 }
 
 impl SchemaVersion {
     pub fn new(
         version: u32,
         schema_def: SchemaDefinition,
-        fingerprint: String,
         created_by: String,
         description: String,
+        tags: Vec<String>,
     ) -> Self {
         Self {
             version,
+            fingerprint: schema_def.fingerprint(),
             schema_def,
-            fingerprint,
-            created_at: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
+            created_at: now_secs(),
             created_by,
             description,
-            tags: Vec::new(),
-            is_deprecated: false,
-            deprecation_message: None,
+            tags,
         }
     }
-
-    pub fn with_tags(mut self, tags: Vec<String>) -> Self {
-        self.tags = tags;
-        self
-    }
 }
 
-/// Complete metadata for a schema subject
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SchemaMetadata {
-    /// Globally unique schema ID
+/// Per-version entry kept in the subject metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct VersionEntry {
+    pub fingerprint: String,
+    /// Soft-deleted: hidden from listings, latest resolution and dedupe, but the
+    /// body stays readable by `(schema_id, version)` for data already stored.
+    pub deleted: bool,
+}
+
+/// Subject metadata, stored at `/schemas/{subject}/metadata`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubjectMetadata {
+    /// Schema id, shared by every version of the subject
     pub id: u64,
-    /// Subject name (usually topic name)
     pub subject: String,
-    /// All versions of this schema
-    pub versions: Vec<SchemaVersion>,
-    /// Latest version number
+    pub schema_type: SchemaType,
+    /// Highest non-deleted version, 0 when every version is soft-deleted
     pub latest_version: u32,
-    /// Compatibility mode for this subject
     pub compatibility_mode: CompatibilityMode,
-    /// When this subject was created
+    /// Every version that still has a stored body, soft-deleted ones included
+    pub versions: BTreeMap<u32, VersionEntry>,
     pub created_at: u64,
-    /// Who created this subject
     pub created_by: String,
-    /// When last updated
     pub updated_at: u64,
-    /// Topics currently using this schema
-    pub topics_using: Vec<String>,
 }
 
-impl SchemaMetadata {
-    pub fn new(id: u64, subject: String, first_version: SchemaVersion, created_by: String) -> Self {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-
+impl SubjectMetadata {
+    pub fn new(id: u64, subject: String, first: &SchemaVersion) -> Self {
+        let now = now_secs();
+        let mut versions = BTreeMap::new();
+        versions.insert(
+            first.version,
+            VersionEntry {
+                fingerprint: first.fingerprint.clone(),
+                deleted: false,
+            },
+        );
         Self {
             id,
             subject,
-            versions: vec![first_version],
-            latest_version: 1,
+            schema_type: first.schema_def.schema_type(),
+            latest_version: first.version,
             compatibility_mode: CompatibilityMode::default(),
+            versions,
             created_at: now,
-            created_by,
+            created_by: first.created_by.clone(),
             updated_at: now,
-            topics_using: Vec::new(),
         }
     }
 
-    pub fn add_version(&mut self, version: SchemaVersion) {
-        self.latest_version = version.version;
-        self.versions.push(version);
-        self.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+    /// Next version number: one past the highest ever stored, so numbers are never reused.
+    pub fn next_version(&self) -> u32 {
+        self.versions.keys().next_back().copied().unwrap_or(0) + 1
     }
 
-    pub fn get_version(&self, version: u32) -> Option<&SchemaVersion> {
-        self.versions.iter().find(|v| v.version == version)
+    /// The active (non-deleted) version with this fingerprint, if any.
+    pub fn active_version_with_fingerprint(&self, fingerprint: &str) -> Option<u32> {
+        self.versions
+            .iter()
+            .find(|(_, e)| !e.deleted && e.fingerprint == fingerprint)
+            .map(|(v, _)| *v)
     }
 
-    pub fn get_latest_version(&self) -> Option<&SchemaVersion> {
-        self.versions.last()
+    pub fn active_versions(&self) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        self.versions
+            .iter()
+            .filter(|(_, e)| !e.deleted)
+            .map(|(v, _)| *v)
+    }
+
+    pub fn has_active_versions(&self) -> bool {
+        self.latest_version != 0
+    }
+
+    pub fn add_version(&mut self, version: &SchemaVersion) {
+        self.versions.insert(
+            version.version,
+            VersionEntry {
+                fingerprint: version.fingerprint.clone(),
+                deleted: false,
+            },
+        );
+        self.schema_type = version.schema_def.schema_type();
+        self.touch();
+    }
+
+    pub fn set_deleted(&mut self, version: u32) {
+        if let Some(entry) = self.versions.get_mut(&version) {
+            entry.deleted = true;
+        }
+        self.touch();
+    }
+
+    pub fn remove_version(&mut self, version: u32) {
+        self.versions.remove(&version);
+        self.touch();
     }
 
     pub fn set_compatibility_mode(&mut self, mode: CompatibilityMode) {
         self.compatibility_mode = mode;
-        self.updated_at = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+        self.updated_at = now_secs();
+    }
+
+    /// Recompute `latest_version` and bump `updated_at` after a change.
+    fn touch(&mut self) {
+        let latest = self.active_versions().next_back().unwrap_or(0);
+        self.latest_version = latest;
+        self.updated_at = now_secs();
     }
 }
 
 /// Result of a compatibility check
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompatibilityResult {
     pub is_compatible: bool,
     pub errors: Vec<String>,
@@ -237,73 +261,56 @@ impl CompatibilityResult {
     }
 }
 
+pub(crate) fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_add_version_updates_latest() {
-        let schema_def = SchemaDefinition::String;
-        let version1 = SchemaVersion::new(
-            1,
-            schema_def.clone(),
-            "fingerprint1".to_string(),
-            "test_user".to_string(),
-            "V1".to_string(),
-        );
+    fn version(v: u32, def: SchemaDefinition) -> SchemaVersion {
+        SchemaVersion::new(v, def, "user".into(), format!("v{}", v), vec![])
+    }
 
-        let mut metadata = SchemaMetadata::new(
-            1,
-            "test-subject".to_string(),
-            version1,
-            "test_user".to_string(),
-        );
-
-        let version2 = SchemaVersion::new(
-            2,
-            schema_def,
-            "fingerprint2".to_string(),
-            "test_user".to_string(),
-            "V2".to_string(),
-        );
-
-        metadata.add_version(version2);
-
-        assert_eq!(metadata.latest_version, 2);
-        assert_eq!(metadata.versions.len(), 2);
-        assert!(metadata.get_latest_version().is_some());
-        assert_eq!(metadata.get_latest_version().unwrap().version, 2);
+    fn json(text: &str) -> SchemaDefinition {
+        SchemaDefinition::JsonSchema(JsonSchemaDefinition::new(
+            text.into(),
+            format!("fp:{}", text),
+        ))
     }
 
     #[test]
-    fn test_get_version_returns_correct_version() {
-        let schema_def = SchemaDefinition::Number;
-        let version1 = SchemaVersion::new(
-            1,
-            schema_def.clone(),
-            "fp1".to_string(),
-            "user1".to_string(),
-            "First".to_string(),
+    fn raw_bytes_are_the_registered_text() {
+        let text = r#"{ "type": "object" }"#;
+        assert_eq!(json(text).raw_bytes(), text.as_bytes());
+        assert!(SchemaDefinition::Number.raw_bytes().is_empty());
+    }
+
+    #[test]
+    fn latest_tracks_active_versions_and_numbers_are_never_reused() {
+        let mut meta = SubjectMetadata::new(7, "s".into(), &version(1, json("a")));
+        meta.add_version(&version(2, json("b")));
+        assert_eq!(meta.latest_version, 2);
+
+        meta.set_deleted(2);
+        assert_eq!(meta.latest_version, 1);
+        assert_eq!(
+            meta.next_version(),
+            3,
+            "a soft-deleted version keeps its number"
         );
+        assert_eq!(meta.active_version_with_fingerprint("fp:b"), None);
 
-        let mut metadata =
-            SchemaMetadata::new(100, "numbers".to_string(), version1, "user1".to_string());
+        meta.set_deleted(1);
+        assert!(!meta.has_active_versions());
+        assert_eq!(meta.next_version(), 3);
 
-        let version2 = SchemaVersion::new(
-            2,
-            schema_def,
-            "fp2".to_string(),
-            "user2".to_string(),
-            "Second".to_string(),
-        );
-
-        metadata.add_version(version2);
-
-        // Test retrieving specific versions
-        assert!(metadata.get_version(1).is_some());
-        assert_eq!(metadata.get_version(1).unwrap().fingerprint, "fp1");
-        assert!(metadata.get_version(2).is_some());
-        assert_eq!(metadata.get_version(2).unwrap().fingerprint, "fp2");
-        assert!(metadata.get_version(99).is_none());
+        meta.remove_version(2);
+        meta.remove_version(1);
+        assert_eq!(meta.next_version(), 1);
     }
 }

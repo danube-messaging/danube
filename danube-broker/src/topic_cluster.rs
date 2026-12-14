@@ -227,15 +227,44 @@ impl TopicCluster {
                 .await?;
         }
 
-        // 4) add schema subject if provided
+        // 4) bind the schema subject if provided (validation off until configured)
         if let Some(schema_ref) = schema_ref {
-            self.resources
-                .topic
-                .add_topic_schema_subject(topic_name, &schema_ref.subject)
+            self.bind_schema_subject(topic_name, &schema_ref.subject)
                 .await?;
         }
 
         Ok(())
+    }
+
+    /// Bind a topic (the base topic, for a partition) to an existing subject with
+    /// validation policy `none`: `topic create --schema-subject` and producer
+    /// auto-create. An existing binding is left as it is.
+    pub(crate) async fn bind_schema_subject(&self, topic_name: &str, subject: &str) -> Result<()> {
+        if self.resources.schema.get_schema_id(subject).await.is_none() {
+            return Err(anyhow!(
+                "schema subject '{}' is not registered; register it first with `danube schema register`",
+                subject
+            ));
+        }
+        if let Some(existing) = self.resources.topic.get_schema_config(topic_name).await? {
+            if existing.subject != subject {
+                return Err(anyhow!(
+                    "topic '{}' is already bound to schema subject '{}'",
+                    topic_name,
+                    existing.subject
+                ));
+            }
+            return Ok(());
+        }
+        let config = crate::resources::TopicSchemaConfig {
+            subject: subject.to_string(),
+            validation_policy: danube_schema::ValidationPolicy::None,
+            enable_payload_validation: false,
+        };
+        self.resources
+            .topic
+            .store_schema_config(topic_name, &config)
+            .await
     }
 
     /// Posts an unload instruction for a topic without deleting essential metadata.

@@ -108,10 +108,10 @@ impl TopicResources {
         self.store.get_childrens(&path).await.unwrap_or_default()
     }
 
+    /// Delete the topic's schema config. For a partition this is the base topic's key,
+    /// so deleting a partitioned topic (all its partitions) leaves nothing behind.
     pub(crate) async fn delete_topic_schema(&self, topic_name: &str) -> Result<()> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema"]);
-        self.delete(&path).await?;
-
+        self.store.delete(&schema_config_path(topic_name)).await?;
         Ok(())
     }
 
@@ -571,47 +571,34 @@ impl TopicResources {
         }
     }
 
-    /// Store schema subject reference for a topic
-    pub(crate) async fn add_topic_schema_subject(
-        &self,
-        topic_name: &str,
-        schema_subject: &str,
-    ) -> Result<()> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_subject"]);
-        let data = serde_json::to_value(schema_subject)?;
-        self.create(&path, data).await?;
-        Ok(())
-    }
+    // ========== Topic schema binding ==========
+    //
+    // One key per topic: `/topics/{topic}/schema_config`. A partition reads and writes
+    // the key of its base topic, so a partitioned topic is configured once, atomically.
 
-    /// Get schema subject for a topic
-    pub(crate) async fn get_schema_subject(&self, topic_name: &str) -> Option<String> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_subject"]);
-        let value = self.store.get(&path, MetaOptions::None).await.ok()??;
-        serde_json::from_value(value).ok()
-    }
-
-    // ========== Topic Schema Configuration (New) ==========
-
-    /// Store topic schema configuration (subject + validation settings)
+    /// Store the schema config of a topic (of its base topic, for a partition).
     pub(crate) async fn store_schema_config(
         &self,
         topic_name: &str,
         config: &TopicSchemaConfig,
     ) -> Result<()> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_config"]);
         let data = serde_json::to_value(config)?;
-        self.store.put(&path, data, MetaOptions::None).await?;
+        self.store
+            .put(&schema_config_path(topic_name), data, MetaOptions::None)
+            .await?;
         Ok(())
     }
 
-    /// Get topic schema configuration
+    /// The schema config of a topic (of its base topic, for a partition).
     pub(crate) async fn get_schema_config(
         &self,
         topic_name: &str,
     ) -> Result<Option<TopicSchemaConfig>> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_config"]);
-
-        match self.store.get(&path, MetaOptions::None).await? {
+        match self
+            .store
+            .get(&schema_config_path(topic_name), MetaOptions::None)
+            .await?
+        {
             Some(value) => {
                 let config: TopicSchemaConfig = serde_json::from_value(value)
                     .map_err(|e| anyhow!("Failed to deserialize schema config: {}", e))?;
@@ -620,11 +607,54 @@ impl TopicResources {
             None => Ok(None),
         }
     }
+
+    /// Topics (base names) whose schema config binds `subject`.
+    pub(crate) async fn topics_using_subject(&self, subject: &str) -> Result<Vec<String>> {
+        let prefix = format!("{}/", BASE_TOPICS_PATH);
+        let mut topics = Vec::new();
+        for key in self.store.get_childrens(BASE_TOPICS_PATH).await? {
+            let Some(topic) = key
+                .strip_suffix(SCHEMA_CONFIG_SUFFIX)
+                .and_then(|t| t.strip_prefix(&prefix))
+            else {
+                continue;
+            };
+            let topic = format!("/{}", topic);
+            if let Ok(Some(config)) = self.get_schema_config(&topic).await {
+                if config.subject == subject {
+                    topics.push(topic);
+                }
+            }
+        }
+        Ok(topics)
+    }
 }
 
-/// Topic schema configuration
-/// Stores schema subject and validation settings at the topic level
-#[derive(Debug, Clone, Serialize, Deserialize)]
+const SCHEMA_CONFIG_SUFFIX: &str = "/schema_config";
+
+/// The topic whose key holds the schema config: the base topic for a partition.
+pub(crate) fn schema_config_topic(topic_name: &str) -> &str {
+    crate::resources::partition_base(topic_name).unwrap_or(topic_name)
+}
+
+fn schema_config_path(topic_name: &str) -> String {
+    format!(
+        "{}{}{}",
+        BASE_TOPICS_PATH,
+        schema_config_topic(topic_name),
+        SCHEMA_CONFIG_SUFFIX
+    )
+}
+
+/// Topic name from a `/topics/{topic}/schema_config` key, if it is one.
+pub(crate) fn topic_from_schema_config_key(key: &str) -> Option<&str> {
+    key.strip_prefix(BASE_TOPICS_PATH)?
+        .strip_suffix(SCHEMA_CONFIG_SUFFIX)
+        .filter(|t| t.starts_with('/'))
+}
+
+/// Schema binding of a topic: subject plus validation settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopicSchemaConfig {
     /// Schema subject assigned to this topic
     pub subject: String,

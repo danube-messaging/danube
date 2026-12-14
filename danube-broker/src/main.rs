@@ -27,6 +27,7 @@ mod topic;
 mod topic_cluster;
 mod topic_control;
 mod topic_registry;
+mod topic_schema_binding;
 mod utils;
 
 use std::{path::Path, sync::Arc};

@@ -231,11 +231,17 @@ impl TopicAdmin for DanubeAdminImpl {
             "creates a partitioned topic"
         );
 
-        // Convert schema_subject to SchemaReference if provided
-        let schema_ref = req.schema_subject.map(|subject| SchemaReference {
-            subject,
-            version_ref: Some(VersionRef::UseLatest(true)),
-        });
+        // The schema binding is one key on the base topic, written once after every
+        // partition exists. Check the subject first so nothing is created for a typo.
+        let schema_subject = req.schema_subject;
+        if let Some(subject) = &schema_subject {
+            if self.resources.schema.get_schema_id(subject).await.is_none() {
+                return Err(Status::failed_precondition(format!(
+                    "schema subject '{}' is not registered; register it first with `danube schema register`",
+                    subject
+                )));
+            }
+        }
 
         // Dispatch mapping: admin enum (i32) -> core proto enum
         let requested_strategy =
@@ -251,7 +257,7 @@ impl TopicAdmin for DanubeAdminImpl {
             let topic = format!("{}-part-{}", req.base_name, partition_id);
             // Unified create_topic dispatches based on BrokerMode
             if let Err(err) = service
-                .create_topic(&topic, Some(dispatch_strategy), schema_ref.clone())
+                .create_topic(&topic, Some(dispatch_strategy), None)
                 .await
             {
                 let status = Status::not_found(format!(
@@ -263,6 +269,14 @@ impl TopicAdmin for DanubeAdminImpl {
             if let Some(ref settings) = expanded_intent {
                 self.persist_expanded_intent(&topic, settings).await?;
             }
+        }
+
+        if let Some(subject) = &schema_subject {
+            service
+                .topic_cluster
+                .bind_schema_subject(&req.base_name, subject)
+                .await
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
         }
 
         let _ = crate::audit::record_audit_event(
@@ -620,7 +634,7 @@ impl TopicAdmin for DanubeAdminImpl {
         let (validation_policy, payload_validation) =
             match self.resources.topic.get_schema_config(&req.name).await {
                 Ok(Some(cfg)) if !cfg.subject.is_empty() => (
-                    Some(format!("{:?}", cfg.validation_policy).to_lowercase()),
+                    Some(cfg.validation_policy.to_string()),
                     Some(cfg.enable_payload_validation),
                 ),
                 _ => (None, None),
@@ -1898,9 +1912,8 @@ impl DanubeAdminImpl {
         Ok(())
     }
 
-    /// Get schema registry information for a topic
-    ///
-    /// Returns: (schema_subject, schema_id, schema_version, schema_type, compatibility_mode)
+    /// Schema binding of a topic for `topic describe`:
+    /// (subject, schema_id, latest version, schema_type, compatibility_mode).
     async fn get_topic_schema_info(
         &self,
         topic_name: &str,
@@ -1911,44 +1924,22 @@ impl DanubeAdminImpl {
         Option<String>,
         Option<String>,
     ) {
-        // Prefer schema_config (set by configure_topic_schema), falling back to legacy schema_subject.
-        let schema_subject =
-            match resolve_schema_subject_for_topic(&self.resources.topic, topic_name).await {
-                Some(subject) => subject,
-                None => return (None, None, None, None, None),
-            };
-
-        // Get schema details from schema registry
-        let resources = self.resources.clone();
-        let schema_details = resources
-            .schema
-            .get_schema_by_subject(&schema_subject)
-            .await;
-
-        match schema_details {
-            Some(details) => {
-                // Schema found in registry
-                let schema_type = match details.schema_type.as_str() {
-                    "json_schema" => Some("json_schema".to_string()),
-                    "avro" => Some("avro".to_string()),
-                    "protobuf" => Some("protobuf".to_string()),
-                    "string" => Some("string".to_string()),
-                    "bytes" => Some("bytes".to_string()),
-                    other => Some(other.to_string()),
-                };
-
+        let subject = match self.resources.topic.get_schema_config(topic_name).await {
+            Ok(Some(cfg)) => cfg.subject,
+            _ => return (None, None, None, None, None),
+        };
+        match self.resources.schema.get_subject(&subject).await {
+            Ok(Some(stored)) => {
+                let meta = stored.meta;
                 (
-                    Some(schema_subject),
-                    Some(details.schema_id),
-                    Some(details.version),
-                    schema_type,
-                    Some(details.compatibility_mode),
+                    Some(subject),
+                    Some(meta.id),
+                    Some(meta.latest_version),
+                    Some(meta.schema_type.to_string()),
+                    Some(meta.compatibility_mode.to_string()),
                 )
             }
-            None => {
-                // Schema subject exists but not found in registry
-                (Some(schema_subject), None, None, None, None)
-            }
+            _ => (Some(subject), None, None, None, None),
         }
     }
 
@@ -2069,58 +2060,6 @@ mod tests {
         // score and meta only appeared in 1 of 2 samples -> must not be required
         assert!(!req_keys.contains(&"score"));
         assert!(!req_keys.contains(&"meta"));
-    }
-
-    #[tokio::test]
-    async fn resolve_schema_subject_prefers_schema_config_over_legacy_subject() {
-        use super::resolve_schema_subject_for_topic;
-        use crate::metadata_storage::MetadataStorage;
-        use crate::resources::{TopicResources, TopicSchemaConfig};
-        use danube_core::metadata::MemoryStore;
-        use danube_schema::ValidationPolicy;
-
-        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
-        let topic_resources = TopicResources::new(store);
-
-        assert_eq!(
-            resolve_schema_subject_for_topic(&topic_resources, "/ns/orders").await,
-            None
-        );
-
-        topic_resources
-            .store_schema_config(
-                "/ns/orders",
-                &TopicSchemaConfig {
-                    subject: "orders-value".to_string(),
-                    validation_policy: ValidationPolicy::Enforce,
-                    enable_payload_validation: true,
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve_schema_subject_for_topic(&topic_resources, "/ns/orders").await,
-            Some("orders-value".to_string())
-        );
-
-        topic_resources
-            .add_topic_schema_subject("/ns/legacy", "legacy-value")
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve_schema_subject_for_topic(&topic_resources, "/ns/legacy").await,
-            Some("legacy-value".to_string())
-        );
-    }
-}
-
-async fn resolve_schema_subject_for_topic(
-    topic_resources: &crate::resources::TopicResources,
-    topic_name: &str,
-) -> Option<String> {
-    match topic_resources.get_schema_config(topic_name).await {
-        Ok(Some(cfg)) if !cfg.subject.is_empty() => Some(cfg.subject),
-        _ => topic_resources.get_schema_subject(topic_name).await,
     }
 }
 

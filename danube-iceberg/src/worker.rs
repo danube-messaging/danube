@@ -593,7 +593,8 @@ impl TopicWorker {
     /// Returns `true` when:
     /// - No schema has been resolved yet
     /// - The previous resolution attempt failed (transient)
-    /// - Messages carry a `schema_version` higher than the current one
+    /// - Messages carry a `schema_version` higher than the current one, or
+    ///   another `schema_id` (the topic was bound to another subject)
     fn needs_schema_resolve(
         &self,
         schema_mode: &Option<SchemaMode>,
@@ -605,13 +606,16 @@ impl TopicWorker {
         }
 
         if let Some(SchemaMode::Registry {
+            schema_id: current_id,
             schema_version: current,
             ..
         }) = schema_mode
         {
-            messages
-                .iter()
-                .any(|dm| dm.message.schema_version.map_or(false, |v| v > *current))
+            messages.iter().any(|dm| match dm.message.schema_id {
+                Some(id) if id != *current_id => true,
+                Some(_) => dm.message.schema_version.map_or(false, |v| v > *current),
+                None => false,
+            })
         } else {
             false
         }

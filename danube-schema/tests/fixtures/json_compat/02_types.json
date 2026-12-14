@@ -1,0 +1,25 @@
+[
+  {"name": "change field type", "backward": false, "forward": false,
+   "old": {"type": "object", "properties": {"age": {"type": "integer"}}},
+   "new": {"type": "object", "properties": {"age": {"type": "string"}}}},
+
+  {"name": "widen integer to number", "backward": true, "forward": false,
+   "old": {"type": "object", "properties": {"temp": {"type": "integer"}}},
+   "new": {"type": "object", "properties": {"temp": {"type": "number"}}}},
+
+  {"name": "make field nullable", "backward": true, "forward": false,
+   "old": {"type": "object", "properties": {"name": {"type": "string"}}},
+   "new": {"type": "object", "properties": {"name": {"type": ["string", "null"]}}}},
+
+  {"name": "drop null from type array", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"name": {"type": ["string", "null"]}}},
+   "new": {"type": "object", "properties": {"name": {"type": "string"}}}},
+
+  {"name": "add type to untyped field", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"x": {}}},
+   "new": {"type": "object", "properties": {"x": {"type": "string"}}}},
+
+  {"name": "change root type", "backward": false, "forward": false,
+   "old": {"type": "object"},
+   "new": {"type": "array"}}
+]

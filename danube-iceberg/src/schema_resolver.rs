@@ -11,14 +11,13 @@
 //!
 //! ## Schema Type Support
 //!
-//! | Schema Type   | Conversion                              |
-//! |---------------|-----------------------------------------|
-//! | `json_schema` | Parse JSON Schema → Arrow fields        |
-//! | `avro`        | Parse Avro schema → Arrow fields        |
-//! | `bytes`       | Envelope mode (no structured payload)   |
-//! | `string`      | Envelope mode                           |
-//! | `number`      | Envelope mode                           |
-//! | `protobuf`    | Envelope mode (future: proto → Arrow)   |
+//! - `json_schema`: JSON Schema properties become Arrow columns
+//! - `avro`: Avro record fields become Arrow columns
+//! - `number`: one `value` column (Float64)
+//! - `string`: one `value` column (Utf8)
+//! - `bytes`: envelope mode (opaque payload)
+//!
+//! The registry returns each schema exactly as it was registered.
 
 use crate::schema::{PayloadFormat, SchemaMode};
 use arrow_schema::{DataType, Field, Schema as ArrowSchema};
@@ -57,17 +56,28 @@ impl SchemaResolver {
             return Ok(SchemaMode::Envelope);
         }
 
-        // Check first message for schema_id (WarpStream approach: use latest)
-        let schema_id = match messages.iter().find_map(|m| m.schema_id) {
+        // A batch can mix versions (a producer upgraded mid-segment). Use the
+        // subject of the newest message and the highest version seen for it: with
+        // backward-compatible evolution the newest schema covers older rows.
+        let schema_id = match messages.iter().rev().find_map(|m| m.schema_id) {
             Some(id) => id,
             None => {
                 debug!("no schema_id in messages, using envelope mode");
                 return Ok(SchemaMode::Envelope);
             }
         };
-
-        // Use version from the message, default to latest (version 1)
-        let version = messages.iter().find_map(|m| m.schema_version).unwrap_or(1);
+        let Some(version) = messages
+            .iter()
+            .filter(|m| m.schema_id == Some(schema_id))
+            .filter_map(|m| m.schema_version)
+            .max()
+        else {
+            debug!(
+                schema_id,
+                "messages carry no schema_version, using envelope mode"
+            );
+            return Ok(SchemaMode::Envelope);
+        };
 
         // Check cache
         if let Some(cached) = self.cache.get(&(schema_id, version)) {
@@ -122,7 +132,7 @@ impl SchemaResolver {
         );
 
         match info.schema_type.as_str() {
-            "json_schema" | "json" => {
+            "json_schema" => {
                 let definition = info
                     .schema_definition_as_string()
                     .ok_or_else(|| anyhow::anyhow!("json_schema definition is not valid UTF-8"))?;
@@ -151,7 +161,19 @@ impl SchemaResolver {
                     },
                 })
             }
-            // bytes, string, number, protobuf → no structured payload
+            "number" => Ok(SchemaMode::Registry {
+                schema_id,
+                schema_version: version,
+                schema: build_registry_schema(&["value".to_string()], &[DataType::Float64]),
+                payload_format: PayloadFormat::Number,
+            }),
+            "string" => Ok(SchemaMode::Registry {
+                schema_id,
+                schema_version: version,
+                schema: build_registry_schema(&["value".to_string()], &[DataType::Utf8]),
+                payload_format: PayloadFormat::Text,
+            }),
+            // bytes: no structure to promote
             other => {
                 debug!(
                     schema_type = other,
@@ -201,22 +223,8 @@ fn build_registry_schema(field_names: &[String], field_types: &[DataType]) -> Ar
 /// | `object`         | `Struct` (recursive) |
 /// | `array`          | `List` (of items type) |
 fn json_schema_to_arrow_fields(definition: &str) -> anyhow::Result<(Vec<String>, Vec<DataType>)> {
-    let parsed: serde_json::Value = serde_json::from_str(definition)
+    let schema: serde_json::Value = serde_json::from_str(definition)
         .map_err(|e| anyhow::anyhow!("invalid JSON Schema: {}", e))?;
-
-    // The Danube schema registry may wrap the schema in an envelope:
-    //   {"JsonSchema": {"raw_schema": "{...actual JSON Schema...}"}}
-    // Unwrap it if present; otherwise use the value directly.
-    let schema = if let Some(raw) = parsed
-        .get("JsonSchema")
-        .and_then(|j| j.get("raw_schema"))
-        .and_then(|r| r.as_str())
-    {
-        serde_json::from_str(raw)
-            .map_err(|e| anyhow::anyhow!("invalid inner JSON Schema in raw_schema: {}", e))?
-    } else {
-        parsed
-    };
 
     let properties = schema
         .get("properties")
@@ -307,21 +315,8 @@ fn json_schema_type_to_arrow(prop: &serde_json::Value) -> DataType {
 /// | array       | `List` (of items type) |
 /// | map         | `Map<Utf8, V>` |
 fn avro_schema_to_arrow_fields(definition: &str) -> anyhow::Result<(Vec<String>, Vec<DataType>)> {
-    let parsed: serde_json::Value = serde_json::from_str(definition)
+    let schema: serde_json::Value = serde_json::from_str(definition)
         .map_err(|e| anyhow::anyhow!("invalid Avro schema: {}", e))?;
-
-    // Unwrap registry envelope if present:
-    //   {"Avro": {"raw_schema": "{...actual Avro schema...}"}}
-    let schema = if let Some(raw) = parsed
-        .get("Avro")
-        .and_then(|a| a.get("raw_schema"))
-        .and_then(|r| r.as_str())
-    {
-        serde_json::from_str(raw)
-            .map_err(|e| anyhow::anyhow!("invalid inner Avro schema in raw_schema: {}", e))?
-    } else {
-        parsed
-    };
 
     let fields = schema
         .get("fields")

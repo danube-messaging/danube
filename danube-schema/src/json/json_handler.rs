@@ -129,6 +129,16 @@ mod tests {
         assert_eq!(fp1, fp2);
     }
 
+    #[test]
+    fn fingerprint_ignores_key_order() {
+        // Guards against `serde_json/preserve_order` being turned on by feature
+        // unification: canonical JSON must sort keys.
+        assert_eq!(
+            JsonHandler::compute_fingerprint(r#"{"b":1,"a":2}"#),
+            JsonHandler::compute_fingerprint(r#"{"a":2,"b":1}"#)
+        );
+    }
+
     // Schemas come from clients. Compiling one must never read files on the broker
     // host or make network requests (jsonschema's resolve-file / resolve-http).
 
@@ -197,8 +207,7 @@ mod tests {
             "properties": { "name": { "$ref": "#/definitions/name" } }
         }"##;
         JsonHandler::parse(schema.as_bytes()).expect("internal $ref must keep working");
-        let validator =
-            crate::json::json_validator::JsonValidator::new(schema.to_string()).unwrap();
+        let validator = crate::json::json_validator::JsonValidator::new(schema).unwrap();
         use crate::validator::PayloadValidator;
         assert!(validator.validate(br#"{"name": "a"}"#).is_ok());
         assert!(validator.validate(br#"{"name": 1}"#).is_err());

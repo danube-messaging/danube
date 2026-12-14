@@ -24,6 +24,7 @@ fn permission_from_str(s: &str) -> Result<Permission, Status> {
         "ReadPayload" => Ok(Permission::ReadPayload),
         "ManageNamespace" => Ok(Permission::ManageNamespace),
         "ManageTopic" => Ok(Permission::ManageTopic),
+        "ReadSchema" => Ok(Permission::ReadSchema),
         "ManageSchema" => Ok(Permission::ManageSchema),
         "ManageBroker" => Ok(Permission::ManageBroker),
         "ManageCluster" => Ok(Permission::ManageCluster),
@@ -42,6 +43,7 @@ fn permission_to_str(p: &Permission) -> String {
         Permission::ReadPayload => "ReadPayload".into(),
         Permission::ManageNamespace => "ManageNamespace".into(),
         Permission::ManageTopic => "ManageTopic".into(),
+        Permission::ReadSchema => "ReadSchema".into(),
         Permission::ManageSchema => "ManageSchema".into(),
         Permission::ManageBroker => "ManageBroker".into(),
         Permission::ManageCluster => "ManageCluster".into(),
@@ -69,9 +71,9 @@ fn binding_to_proto(b: &Binding) -> BindingDefinition {
 
 fn validate_scope(scope: &str) -> Result<(), Status> {
     match scope {
-        "cluster" | "namespace" | "topic" => Ok(()),
+        "cluster" | "namespace" | "topic" | "schema_subject" => Ok(()),
         other => Err(Status::invalid_argument(format!(
-            "invalid scope: {other} (expected cluster, namespace, or topic)"
+            "invalid scope: {other} (expected cluster, namespace, topic, or schema_subject)"
         ))),
     }
 }

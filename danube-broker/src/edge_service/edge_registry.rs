@@ -185,6 +185,23 @@ impl<S: MetadataStore> EdgeRegistry<S> {
         Ok(bumped)
     }
 
+    /// Edges with at least one topic that uses `schema_subject`.
+    pub(crate) async fn edges_using_subject(&self, schema_subject: &str) -> Result<Vec<String>> {
+        let mut edges = Vec::new();
+        for edge_name in self.list_edge_names().await? {
+            if let Some(state) = self.load_edge_state(&edge_name).await? {
+                let uses = state
+                    .topics
+                    .values()
+                    .any(|t| t.schema_subject.as_deref() == Some(schema_subject));
+                if uses {
+                    edges.push(edge_name);
+                }
+            }
+        }
+        Ok(edges)
+    }
+
     /// Record a heartbeat: writes `last_heartbeat` only when the stored one
     /// is [`HEARTBEAT_PERSIST_SECS`] old or more. Returns whether it wrote.
     pub(crate) async fn touch_heartbeat(&self, edge_name: &str) -> Result<bool> {

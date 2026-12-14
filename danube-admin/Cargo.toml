@@ -10,7 +10,7 @@ repository = "https://github.com/danube-messaging/danube"
 [dependencies]
 danube-client = { path = "../danube-client" }
 danube-core = { path = "../danube-core" }
-jsonschema = { workspace = true }
+danube-schema = { path = "../danube-schema" }
 
 # Shared dependencies
 tokio = { workspace = true }

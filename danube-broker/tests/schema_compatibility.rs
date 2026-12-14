@@ -56,19 +56,20 @@ async fn backward_compatibility_add_optional_field() -> Result<()> {
     Ok(())
 }
 
-/// Test 2: Backward compatibility - removing required field fails
+/// Test 2: Backward compatibility - adding a required field fails
 ///
-/// **What:** Attempts to remove a required field under BACKWARD compatibility mode.
-/// **Why:** Ensures backward compatibility prevents breaking changes that would fail old consumers.
+/// **What:** Adds a required field under `backward` mode.
+/// **Why:** `backward` means every message valid under the old schema is valid under
+/// the new one. Old messages lack the new field, so the new schema would reject them.
 #[tokio::test]
-async fn backward_compatibility_remove_required_field_fails() -> Result<()> {
+async fn backward_compatibility_add_required_field_fails() -> Result<()> {
     let client = test_utils::setup_client().await?;
     let schema_client = client.schema();
 
-    let subject = "backward-remove-field";
+    let subject = "backward-add-required";
 
-    // Version 1: Schema with two required fields (register first to create subject)
-    let schema_v1 = r#"{"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name", "age"]}"#;
+    let schema_v1 =
+        r#"{"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}"#;
     schema_client
         .register_schema(subject)
         .with_type(SchemaType::JsonSchema)
@@ -76,14 +77,12 @@ async fn backward_compatibility_remove_required_field_fails() -> Result<()> {
         .execute()
         .await?;
 
-    // Now set backward compatibility mode
     schema_client
         .set_compatibility_mode(subject, CompatibilityMode::Backward)
         .await?;
 
-    // Version 2: Remove required field (NOT BACKWARD COMPATIBLE)
-    let schema_v2 =
-        r#"{"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}"#;
+    // Version 2: a new required field (NOT BACKWARD COMPATIBLE)
+    let schema_v2 = r#"{"type": "object", "properties": {"name": {"type": "string"}, "email": {"type": "string"}}, "required": ["name", "email"]}"#;
     let result = schema_client
         .register_schema(subject)
         .with_type(SchemaType::JsonSchema)
@@ -93,7 +92,7 @@ async fn backward_compatibility_remove_required_field_fails() -> Result<()> {
 
     assert!(
         result.is_err(),
-        "Removing required field should fail backward compatibility"
+        "Adding a required field should fail backward compatibility"
     );
 
     Ok(())
@@ -142,20 +141,19 @@ async fn forward_compatibility_remove_optional_field() -> Result<()> {
     Ok(())
 }
 
-/// Test 4: Forward compatibility - adding required field fails
+/// Test 4: Forward compatibility - removing a required field fails
 ///
-/// **What:** Attempts to add a required field under FORWARD compatibility mode.
-/// **Why:** Ensures forward compatibility prevents changes that would fail new consumers reading old data.
+/// **What:** Drops a required field under `forward` mode.
+/// **Why:** `forward` means every message valid under the new schema is valid under
+/// the old one. New messages may lack the field, which old readers require.
 #[tokio::test]
-async fn forward_compatibility_add_required_field_fails() -> Result<()> {
+async fn forward_compatibility_remove_required_field_fails() -> Result<()> {
     let client = test_utils::setup_client().await?;
     let schema_client = client.schema();
 
-    let subject = "forward-add-required";
+    let subject = "forward-remove-required";
 
-    // Version 1: Base schema (register first)
-    let schema_v1 =
-        r#"{"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}"#;
+    let schema_v1 = r#"{"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": "integer"}}, "required": ["name", "age"]}"#;
     schema_client
         .register_schema(subject)
         .with_type(SchemaType::JsonSchema)
@@ -163,13 +161,13 @@ async fn forward_compatibility_add_required_field_fails() -> Result<()> {
         .execute()
         .await?;
 
-    // Set forward compatibility mode
     schema_client
         .set_compatibility_mode(subject, CompatibilityMode::Forward)
         .await?;
 
-    // Version 2: Add required field (NOT FORWARD COMPATIBLE)
-    let schema_v2 = r#"{"type": "object", "properties": {"name": {"type": "string"}, "email": {"type": "string"}}, "required": ["name", "email"]}"#;
+    // Version 2: "age" no longer required (NOT FORWARD COMPATIBLE)
+    let schema_v2 =
+        r#"{"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}"#;
     let result = schema_client
         .register_schema(subject)
         .with_type(SchemaType::JsonSchema)
@@ -179,7 +177,7 @@ async fn forward_compatibility_add_required_field_fails() -> Result<()> {
 
     assert!(
         result.is_err(),
-        "Adding required field should fail forward compatibility"
+        "Removing a required field should fail forward compatibility"
     );
 
     Ok(())

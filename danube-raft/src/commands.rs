@@ -45,6 +45,34 @@ pub enum RaftCommand {
 
     /// Atomically increment and return a monotonic counter (e.g., schema IDs).
     AllocateMonotonicId { counter_key: String },
+
+    /// Apply `ops` only if every condition holds, all in one log entry.
+    Txn {
+        conditions: Vec<TxnCheck>,
+        ops: Vec<TxnWrite>,
+    },
+}
+
+/// Precondition of a [`RaftCommand::Txn`]: the key's current value equals `expected`
+/// (`None` means the key must not exist).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TxnCheck {
+    pub key: String,
+    #[serde(with = "opt_json_value_serde")]
+    pub expected: Option<serde_json::Value>,
+}
+
+/// A write of a [`RaftCommand::Txn`].
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub enum TxnWrite {
+    Put {
+        key: String,
+        #[serde(with = "json_value_serde")]
+        value: serde_json::Value,
+    },
+    Delete {
+        key: String,
+    },
 }
 
 /// Versioned value stored in the state machine.
@@ -119,6 +147,10 @@ mod opt_json_value_serde {
 pub enum RaftResponse {
     Ok,
     Value(Option<VersionedValue>),
-    CasFailed { current: Option<VersionedValue> },
+    CasFailed {
+        current: Option<VersionedValue>,
+    },
     AllocatedId(u64),
+    /// A `Txn` condition did not hold; nothing was written.
+    TxnFailed,
 }

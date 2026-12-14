@@ -891,7 +891,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             let request = ConfigureTopicSchemaRequest {
                 topic_name: topic_name.clone(),
                 schema_subject: subject.clone(),
-                validation_policy: validation_policy.to_uppercase(),
+                validation_policy: validation_policy.clone(),
                 enable_payload_validation,
             };
 
@@ -900,13 +900,13 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             if result.success {
                 println!("✅ Schema configuration set for topic '{}'", topic_name);
                 println!("   Schema Subject: {}", subject);
-                println!("   Validation Policy: {}", validation_policy.to_uppercase());
+                println!("   Validation Policy: {}", validation_policy);
                 println!(
                     "   Payload Validation: {}",
                     if enable_payload_validation {
-                        "ENABLED"
+                        "enabled"
                     } else {
-                        "DISABLED"
+                        "disabled"
                     }
                 );
             } else {
@@ -931,7 +931,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
 
             let request = UpdateTopicValidationPolicyRequest {
                 topic_name: topic_name.clone(),
-                validation_policy: policy.to_uppercase(),
+                validation_policy: policy.clone(),
                 enable_payload_validation,
             };
 
@@ -939,13 +939,13 @@ pub async fn handle(cmd: Topics) -> Result<()> {
 
             if result.success {
                 println!("✅ Validation policy updated for topic '{}'", topic_name);
-                println!("   Policy: {}", policy.to_uppercase());
+                println!("   Policy: {}", policy);
                 println!(
                     "   Payload Validation: {}",
                     if enable_payload_validation {
-                        "ENABLED"
+                        "enabled"
                     } else {
-                        "DISABLED"
+                        "disabled"
                     }
                 );
             } else {
@@ -980,7 +980,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 let out = serde_json::json!({
                     "topic": topic_name,
                     "schema_subject": result.schema_subject,
-                    "validation_policy": result.validation_policy.to_uppercase(),
+                    "validation_policy": result.validation_policy,
                     "enable_payload_validation": result.enable_payload_validation,
                     "schema_id": result.schema_id,
                 });
@@ -989,20 +989,17 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 println!("Topic: {}", topic_name);
                 if !result.schema_subject.is_empty() {
                     println!("Schema Subject: {}", result.schema_subject);
-                    println!(
-                        "Validation Policy: {}",
-                        result.validation_policy.to_uppercase()
-                    );
+                    println!("Validation Policy: {}", result.validation_policy);
                     println!(
                         "Payload Validation: {}",
                         if result.enable_payload_validation {
-                            "ENABLED"
+                            "enabled"
                         } else {
-                            "DISABLED"
+                            "disabled"
                         }
                     );
                     if result.schema_id > 0 {
-                        println!("Cached Schema ID: {}", result.schema_id);
+                        println!("Schema ID: {}", result.schema_id);
                     }
                 } else {
                     println!("No schema configured for this topic");

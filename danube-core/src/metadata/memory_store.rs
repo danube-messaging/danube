@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use super::{
     errors::Result,
-    store::{KeyValueVersion, MetaOptions, MetadataStore},
+    store::{KeyValueVersion, MetaOptions, MetadataStore, TxnCondition, TxnOp},
     watch::{WatchEvent, WatchStream},
     MetadataError,
 };
@@ -20,6 +20,8 @@ use tokio::sync::broadcast;
 pub struct MemoryStore {
     inner: Arc<DashMap<String, BTreeMap<String, Value>>>,
     watchers: Arc<DashMap<String, broadcast::Sender<WatchEvent>>>,
+    /// Serializes `transaction` calls so concurrent test writers see all-or-nothing.
+    txn_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl MemoryStore {
@@ -28,6 +30,7 @@ impl MemoryStore {
         Ok(MemoryStore {
             inner: Arc::new(DashMap::new()),
             watchers: Arc::new(DashMap::new()),
+            txn_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -79,6 +82,20 @@ impl MetadataStore for MemoryStore {
     // Return all the paths that are children to the specific path.
     // Returns full paths to match ETCD behavior for production compatibility
     async fn get_childrens(&self, path: &str) -> Result<Vec<String>> {
+        // A path above the map level (e.g. `/schemas`) spans several maps: list them all.
+        if path.trim_end_matches('/').split('/').count() < 3 {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let mut out = Vec::new();
+            for entry in self.inner.iter() {
+                if entry.key().starts_with(&prefix) {
+                    for key in entry.value().keys() {
+                        out.push(format!("{}/{}", entry.key(), key));
+                    }
+                }
+            }
+            out.sort();
+            return Ok(out);
+        }
         let parts: Vec<&str> = path.split('/').skip(3).collect();
         let minimum_path = parts.join("/");
 
@@ -193,6 +210,22 @@ impl MetadataStore for MemoryStore {
             return Ok(false);
         }
         self.put(key, new_value, MetaOptions::None).await?;
+        Ok(true)
+    }
+
+    async fn transaction(&self, conditions: Vec<TxnCondition>, ops: Vec<TxnOp>) -> Result<bool> {
+        let _guard = self.txn_lock.lock().await;
+        for cond in &conditions {
+            if self.get(&cond.key, MetaOptions::None).await? != cond.expected {
+                return Ok(false);
+            }
+        }
+        for op in ops {
+            match op {
+                TxnOp::Put { key, value } => self.put(&key, value, MetaOptions::None).await?,
+                TxnOp::Delete { key } => self.delete(&key).await?,
+            }
+        }
         Ok(true)
     }
 

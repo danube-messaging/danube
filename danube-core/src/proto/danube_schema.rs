@@ -3,13 +3,13 @@
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RegisterSchemaRequest {
-    /// Subject name (defaults to topic name)
+    /// Subject name: no '/', '..', whitespace, or leading '\_'
     #[prost(string, tag = "1")]
     pub subject: ::prost::alloc::string::String,
-    /// "avro", "json_schema", "protobuf", "bytes", "string", "number"
+    /// "json_schema", "avro", "string", "number", "bytes"
     #[prost(string, tag = "2")]
     pub schema_type: ::prost::alloc::string::String,
-    /// Schema content (JSON for Avro/JSON Schema, proto for Protobuf)
+    /// Schema text for json_schema/avro (max 256 KiB); empty for primitives
     #[prost(bytes = "vec", tag = "3")]
     pub schema_definition: ::prost::alloc::vec::Vec<u8>,
     /// Human-readable description
@@ -26,7 +26,7 @@ pub struct RegisterSchemaRequest {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RegisterSchemaResponse {
-    /// Globally unique schema ID
+    /// Schema ID of the subject, shared by all its versions
     #[prost(uint64, tag = "1")]
     pub schema_id: u64,
     /// Version number for this subject
@@ -43,10 +43,10 @@ pub struct RegisterSchemaResponse {
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetSchemaRequest {
-    /// Global schema ID
+    /// Schema ID of a subject
     #[prost(uint64, tag = "1")]
     pub schema_id: u64,
-    /// Optional version, if omitted returns latest
+    /// Version (soft-deleted ones included); omitted: latest active
     #[prost(uint32, optional, tag = "2")]
     pub version: ::core::option::Option<u32>,
 }
@@ -60,6 +60,7 @@ pub struct GetSchemaResponse {
     pub version: u32,
     #[prost(string, tag = "3")]
     pub subject: ::prost::alloc::string::String,
+    /// schema_definition (field 5) holds the exact bytes that were registered
     #[prost(string, tag = "4")]
     pub schema_type: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "5")]
@@ -148,11 +149,38 @@ pub struct DeleteSchemaVersionRequest {
     pub subject: ::prost::alloc::string::String,
     #[prost(uint32, tag = "2")]
     pub version: u32,
+    /// Remove the body; default is a soft delete
+    #[prost(bool, tag = "3")]
+    pub permanent: bool,
+    /// Allow a permanent delete of the last version of a subject still in use
+    #[prost(bool, tag = "4")]
+    pub force: bool,
 }
 /// Response for delete operation
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DeleteSchemaVersionResponse {
+    #[prost(bool, tag = "1")]
+    pub success: bool,
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+}
+/// Request to delete every version of a subject
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeleteSubjectRequest {
+    #[prost(string, tag = "1")]
+    pub subject: ::prost::alloc::string::String,
+    /// Remove the subject and its schema id; default is a soft delete
+    #[prost(bool, tag = "2")]
+    pub permanent: bool,
+    /// Allow a permanent delete while topics or edges still use the subject
+    #[prost(bool, tag = "3")]
+    pub force: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DeleteSubjectResponse {
     #[prost(bool, tag = "1")]
     pub success: bool,
     #[prost(string, tag = "2")]
@@ -241,7 +269,7 @@ pub struct GetTopicSchemaConfigResponse {
     /// Whether payload validation is enabled
     #[prost(bool, tag = "3")]
     pub enable_payload_validation: bool,
-    /// Cached schema_id for the subject
+    /// Schema ID of the subject (0 when unbound or unregistered)
     #[prost(uint64, tag = "4")]
     pub schema_id: u64,
 }
@@ -253,15 +281,15 @@ pub struct ListSubjectsRequest {}
 pub struct SubjectSummary {
     #[prost(string, tag = "1")]
     pub subject: ::prost::alloc::string::String,
-    /// "avro", "json_schema", "protobuf", "bytes", "string", "number"
+    /// "json_schema", "avro", "string", "number", "bytes"
     #[prost(string, tag = "2")]
     pub schema_type: ::prost::alloc::string::String,
     #[prost(uint32, tag = "3")]
     pub latest_version: u32,
-    /// "NONE", "BACKWARD", "FORWARD", "FULL"
+    /// "none", "backward", "forward", "full"
     #[prost(string, tag = "4")]
     pub compatibility_mode: ::prost::alloc::string::String,
-    /// Latest schema ID
+    /// Schema ID of the subject
     #[prost(uint64, tag = "5")]
     pub schema_id: u64,
     #[prost(string, repeated, tag = "6")]
@@ -496,7 +524,7 @@ pub mod schema_registry_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Delete a specific schema version
+        /// Delete a schema version: soft by default (hidden, still readable by id + version)
         pub async fn delete_schema_version(
             &mut self,
             request: impl tonic::IntoRequest<super::DeleteSchemaVersionRequest>,
@@ -523,6 +551,33 @@ pub mod schema_registry_client {
                         "danube_schema.SchemaRegistry",
                         "DeleteSchemaVersion",
                     ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Delete every version of a subject: soft by default, permanent removes its schema id
+        pub async fn delete_subject(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DeleteSubjectRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DeleteSubjectResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_schema.SchemaRegistry/DeleteSubject",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("danube_schema.SchemaRegistry", "DeleteSubject"),
                 );
             self.inner.unary(req, path, codec).await
         }
@@ -727,12 +782,20 @@ pub mod schema_registry_server {
             tonic::Response<super::CheckCompatibilityResponse>,
             tonic::Status,
         >;
-        /// Delete a specific schema version
+        /// Delete a schema version: soft by default (hidden, still readable by id + version)
         async fn delete_schema_version(
             &self,
             request: tonic::Request<super::DeleteSchemaVersionRequest>,
         ) -> std::result::Result<
             tonic::Response<super::DeleteSchemaVersionResponse>,
+            tonic::Status,
+        >;
+        /// Delete every version of a subject: soft by default, permanent removes its schema id
+        async fn delete_subject(
+            &self,
+            request: tonic::Request<super::DeleteSubjectRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DeleteSubjectResponse>,
             tonic::Status,
         >;
         /// Set or update compatibility mode for a subject
@@ -1116,6 +1179,51 @@ pub mod schema_registry_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = DeleteSchemaVersionSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_schema.SchemaRegistry/DeleteSubject" => {
+                    #[allow(non_camel_case_types)]
+                    struct DeleteSubjectSvc<T: SchemaRegistry>(pub Arc<T>);
+                    impl<
+                        T: SchemaRegistry,
+                    > tonic::server::UnaryService<super::DeleteSubjectRequest>
+                    for DeleteSubjectSvc<T> {
+                        type Response = super::DeleteSubjectResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::DeleteSubjectRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as SchemaRegistry>::delete_subject(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = DeleteSubjectSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

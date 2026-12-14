@@ -15,7 +15,7 @@ impl DanubeMcpServer {
     /// Automatically performs compatibility checking against existing versions based on the subject's
     /// compatibility mode.
     ///
-    /// Schema types: "json_schema" (JSON Schema), "avro" (Apache Avro), "protobuf" (Protocol Buffers).
+    /// Schema types: "json_schema", "avro", "string", "number" and "bytes" (the last three take no definition).
     /// Returns schema ID, version number, and fingerprint. Use this before configure_topic_schema.
     #[tool(annotations(
         read_only_hint = false,
@@ -37,7 +37,7 @@ impl DanubeMcpServer {
     /// and fingerprint for the most recent version.
     ///
     /// Use this to inspect schema definitions before registering updates or configuring topics.
-    /// The schema definition is returned as-is (JSON, Avro, or Protobuf format).
+    /// The schema definition is returned as-is (JSON Schema or Avro; empty for string, number and bytes).
     #[tool(annotations(
         read_only_hint = true,
         destructive_hint = false,
@@ -96,7 +96,7 @@ impl DanubeMcpServer {
 
     /// Get the current compatibility mode for a schema subject.
     ///
-    /// Returns the compatibility mode: NONE, BACKWARD, FORWARD, or FULL.
+    /// Returns the compatibility mode: none, backward, forward, or full.
     /// This mode determines how strictly schema evolution is enforced.
     ///
     /// Use this to understand what schema changes are allowed before attempting updates.
@@ -135,30 +135,30 @@ impl DanubeMcpServer {
         Ok(Self::tool_result(output))
     }
 
-    /// Delete a specific version of a schema.
+    /// Delete a schema version, or a whole subject when no version is given.
     ///
-    /// WARNING: This operation may break topics or consumers using this schema version.
-    /// Side effects: Permanently removes the schema version from the registry.
-    ///
-    /// Use with extreme caution. Verify no topics are using this version with get_topic_schema_config.
-    /// Typically used to clean up test/development schemas or unused versions.
+    /// Soft by default: the version is hidden from listings and "latest", but stored
+    /// messages that use it stay decodable by id and version, and re-registering it
+    /// later continues the same schema_id. permanent = true removes it; a permanent
+    /// delete of a subject (or its last version) that topics or edges use needs force.
+    /// Requires confirm_destructive = true.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,
         idempotent_hint = false,
         open_world_hint = false
     ))]
-    async fn delete_schema_version(
+    async fn delete_schema(
         &self,
-        Parameters(params): Parameters<tools::schemas::DeleteSchemaVersionParams>,
+        Parameters(params): Parameters<tools::schemas::DeleteSchemaParams>,
     ) -> Result<CallToolResult, McpError> {
-        let output = tools::schemas::delete_schema_version(&self.client, params).await;
+        let output = tools::schemas::delete_schema(&self.client, params).await;
         Ok(Self::tool_result(output))
     }
 
     /// List all registered schema subjects.
     ///
-    /// Returns a summary of every schema subject: name, type (json_schema/avro/protobuf),
+    /// Returns a summary of every schema subject: name, type (json_schema/avro/string/number/bytes),
     /// latest version number, schema ID, compatibility mode, and tags.
     ///
     /// Use this for a quick overview of all schemas in the registry before drilling into

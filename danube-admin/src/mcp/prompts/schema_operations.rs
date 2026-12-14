@@ -84,10 +84,10 @@ Use `get_schema_compatibility_mode` with subject="{subject}" to see the current 
 
 | Mode | Rule | Safe Changes |
 |------|------|-------------|
-| BACKWARD | New schema can read old data | Add optional fields, widen types |
-| FORWARD | Old schema can read new data | Remove optional fields, narrow types |
-| FULL | Both directions must hold | Only additive changes with defaults |
-| NONE | No checks | Any change (development only) |
+| backward | New schema can read old data | Add optional fields, widen types |
+| forward | Old schema can read new data | Remove optional fields, narrow types |
+| full | Both directions must hold | Only additive changes with defaults |
+| none | No checks | Any change (development only) |
 
 ## Step 5: Check Compatibility BEFORE Registering
 Use `check_schema_compatibility` to validate your new schema:
@@ -117,9 +117,9 @@ Use `get_schema` with subject="{subject}" to confirm:
 ## If Compatibility Check Fails
 
 1. **Adjust the schema** to be compatible (preferred):
-   - BACKWARD: add fields with defaults, make required fields optional
-   - FORWARD: remove optional fields only
-   - FULL: only additive changes with defaults
+   - backward: add fields with defaults, make required fields optional
+   - forward: remove optional fields only
+   - full: only additive changes with defaults
 2. **Change compatibility mode** (admin-only, risky):
    - Use `set_schema_compatibility_mode` — but coordinate with ALL teams using this subject first
 3. **Create a new subject** (for breaking changes):
@@ -128,7 +128,7 @@ Use `get_schema` with subject="{subject}" to confirm:
 
 ## Safety Reminders
 - **Always check compatibility before registering** — saves time and prevents surprises
-- **Rollback**: use `delete_schema_version` if needed (may break consumers on that version)
+- **Rollback**: use `delete_schema` with the version (a soft delete; stored messages stay decodable)
 - **Test first**: evolve schemas in dev/staging before production
 - **Document**: use the description field to explain what changed in each version"#,
     )

@@ -4,8 +4,8 @@
 //! - Configure topic with schema subject
 //! - Set validation policy (None, Warn, Enforce)
 //! - Enable/disable payload validation
-//! - First producer privilege
-//! - Admin override
+//! - A producer that auto-creates a topic binds it to its subject (policy `none`)
+//! - A producer never binds an existing topic; a different subject is rejected
 
 use anyhow::Result;
 use danube_client::SchemaType;
@@ -13,12 +13,13 @@ use danube_client::SchemaType;
 #[path = "test_utils.rs"]
 mod test_utils;
 
-/// Test 1: First producer privilege - assigns schema to topic
+/// Test 1: Auto-create binds the topic to the producer's subject
 ///
-/// **What:** First producer with schema subject automatically configures the topic.
-/// **Why:** Validates that the first producer privilege works when no admin configuration exists.
+/// **What:** A producer with a schema subject auto-creates the topic.
+/// **Why:** Topic creation writes the binding to Raft (`schema_config`), so the next
+/// producer with the same subject is accepted.
 #[tokio::test]
-async fn first_producer_assigns_schema() -> Result<()> {
+async fn auto_created_topic_is_bound_to_producer_subject() -> Result<()> {
     let client = test_utils::setup_client().await?;
     let topic = test_utils::unique_topic("/default/first_producer");
     let schema_client = client.schema();
@@ -32,7 +33,7 @@ async fn first_producer_assigns_schema() -> Result<()> {
         .execute()
         .await?;
 
-    // First producer - should assign schema to topic
+    // First producer auto-creates the topic, bound to "first-schema"
     let mut producer1 = client
         .new_producer()
         .with_topic(&topic)
@@ -60,8 +61,8 @@ async fn first_producer_assigns_schema() -> Result<()> {
 
 /// Test 2: Second producer with different schema fails
 ///
-/// **What:** First producer assigns schema, second producer tries different schema.
-/// **Why:** Validates that topic schema is enforced after first producer assignment.
+/// **What:** The topic is bound to schema-a at creation; a producer asks for schema-b.
+/// **Why:** A producer's subject must match the topic's binding (failed_precondition).
 #[tokio::test]
 async fn second_producer_different_schema_fails() -> Result<()> {
     let client = test_utils::setup_client().await?;
@@ -122,7 +123,7 @@ async fn producer_without_schema_can_connect() -> Result<()> {
     let topic = test_utils::unique_topic("/default/no_schema_allowed");
     let schema_client = client.schema();
 
-    // Register and assign schema via first producer
+    // Register; the first producer auto-creates and binds the topic
     let schema = r#"{"type": "object", "properties": {"x": {"type": "number"}}}"#;
     schema_client
         .register_schema("optional-schema")
