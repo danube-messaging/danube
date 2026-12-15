@@ -1,29 +1,41 @@
-## Unreleased
+<!-- v0.22.0 START -->
+## v0.22.0 - 2026-12-15
 
-### ⚠️ Breaking: schema registry v2
+**The schema registry is rebuilt: an incompatible schema version is refused when it is registered, old messages stay readable, and topic rules apply across the cluster.**
 
-The registry was rebuilt for correctness. Old registry data and old clients do not carry over: re-register your schemas on a fresh cluster, and update clients and the CLI together with the brokers.
+### 🛡️ Breaking changes stopped before they ship
 
 ```bash
 danube schema register orders --schema-type json_schema --file orders.json
-danube schema register temperature --schema-type number      # no definition for primitives
 danube schema check orders --schema-type json_schema --file v2.json || echo "breaking change"
-danube schema delete orders --version 1 --confirm             # soft delete, stays decodable
-danube schema list
+danube topic schema configure /default/orders --subject orders --validation-policy enforce
 ```
 
-* **Protobuf is removed.** Types: `json_schema`, `avro`, `string`, `number` (UTF-8 decimal text such as `21.5`) and `bytes`, one spelling each. Modes and policies are lowercase (`backward`, `enforce`).
-* **Schemas travel exactly as registered.** The API returns the schema text you registered, not an internal wrapper. Avro payloads are raw datums (`to_avro_datum`), with no container header or magic byte.
-* **JSON Schema compatibility is real.** `backward` means every message valid under the old schema is valid under the new one, `forward` the reverse, `full` both. Adding a required field now fails `backward`; changing a type, enum or `const` is caught. Changes the checker cannot prove safe are reported as incompatible.
-* **Safe deletes.** `danube schema delete` is soft by default: the version leaves listings and "latest", but stored messages stay decodable. `--permanent` removes it, and refuses while topics or edges use the subject unless `--force`. New `DeleteSubject` RPC.
-* **Topic bindings live in Raft only** (`/schema_bindings/{namespace}/{topic}`, once per partitioned topic, a prefix that holds only bindings) and can be changed from any broker; the owning broker applies them live. A producer no longer binds an existing topic, and a producer with another subject is refused (`FailedPrecondition`). A topic created with `--schema-subject` starts with policy `none`.
-* **Clearer errors.** A message rejected by its schema returns `InvalidArgument` (was `PermissionDenied`). Registry errors map to `InvalidArgument`, `NotFound`, `FailedPrecondition` and `Aborted`.
-* **RBAC:** reading schemas needs any data-plane permission or the new `ReadSchema`; changing them needs `ManageSchema` on the `schema_subject` scope or the cluster.
-* **Limits:** schemas up to 256 KiB; subject names without `/`, `..`, whitespace or a leading `_`.
-* **CLI:** `schema list-subjects` is now `schema list`; `schema get --subject S --version V` (soft-deleted versions too); `schema check` exits 1 when incompatible and supports `--output json`; `danube produce` takes JSON for an Avro subject and encodes it; `--schema-type` takes `json_schema` (not `json-schema` or `int64`); `danube consume` decodes Avro and validates against the exact version each message was written with.
-* **Lakehouse:** `number` and `string` subjects export a typed `value` column; a corrupt Avro message becomes a row of nulls instead of failing the batch; mixed-version batches use the newest version; a table created without a schema keeps exporting raw payloads after the topic gets one (use a new table for typed columns), instead of stalling after a restart or topic move.
-* **Rust client:** `SchemaType::Protobuf` removed; new `list_subjects`, `delete_version`, `delete_subject` and `get_subject_version`; a producer resolves its schema before it registers with the broker, and rejects version 0.
-* **Metadata reads after a write** on a follower now see the write (the follower waits until it has applied it).
+* **Real compatibility checks** for JSON Schema and Avro (`backward`, `forward`, `full`): adding a required field or changing a type is caught. `danube schema check` exits 1 on a breaking change, so CI can block it.
+* **Topic rules apply everywhere.** Change a topic's schema or policy through any broker; it takes effect at once, without a restart, and covers every partition. Producers no longer change a topic's binding.
+
+### 📜 Old messages stay readable
+
+* Every message names the exact schema version it was written with, and readers decode it with that version.
+* **Safe deletes.** `danube schema delete` is soft by default: the version is hidden, stored messages still decode. `--permanent` refuses while topics or edges use the subject, unless `--force`.
+
+### 🧩 Avro and simple types that work as expected
+
+* Schemas come back exactly as registered, and Avro payloads are plain Avro datums. `danube produce` encodes JSON for an Avro subject; `danube consume` decodes it.
+* `number` and `string` subjects are validated, and the lakehouse exports them as a typed `value` column.
+
+### 🔒 Access that fits teams
+
+* Apps that produce or consume can read schemas. `ReadSchema` gives read-only access, and `ManageSchema` can be scoped to one subject (`--scope schema_subject`).
+
+### ⚠️ Upgrade notes
+
+* **Clean break:** registry data and clients from 0.21 do not carry over. Re-register schemas on a fresh cluster and upgrade brokers, the CLI and clients together (Rust `danube-client` 0.22; the Go, Java and Python clients follow in their next releases).
+* **Protobuf is removed.** Schema types are `json_schema`, `avro`, `string`, `number` and `bytes`; modes and policies are lowercase (`backward`, `enforce`).
+* **CLI:** `schema list-subjects` is now `schema list`, and `--schema-type` takes `json_schema` (not `json-schema`).
+* A message rejected by its schema now returns `InvalidArgument` (was `PermissionDenied`).
+* **Lakehouse:** a table created before its topic had a schema keeps exporting raw payloads; use a new table for typed columns.
+<!-- v0.22.0 END -->
 
 <!-- v0.21.0 START -->
 ## v0.21.0 - 2026-12-13
