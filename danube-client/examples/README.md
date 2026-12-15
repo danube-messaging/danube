@@ -358,7 +358,7 @@ let schema_client = client.schema();
 // 2. Register schema
 let schema_id = schema_client
     .register_schema("my-subject")
-    .with_type(SchemaType::Avro)  // Type-safe enum: Avro, JsonSchema, Protobuf, etc.
+    .with_type(SchemaType::Avro)  // Type-safe enum: Avro, JsonSchema, String, Number, Bytes
     .with_schema_data(schema_bytes)
     .execute()
     .await?;

@@ -12,7 +12,7 @@ An async Rust client library for interacting with Danube Messaging platform.
 - **Key-Based Routing** - Tag messages with routing keys via `send_with_key()` for key-affinity dispatch
 - **Partitioned Topics** - Distribute messages across multiple partitions for horizontal scaling
 - **Reliable Dispatch** - Guaranteed message delivery with persistence (WAL + cloud storage)
-- **Schema Integration** - Type-safe messaging with automatic validation (Bytes, String, Number, Avro, JSON Schema, Protobuf)
+- **Schema Integration** - Type-safe messaging with automatic validation (Bytes, String, Number, Avro, JSON Schema)
 
 ### 📥 Consumer & Workflow Capabilities
 
@@ -29,7 +29,7 @@ An async Rust client library for interacting with Danube Messaging platform.
 
 ### 🔐 Schema Registry
 
-- **Schema Management** - Register, version, and retrieve schemas (JSON Schema, Avro, Protobuf)
+- **Schema Management** - Register, version, retrieve and delete schemas (JSON Schema, Avro, String, Number, Bytes); soft deletes keep stored messages decodable
 - **Compatibility Checking** - Validate schema evolution (Backward, Forward, Full, None modes)
 - **Type Safety** - Automatic validation against registered schemas
 - **Schema Evolution** - Safe schema updates with compatibility enforcement

@@ -11,7 +11,7 @@ A messaging and event-streaming platform plus agent-coordination primitives, shi
 - `danube-core`: shared types, protobuf/gRPC definitions, `MetadataStore` trait, topic paths, JWT helpers. Depends on nothing internal.
 - `danube-raft`: embedded openraft + redb metadata store (`MetadataStore` impl, TTL keys, bootstrap/join).
 - `danube-persistent-storage`: per-topic WAL, segment export to shared FS / object store, Valkey write buffer, recovery.
-- `danube-schema`: schema registry logic (JSON Schema, Avro, Protobuf, compatibility).
+- `danube-schema`: schema registry logic (JSON Schema, Avro, simple types, compatibility, payload validation).
 - `danube-client`: async Rust SDK (producer, consumer, lookup/redirect, agent primitives).
 - `danube-edge`: MQTT gateway + WAL-backed replicator for `danube up edge`.
 - `danube-iceberg`: feature-gated lakehouse export (sealed segments to Parquet + Iceberg).

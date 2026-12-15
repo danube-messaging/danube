@@ -18,7 +18,7 @@ pub fn prompts() -> Vec<Prompt> {
                 .with_description("Schema subject name to evolve")
                 .with_required(true),
             PromptArgument::new("schema_type")
-                .with_description("Schema type: json_schema, avro, protobuf, string, or bytes (optional)")
+                .with_description("Schema type: json_schema, avro, string, number, or bytes (optional)")
                 .with_required(false),
         ]),
     )
@@ -68,7 +68,7 @@ Please guide me through this workflow:
 Before starting, understand two separate policy layers:
 
 - **Compatibility mode** is set at the **subject** level. It governs schema evolution — what changes are allowed between versions. Applies to ALL topics using this subject.
-- **Validation policy** is set at the **topic** level (NONE / WARN / ENFORCE). It controls whether the broker validates incoming messages. Different topics can use the same subject with different enforcement levels.
+- **Validation policy** is set at the **topic** level (none / warn / enforce). It controls whether the broker validates incoming messages. Different topics can use the same subject with different enforcement levels.
 
 ## Step 1: Discover Existing Schemas
 Use `list_subjects` to see all registered subjects and quickly check if "{subject}" already exists.
