@@ -791,6 +791,19 @@ impl AdminGrpcClient {
         self.execute_with_timeout(fut).await
     }
 
+    pub async fn delete_subject(
+        &self,
+        req: danube_schema::DeleteSubjectRequest,
+    ) -> Result<danube_schema::DeleteSubjectResponse> {
+        let mut client =
+            danube_schema::schema_registry_client::SchemaRegistryClient::with_interceptor(
+                self.channel.clone(),
+                self.auth_interceptor(),
+            );
+        let fut = async move { client.delete_subject(req).await };
+        self.execute_with_timeout(fut).await
+    }
+
     pub async fn configure_topic_schema(
         &self,
         req: danube_schema::ConfigureTopicSchemaRequest,

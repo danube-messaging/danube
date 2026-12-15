@@ -157,7 +157,7 @@ async fn main() -> Result<()> {
     println!("   Key takeaways:");
     println!("   • Adding optional fields: ✅ Compatible (backward)");
     println!("   • Adding required fields without default: ❌ Incompatible");
-    println!("   • Compatibility mode: BACKWARD (default)");
+    println!("   • Compatibility mode: backward (default)");
     println!("   • Backward = new schema can read old data");
 
     println!("\n✅ SUCCESS: Schema evolution example completed!");

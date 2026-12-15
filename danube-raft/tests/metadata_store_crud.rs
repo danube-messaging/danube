@@ -347,3 +347,95 @@ async fn compare_and_swap_writes_only_on_match() {
         Some(json!({"v": 3}))
     );
 }
+
+/// **What**: `transaction` applies all writes only when every condition holds.
+///
+/// **Why**: The schema registry writes a subject's metadata, a version body and the
+/// schema-id index together. Two concurrent registrations must never interleave and
+/// leave a version body that does not match the metadata.
+///
+/// **Checks**:
+/// - absent conditions create several keys at once
+/// - a failed condition writes nothing, not even the ops whose keys were unconditioned
+/// - a matching `equals` condition applies puts and deletes together
+#[tokio::test]
+async fn transaction_is_all_or_nothing() {
+    use danube_core::metadata::{TxnCondition, TxnOp};
+
+    let (node, _tmp) = common::start_cluster().await;
+    let store = &node.store;
+    let meta = "/schemas/orders/metadata";
+    let v1 = "/schemas/orders/versions/1";
+    let idx = "/schemas/_index/by_id/1";
+
+    let applied = store
+        .transaction(
+            vec![TxnCondition::absent(meta), TxnCondition::absent(v1)],
+            vec![
+                TxnOp::Put {
+                    key: meta.into(),
+                    value: json!({"latest": 1}),
+                },
+                TxnOp::Put {
+                    key: v1.into(),
+                    value: json!({"body": "a"}),
+                },
+                TxnOp::Put {
+                    key: idx.into(),
+                    value: json!({"subject": "orders"}),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(applied);
+    assert_eq!(
+        store.get(v1, MetaOptions::None).await.unwrap(),
+        Some(json!({"body": "a"}))
+    );
+
+    // A stale metadata value fails the whole transaction.
+    let applied = store
+        .transaction(
+            vec![TxnCondition::equals(meta, json!({"latest": 0}))],
+            vec![
+                TxnOp::Put {
+                    key: meta.into(),
+                    value: json!({"latest": 2}),
+                },
+                TxnOp::Put {
+                    key: "/schemas/orders/versions/2".into(),
+                    value: json!({"body": "b"}),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(!applied);
+    assert_eq!(
+        store.get(meta, MetaOptions::None).await.unwrap(),
+        Some(json!({"latest": 1}))
+    );
+    assert!(store
+        .get("/schemas/orders/versions/2", MetaOptions::None)
+        .await
+        .unwrap()
+        .is_none());
+
+    // A matching condition applies puts and deletes together.
+    let applied = store
+        .transaction(
+            vec![TxnCondition::equals(meta, json!({"latest": 1}))],
+            vec![
+                TxnOp::Delete { key: meta.into() },
+                TxnOp::Delete { key: v1.into() },
+                TxnOp::Delete { key: idx.into() },
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(applied);
+    for key in [meta, v1, idx] {
+        assert!(store.get(key, MetaOptions::None).await.unwrap().is_none());
+    }
+}

@@ -593,7 +593,8 @@ impl TopicWorker {
     /// Returns `true` when:
     /// - No schema has been resolved yet
     /// - The previous resolution attempt failed (transient)
-    /// - Messages carry a `schema_version` higher than the current one
+    /// - Messages carry a `schema_version` higher than the current one, or
+    ///   another `schema_id` (the topic was bound to another subject)
     fn needs_schema_resolve(
         &self,
         schema_mode: &Option<SchemaMode>,
@@ -605,13 +606,16 @@ impl TopicWorker {
         }
 
         if let Some(SchemaMode::Registry {
+            schema_id: current_id,
             schema_version: current,
             ..
         }) = schema_mode
         {
-            messages
-                .iter()
-                .any(|dm| dm.message.schema_version.map_or(false, |v| v > *current))
+            messages.iter().any(|dm| match dm.message.schema_id {
+                Some(id) if id != *current_id => true,
+                Some(_) => dm.message.schema_version.is_some_and(|v| v > *current),
+                None => false,
+            })
         } else {
             false
         }
@@ -627,7 +631,11 @@ impl TopicWorker {
     ) {
         let stream_msgs: Vec<_> = messages.iter().map(|dm| dm.message.clone()).collect();
 
-        match self.resolve_schema_with_retry(&stream_msgs).await {
+        let resolved = match self.resolve_schema_with_retry(&stream_msgs).await {
+            Ok(mode) => self.keep_envelope_table(mode, fq_topic).await,
+            Err(e) => Err(e),
+        };
+        match resolved {
             Ok(mode) => {
                 let mode_label = match &mode {
                     SchemaMode::Envelope => "envelope",
@@ -658,6 +666,41 @@ impl TopicWorker {
                 *schema_mode = Some(SchemaMode::Envelope);
             }
         }
+    }
+
+    /// A table first written in envelope mode stays in envelope mode.
+    ///
+    /// Its `payload` column is required, and typed batches do not carry it, so
+    /// writing them would fail on every retry and stall the export. This happens when
+    /// a topic is bound to a schema after its export started, and the worker restarts
+    /// or moves. Typed columns for such a topic need a new table. Parquet-only exports
+    /// have no table to check.
+    async fn keep_envelope_table(
+        &self,
+        mode: SchemaMode,
+        fq_topic: &str,
+    ) -> anyhow::Result<SchemaMode> {
+        let (SchemaMode::Registry { .. }, Some(tm)) = (&mode, self.table_manager.as_ref()) else {
+            return Ok(mode);
+        };
+        let table = tm
+            .load_table_if_exists(&self.topic_config.namespace, &self.topic_config.table_name)
+            .await?;
+        let mode = schema::mode_for_table(
+            mode,
+            table
+                .as_ref()
+                .map(|t| t.metadata().current_schema().as_ref()),
+        );
+        if matches!(mode, SchemaMode::Envelope) {
+            warn!(
+                topic = %fq_topic,
+                table = %self.topic_config.table_name,
+                "messages carry a schema, but the table was created without one: \
+                 exporting raw payloads; use a new table for typed columns"
+            );
+        }
+        Ok(mode)
     }
 
     /// Resolve schema with exponential backoff retries.

@@ -1,6 +1,7 @@
 mod common;
 use assert_cmd::assert::OutputAssertExt;
 use common::*;
+use predicates::prelude::PredicateBooleanExt;
 use rand::Rng;
 use std::fs;
 
@@ -44,7 +45,7 @@ use std::fs;
 ///     ETCD Metadata
 ///         ├─→ /schemas/{subject}/compatibility
 ///         ├─→ /schemas/{subject}/versions/{version}
-///         └─→ /topics/{name}/schema_config
+///         └─→ /schema_bindings/{namespace}/{name}
 /// ```
 #[test]
 fn schema_admin_operations() {
@@ -95,7 +96,7 @@ fn schema_admin_operations() {
         .success();
 
     // ============================================================================
-    // STEP 1: Get compatibility mode (should be default: BACKWARD)
+    // STEP 1: Get compatibility mode (should be default: backward)
     // Tests: schemas get-compatibility command
     // ============================================================================
     let mut get_compat_cmd = cli();
@@ -109,7 +110,7 @@ fn schema_admin_operations() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("BACKWARD"));
+        .stdout(predicates::str::contains("backward"));
 
     // ============================================================================
     // STEP 2: Set compatibility mode to FULL (admin operation)
@@ -126,8 +127,8 @@ fn schema_admin_operations() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("Compatibility mode set"))
-        .stdout(predicates::str::contains("FULL"));
+        .stdout(predicates::str::contains("Compatibility mode of"))
+        .stdout(predicates::str::contains("full"));
 
     // Verify the change
     let mut verify_compat_cmd = cli();
@@ -135,7 +136,7 @@ fn schema_admin_operations() {
         .args(["schema", "get-compatibility", schema_subject])
         .assert()
         .success()
-        .stdout(predicates::str::contains("FULL"));
+        .stdout(predicates::str::contains("full"));
 
     // ============================================================================
     // STEP 3: Create topic and configure schema with validation policy
@@ -167,8 +168,8 @@ fn schema_admin_operations() {
         .success()
         .stdout(predicates::str::contains("Schema configuration set"))
         .stdout(predicates::str::contains(schema_subject))
-        .stdout(predicates::str::contains("ENFORCE"))
-        .stdout(predicates::str::contains("ENABLED"));
+        .stdout(predicates::str::contains("enforce"))
+        .stdout(predicates::str::contains("enabled"));
 
     // ============================================================================
     // STEP 4: Get topic schema configuration
@@ -185,7 +186,7 @@ fn schema_admin_operations() {
     let config: serde_json::Value = serde_json::from_str(&config_body).expect("valid JSON");
 
     assert_eq!(config["schema_subject"].as_str().unwrap(), schema_subject);
-    assert_eq!(config["validation_policy"].as_str().unwrap(), "ENFORCE");
+    assert_eq!(config["validation_policy"].as_str().unwrap(), "enforce");
     assert_eq!(config["enable_payload_validation"].as_bool().unwrap(), true);
 
     // ============================================================================
@@ -206,7 +207,7 @@ fn schema_admin_operations() {
         .assert()
         .success()
         .stdout(predicates::str::contains("Validation policy updated"))
-        .stdout(predicates::str::contains("WARN"));
+        .stdout(predicates::str::contains("warn"));
 
     // Verify the policy change
     let mut verify_policy_cmd = cli();
@@ -217,7 +218,7 @@ fn schema_admin_operations() {
 
     let verify_body = String::from_utf8(verify_output.stdout).unwrap();
     let verify_config: serde_json::Value = serde_json::from_str(&verify_body).expect("valid JSON");
-    assert_eq!(verify_config["validation_policy"].as_str().unwrap(), "WARN");
+    assert_eq!(verify_config["validation_policy"].as_str().unwrap(), "warn");
 
     // ============================================================================
     // STEP 6: Test topic schema configure on topic without --enable-payload-validation
@@ -247,7 +248,7 @@ fn schema_admin_operations() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("DISABLED"));
+        .stdout(predicates::str::contains("disabled"));
 
     // ============================================================================
     // STEP 7: Register a second version and then delete it (admin operation)
@@ -305,7 +306,41 @@ fn schema_admin_operations() {
         ])
         .assert()
         .success()
-        .stdout(predicates::str::contains("Deleted version 2"));
+        .stdout(predicates::str::contains("version 2 of"))
+        .stdout(predicates::str::contains("soft-deleted"));
+
+    // A soft-deleted version is hidden from `versions` but still readable by number
+    cli()
+        .args(["schema", "versions", schema_subject, "--output", "json"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("\"version\": 1"))
+        .stdout(predicates::str::contains("\"version\": 2").not());
+    cli()
+        .args([
+            "schema",
+            "get",
+            "--subject",
+            schema_subject,
+            "--version",
+            "2",
+        ])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("Version: 2"));
+
+    // The subject is bound to two topics: a permanent delete needs --force
+    cli()
+        .args([
+            "schema",
+            "delete",
+            schema_subject,
+            "--permanent",
+            "--confirm",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("used by"));
 
     // ============================================================================
     // STEP 8: Test error handling - delete without --confirm flag

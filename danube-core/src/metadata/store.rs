@@ -13,6 +13,39 @@ pub struct KeyValueVersion {
     pub version: i64,
 }
 
+/// A precondition of a [`MetadataStore::transaction`]: the current value at `key`
+/// must equal `expected` (`None` means "the key must not exist").
+#[derive(Debug, Clone, PartialEq)]
+pub struct TxnCondition {
+    pub key: String,
+    pub expected: Option<Value>,
+}
+
+impl TxnCondition {
+    /// The key must hold exactly `value`.
+    pub fn equals(key: impl Into<String>, value: Value) -> Self {
+        Self {
+            key: key.into(),
+            expected: Some(value),
+        }
+    }
+
+    /// The key must not exist.
+    pub fn absent(key: impl Into<String>) -> Self {
+        Self {
+            key: key.into(),
+            expected: None,
+        }
+    }
+}
+
+/// A write applied by a [`MetadataStore::transaction`] when all conditions hold.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TxnOp {
+    Put { key: String, value: Value },
+    Delete { key: String },
+}
+
 /// Backend-agnostic options for metadata store operations.
 #[derive(Debug)]
 pub enum MetaOptions {
@@ -55,4 +88,11 @@ pub trait MetadataStore: Send + Sync + 'static {
         expected: Option<Value>,
         new_value: Value,
     ) -> Result<bool>;
+
+    /// Apply `ops` atomically, only if every condition holds.
+    ///
+    /// Returns `Ok(true)` when the ops were applied and `Ok(false)` when a condition
+    /// failed (nothing is written). With Raft this is one log entry, so readers never
+    /// see a partial result. Used for schema registry writes that touch several keys.
+    async fn transaction(&self, conditions: Vec<TxnCondition>, ops: Vec<TxnOp>) -> Result<bool>;
 }

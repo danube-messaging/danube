@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
     "#;
 
     let schema_client = client.schema();
+    let parsed_schema = apache_avro::Schema::parse_str(avro_schema)?;
 
     // Register the schema and get schema ID
     let schema_id = schema_client
@@ -82,8 +83,10 @@ async fn main() -> Result<()> {
             },
         };
 
-        // Serialize to Avro format
-        let avro_data = serde_json::to_vec(&event)?;
+        // Encode as a raw Avro datum: Danube carries the schema id and version in
+        // the message, so the payload has no container header or magic byte.
+        let value = apache_avro::to_value(&event)?.resolve(&parsed_schema)?;
+        let avro_data = apache_avro::to_avro_datum(&parsed_schema, value)?;
 
         match producer.send(avro_data, None).await {
             Ok(message_id) => {
@@ -100,6 +103,6 @@ async fn main() -> Result<()> {
         thread::sleep(Duration::from_millis(500));
     }
 
-    println!("✅ Sent 10 user events with Avro schema");
+    println!("✅ Sent 100 user events with Avro schema");
     Ok(())
 }

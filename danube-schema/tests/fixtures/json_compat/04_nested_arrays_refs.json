@@ -1,0 +1,29 @@
+[
+  {"name": "nested required field added", "backward": false, "forward": true,
+   "old": {"type": "object", "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}}}}},
+   "new": {"type": "object", "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}, "zip": {"type": "string"}}, "required": ["zip"]}}}},
+
+  {"name": "nested optional field added", "backward": true, "forward": true,
+   "old": {"type": "object", "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}}}}},
+   "new": {"type": "object", "properties": {"address": {"type": "object", "properties": {"city": {"type": "string"}, "zip": {"type": "string"}}}}}},
+
+  {"name": "array item type changed", "backward": false, "forward": false,
+   "old": {"type": "array", "items": {"type": "string"}},
+   "new": {"type": "array", "items": {"type": "integer"}}},
+
+  {"name": "array of objects gains required field", "backward": false, "forward": true,
+   "old": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}}}},
+   "new": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "string"}, "qty": {"type": "integer"}}, "required": ["qty"]}}},
+
+  {"name": "ref target changed type", "backward": false, "forward": false,
+   "old": {"definitions": {"id": {"type": "string"}}, "type": "object", "properties": {"id": {"$ref": "#/definitions/id"}}},
+   "new": {"definitions": {"id": {"type": "integer"}}, "type": "object", "properties": {"id": {"$ref": "#/definitions/id"}}}},
+
+  {"name": "ref inlined, same shape", "backward": true, "forward": true,
+   "old": {"$defs": {"id": {"type": "string"}}, "type": "object", "properties": {"id": {"$ref": "#/$defs/id"}}},
+   "new": {"type": "object", "properties": {"id": {"type": "string"}}}},
+
+  {"name": "recursive ref unchanged", "backward": true, "forward": true,
+   "old": {"definitions": {"node": {"type": "object", "properties": {"next": {"$ref": "#/definitions/node"}}}}, "$ref": "#/definitions/node"},
+   "new": {"definitions": {"node": {"type": "object", "properties": {"next": {"$ref": "#/definitions/node"}}}}, "$ref": "#/definitions/node"}}
+]

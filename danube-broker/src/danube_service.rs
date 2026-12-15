@@ -298,6 +298,14 @@ impl DanubeService {
             cluster.load_manager.clone(),
         );
 
+        // 4c. Topic schema bindings live in Raft. Watch before loading topics, so a
+        //     binding changed on another broker while they load is applied here.
+        crate::topic_schema_binding::start_topic_schema_watcher(
+            self.meta_store.clone(),
+            self.broker.topic_manager.clone(),
+        )
+        .await;
+
         // 5. Recover this broker's interrupted moves and deletions (#256), then load the
         //    topics it owns.
         reconcile::reclaim_interrupted_moves(
@@ -402,6 +410,13 @@ impl DanubeService {
         let storage_applier = self.storage_applier();
         self.reconcile_cluster_config(None, &storage_applier).await;
         spawn_storage_config_watcher(storage_watch, storage_applier);
+
+        // 4c. Topic schema bindings live in Raft; apply changes to topics owned here.
+        crate::topic_schema_binding::start_topic_schema_watcher(
+            self.meta_store.clone(),
+            self.broker.topic_manager.clone(),
+        )
+        .await;
 
         // 5. Broker gRPC + replicator
         let server_handle = self

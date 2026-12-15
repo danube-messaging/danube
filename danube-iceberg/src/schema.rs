@@ -24,14 +24,16 @@ use std::sync::Arc;
 pub enum PayloadFormat {
     /// Payloads are JSON text — can be fed directly to `arrow_json::ReaderBuilder`.
     Json,
-    /// Payloads are Avro binary — decoded directly to Arrow via
-    /// `arrow_avro::reader::Decoder` using Confluent wire framing.
-    ///
-    /// Carries the raw Avro schema JSON needed by the Confluent decoder.
+    /// Payloads are raw Avro datums, decoded directly to Arrow via
+    /// `arrow_avro::reader::Decoder` (framed with a Confluent header internally).
     Avro {
-        /// Raw Avro schema JSON definition from the Danube Schema Registry.
+        /// Avro schema JSON, exactly as registered.
         schema_json: String,
     },
+    /// `number` payloads: UTF-8 decimal text into one Float64 `value` column.
+    Number,
+    /// `string` payloads: UTF-8 text into one Utf8 `value` column.
+    Text,
 }
 
 /// The resolved schema mode for a topic.
@@ -52,6 +54,27 @@ pub enum SchemaMode {
     },
 }
 
+/// The envelope's raw payload column. Required, so its presence marks an envelope table.
+pub const ENVELOPE_PAYLOAD_COLUMN: &str = "payload";
+
+/// The mode to export with, given the table's current schema (`None`: no table yet).
+///
+/// A table with a required `payload` column was created in envelope mode and keeps
+/// it: typed batches lack that column, so writing them would fail on every retry.
+pub fn mode_for_table(
+    resolved: SchemaMode,
+    table_schema: Option<&iceberg::spec::Schema>,
+) -> SchemaMode {
+    let is_envelope_table = table_schema
+        .and_then(|s| s.field_by_name(ENVELOPE_PAYLOAD_COLUMN))
+        .is_some_and(|f| f.required);
+    if is_envelope_table {
+        SchemaMode::Envelope
+    } else {
+        resolved
+    }
+}
+
 /// Build the fixed envelope Arrow schema.
 ///
 /// Every Danube message can be represented as this schema — it's the
@@ -64,7 +87,7 @@ pub fn envelope_schema() -> Arc<Schema> {
         Field::new("routing_key", DataType::Utf8, true),
         Field::new("schema_id", DataType::Int64, true),
         Field::new("schema_version", DataType::Int64, true),
-        Field::new("payload", DataType::Binary, false),
+        Field::new(ENVELOPE_PAYLOAD_COLUMN, DataType::Binary, false),
         Field::new("attributes_json", DataType::Utf8, true),
     ]))
 }
@@ -183,6 +206,8 @@ pub fn messages_to_registry_batch(
         PayloadFormat::Avro { schema_json } => {
             decode_avro_payloads(messages, schema_json, schema_id)?
         }
+        PayloadFormat::Number => decode_number_payloads(messages, &payload_schema)?,
+        PayloadFormat::Text => decode_text_payloads(messages, &payload_schema)?,
     };
 
     // Merge: metadata columns + payload columns → final RecordBatch
@@ -235,72 +260,161 @@ fn decode_json_payloads(
     Ok(batch)
 }
 
-/// Decode Avro binary payloads directly to a payload-only RecordBatch.
+/// `number` payloads into a one-column (`value: Float64`) batch. A payload that
+/// is not a finite decimal number becomes a null value; the row stays.
+fn decode_number_payloads(
+    messages: &[crate::segment_reader::DecodedMessage],
+    payload_schema: &Arc<Schema>,
+) -> anyhow::Result<RecordBatch> {
+    let mut values = arrow_array::builder::Float64Builder::with_capacity(messages.len());
+    for dm in messages {
+        let parsed = std::str::from_utf8(&dm.message.payload)
+            .ok()
+            .filter(|t| !t.is_empty() && t.trim() == *t)
+            .and_then(|t| t.parse::<f64>().ok())
+            .filter(|v| v.is_finite());
+        values.append_option(parsed);
+    }
+    Ok(RecordBatch::try_new(
+        payload_schema.clone(),
+        vec![Arc::new(values.finish())],
+    )?)
+}
+
+/// `string` payloads into a one-column (`value: Utf8`) batch. Invalid UTF-8
+/// becomes a null value; the row stays.
+fn decode_text_payloads(
+    messages: &[crate::segment_reader::DecodedMessage],
+    payload_schema: &Arc<Schema>,
+) -> anyhow::Result<RecordBatch> {
+    let mut values = StringBuilder::with_capacity(messages.len(), messages.len() * 32);
+    for dm in messages {
+        values.append_option(std::str::from_utf8(&dm.message.payload).ok());
+    }
+    Ok(RecordBatch::try_new(
+        payload_schema.clone(),
+        vec![Arc::new(values.finish())],
+    )?)
+}
+
+/// Decode raw Avro datums to a payload-only RecordBatch with one row per message.
 ///
-/// Uses `arrow_avro::reader::Decoder` with Confluent wire framing. Each raw
-/// Avro datum is prefixed with a 5-byte Confluent header:
-/// `[0x00, schema_id_be[0..4]]` before being fed to the decoder.
-///
-/// This provides native Avro → Arrow type mapping without any intermediate
-/// JSON serialization — `arrow-avro` handles all Avro types (records, arrays,
-/// maps, unions, logical types) directly.
+/// Each payload is first checked with `apache_avro` (whole datum, no trailing
+/// bytes). Valid ones are decoded to Arrow by `arrow_avro` (framed with a Confluent
+/// header, which its decoder expects). A corrupt payload becomes a row of nulls, so
+/// one bad message never drops or shifts other rows.
 fn decode_avro_payloads(
     messages: &[crate::segment_reader::DecodedMessage],
     avro_schema_json: &str,
     schema_id: u64,
 ) -> anyhow::Result<RecordBatch> {
-    // Register the Avro schema in a Confluent-style store keyed by numeric ID
+    let checker = apache_avro::Schema::parse_str(avro_schema_json)
+        .map_err(|e| anyhow::anyhow!("invalid Avro schema: {}", e))?;
+
     let mut store = arrow_avro::schema::SchemaStore::new_with_type(
         arrow_avro::schema::FingerprintAlgorithm::Id,
     );
-    let avro_schema = arrow_avro::schema::AvroSchema::new(avro_schema_json.to_string());
     store.set(
         arrow_avro::schema::Fingerprint::Id(schema_id as u32),
-        avro_schema,
+        arrow_avro::schema::AvroSchema::new(avro_schema_json.to_string()),
     )?;
-
-    // Build a Confluent-aware decoder
     let mut decoder = arrow_avro::reader::ReaderBuilder::new()
         .with_writer_schema_store(store)
-        .with_batch_size(messages.len())
+        .with_batch_size(messages.len().max(1))
         .build_decoder()?;
 
-    // Frame each raw Avro datum as a Confluent message and decode
+    // Row i of the output takes decoded row `rows[i]`, or nulls when None.
+    let mut rows: Vec<Option<u32>> = Vec::with_capacity(messages.len());
+    let mut decoded: u32 = 0;
     let confluent_id = (schema_id as u32).to_be_bytes();
     for dm in messages {
         let payload = &dm.message.payload;
+        if let Err(e) = check_avro_datum(&checker, payload) {
+            tracing::warn!(offset = dm.offset, error = %e, "corrupt Avro payload, exporting a null row");
+            rows.push(None);
+            continue;
+        }
         let mut frame = Vec::with_capacity(5 + payload.len());
-        frame.push(0x00); // Confluent magic byte
+        frame.push(0x00);
         frame.extend_from_slice(&confluent_id);
         frame.extend_from_slice(payload);
-
         match decoder.decode(&frame) {
-            Ok(consumed) => {
-                if consumed != frame.len() {
-                    tracing::warn!(
-                        offset = dm.offset,
-                        consumed,
-                        frame_len = frame.len(),
-                        "Avro decoder didn't consume entire frame"
-                    );
-                }
+            Ok(consumed) if consumed == frame.len() => {
+                rows.push(Some(decoded));
+                decoded += 1;
             }
-            Err(e) => {
-                tracing::warn!(
-                    offset = dm.offset,
-                    error = %e,
-                    "failed to decode Avro payload — row may be missing"
+            Ok(_) | Err(_) => {
+                anyhow::bail!(
+                    "Avro decoder disagreed with validation at offset {}; batch not exported",
+                    dm.offset
                 );
             }
         }
     }
 
-    // Flush all decoded rows into a single RecordBatch
-    let batch = decoder
-        .flush()?
-        .unwrap_or_else(|| RecordBatch::new_empty(Arc::new(Schema::empty())));
+    let Some(batch) = decoder.flush()? else {
+        // Nothing decodable: every row is null.
+        let schema = decoder_schema(avro_schema_json, schema_id)?;
+        return null_rows(&schema, rows.len());
+    };
+    if rows.iter().all(Option::is_some) {
+        return Ok(batch);
+    }
+    let indices = arrow_array::UInt32Array::from(rows);
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|c| arrow_select::take::take(c.as_ref(), &indices, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(RecordBatch::try_new(nullable(&batch.schema()), columns)?)
+}
 
-    Ok(batch)
+fn check_avro_datum(schema: &apache_avro::Schema, payload: &[u8]) -> anyhow::Result<()> {
+    let mut cursor = std::io::Cursor::new(payload);
+    apache_avro::from_avro_datum(schema, &mut cursor, None)?;
+    if cursor.position() as usize != payload.len() {
+        anyhow::bail!(
+            "{} trailing bytes after the datum",
+            payload.len() - cursor.position() as usize
+        );
+    }
+    Ok(())
+}
+
+/// Arrow schema the Avro decoder produces, for a batch with no decodable row.
+fn decoder_schema(avro_schema_json: &str, schema_id: u64) -> anyhow::Result<Arc<Schema>> {
+    let mut store = arrow_avro::schema::SchemaStore::new_with_type(
+        arrow_avro::schema::FingerprintAlgorithm::Id,
+    );
+    store.set(
+        arrow_avro::schema::Fingerprint::Id(schema_id as u32),
+        arrow_avro::schema::AvroSchema::new(avro_schema_json.to_string()),
+    )?;
+    let decoder = arrow_avro::reader::ReaderBuilder::new()
+        .with_writer_schema_store(store)
+        .build_decoder()?;
+    Ok(decoder.schema())
+}
+
+/// `schema` with every top-level field nullable (a corrupt row is all nulls).
+fn nullable(schema: &Schema) -> Arc<Schema> {
+    Arc::new(Schema::new(
+        schema
+            .fields()
+            .iter()
+            .map(|f| f.as_ref().clone().with_nullable(true))
+            .collect::<Vec<_>>(),
+    ))
+}
+
+/// `n` all-null rows with the columns of `schema`.
+fn null_rows(schema: &Schema, n: usize) -> anyhow::Result<RecordBatch> {
+    let columns = schema
+        .fields()
+        .iter()
+        .map(|f| arrow_array::new_null_array(f.data_type(), n))
+        .collect();
+    Ok(RecordBatch::try_new(nullable(schema), columns)?)
 }
 
 #[cfg(test)]

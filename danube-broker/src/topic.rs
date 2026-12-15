@@ -784,49 +784,27 @@ impl Topic {
         Ok(())
     }
 
-    /// Set schema reference and resolve to schema ID
-    ///
-    /// This should be called when a producer sets a schema for the topic.
-    /// Returns an error if schema subject is not found in registry.
-    pub(crate) async fn set_schema_ref(
-        &self,
-        schema_ref: danube_core::proto::SchemaReference,
-    ) -> Result<()> {
-        self.schema_context
-            .set_schema_ref(schema_ref, &self.topic_name)
-            .await
+    /// Apply the topic's schema config from Raft (`None`: unbound, no validation).
+    pub(crate) fn apply_schema_config(&self, config: Option<&crate::resources::TopicSchemaConfig>) {
+        match config {
+            Some(c) => self.schema_context.apply_config(
+                Some(c.subject.clone()),
+                c.validation_policy,
+                c.enable_payload_validation,
+                &self.topic_name,
+            ),
+            None => self.schema_context.apply_config(
+                None,
+                danube_schema::ValidationPolicy::None,
+                false,
+                &self.topic_name,
+            ),
+        }
     }
 
-    /// Get the current schema subject assigned to this topic
-    pub(crate) async fn get_schema_subject(&self) -> Option<String> {
-        self.schema_context.get_schema_subject().await
-    }
-
-    /// Configure schema validation settings (admin-only)
-    pub(crate) async fn configure_schema_validation(
-        &self,
-        validation_policy: danube_schema::ValidationPolicy,
-        enable_payload_validation: bool,
-    ) {
-        self.schema_context
-            .configure(validation_policy, enable_payload_validation)
-            .await;
-    }
-
-    /// Get validation policy
-    pub(crate) async fn get_validation_policy(&self) -> danube_schema::ValidationPolicy {
-        self.schema_context.validation_policy().await
-    }
-
-    /// Get payload validation setting
-    pub(crate) async fn get_payload_validation_enabled(&self) -> bool {
-        self.schema_context.get_payload_validation_enabled().await
-    }
-
-    /// Get subject's schema_id (base ID for the schema subject, not version-specific)
-    /// Returns None if no schema subject is configured for this topic
-    pub(crate) async fn get_subject_schema_id(&self) -> Option<u64> {
-        self.schema_context.get_subject_schema_id().await
+    /// The schema subject bound to this topic, if any.
+    pub(crate) fn schema_subject(&self) -> Option<String> {
+        self.schema_context.subject()
     }
 
     // ===== Helper counters =====

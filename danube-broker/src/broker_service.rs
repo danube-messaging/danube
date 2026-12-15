@@ -333,33 +333,17 @@ impl BrokerService {
             }
         }
 
-        // Schema reference validation: if producer explicitly sets schema, validate it
+        // A producer's schema reference must match the topic's binding. It never
+        // binds a topic: only topic creation, `topic schema configure` and
+        // `danube apply` do, and they write the binding to Raft.
         if let Some(schema_ref) = schema_ref {
             if let Some(topic) = self.topic_registry.get_topic(topic_name) {
-                let subject = schema_ref.subject.clone();
-
-                // Check if topic already has a schema subject assigned
-                let existing_subject = topic.get_schema_subject().await;
-
-                match existing_subject {
-                    Some(existing) => {
-                        // Topic has schema - producer's subject must match
-                        if existing != subject {
-                            return Err(Status::failed_precondition(format!(
-                                "Topic '{}' uses schema subject '{}', cannot use '{}'. Only admin can change topic schema.",
-                                topic_name, existing, subject
-                            )));
-                        }
-                        // Subject matches - already set, no action needed
-                    }
-                    None => {
-                        // Topic has no schema yet - first producer assigns it
-                        topic.set_schema_ref(schema_ref).await.map_err(|e| {
-                            Status::failed_precondition(format!(
-                                "Failed to assign schema '{}' to topic '{}': {}. Ensure schema is registered first.",
-                                subject, topic_name, e
-                            ))
-                        })?;
+                if let Some(bound) = topic.schema_subject() {
+                    if bound != schema_ref.subject {
+                        return Err(Status::failed_precondition(format!(
+                            "topic '{}' uses schema subject '{}', not '{}'",
+                            topic_name, bound, schema_ref.subject
+                        )));
                     }
                 }
             }

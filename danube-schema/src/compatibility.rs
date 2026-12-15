@@ -1,12 +1,11 @@
 use crate::avro::AvroCompatibilityChecker;
 use crate::json::JsonCompatibilityChecker;
 use crate::metadata::{CompatibilityResult, SchemaDefinition};
-use crate::protobuf::ProtobufCompatibilityChecker;
 use crate::types::CompatibilityMode;
 use anyhow::Result;
 
-/// Compatibility checker for schema evolution
-#[derive(Debug)]
+/// Compatibility checker for schema evolution, dispatching on the schema type.
+#[derive(Debug, Clone, Default)]
 pub struct CompatibilityChecker;
 
 impl CompatibilityChecker {
@@ -16,47 +15,29 @@ impl CompatibilityChecker {
 
     pub fn check(
         &self,
-        old_schema: &SchemaDefinition,
-        new_schema: &SchemaDefinition,
+        old: &SchemaDefinition,
+        new: &SchemaDefinition,
         mode: CompatibilityMode,
     ) -> Result<CompatibilityResult> {
         if matches!(mode, CompatibilityMode::None) {
             return Ok(CompatibilityResult::compatible());
         }
-        if std::mem::discriminant(old_schema) != std::mem::discriminant(new_schema) {
-            return Ok(CompatibilityResult::incompatible(vec![
-                "Schema types must match (cannot change from Avro to JSON, etc.)".to_string(),
-            ]));
-        }
-        match (old_schema, new_schema) {
-            (SchemaDefinition::Bytes, SchemaDefinition::Bytes) => {
-                Ok(CompatibilityResult::compatible())
-            }
-            (SchemaDefinition::String, SchemaDefinition::String) => {
-                Ok(CompatibilityResult::compatible())
-            }
-            (SchemaDefinition::Number, SchemaDefinition::Number) => {
-                Ok(CompatibilityResult::compatible())
-            }
+        match (old, new) {
             (SchemaDefinition::Avro(old), SchemaDefinition::Avro(new)) => {
                 AvroCompatibilityChecker::new().check(old, new, mode)
             }
             (SchemaDefinition::JsonSchema(old), SchemaDefinition::JsonSchema(new)) => {
                 JsonCompatibilityChecker::new().check(old, new, mode)
             }
-            (SchemaDefinition::Protobuf(old), SchemaDefinition::Protobuf(new)) => {
-                ProtobufCompatibilityChecker::new().check(old, new, mode)
+            (old, new) if old.schema_type() == new.schema_type() => {
+                Ok(CompatibilityResult::compatible())
             }
-            _ => Ok(CompatibilityResult::incompatible(vec![
-                "Mismatched schema types".to_string(),
-            ])),
+            (old, new) => Ok(CompatibilityResult::incompatible(vec![format!(
+                "schema type changed from {} to {}",
+                old.schema_type(),
+                new.schema_type()
+            )])),
         }
-    }
-}
-
-impl Default for CompatibilityChecker {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -65,9 +46,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_different_schema_types_incompatible() {
-        let checker = CompatibilityChecker::new();
-        let result = checker
+    fn different_schema_types_are_incompatible() {
+        let result = CompatibilityChecker::new()
             .check(
                 &SchemaDefinition::String,
                 &SchemaDefinition::Number,

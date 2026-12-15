@@ -32,6 +32,8 @@ arrow-schema = "58"
 arrow-cast = "58"
 arrow-json = "58"
 arrow-avro = "58"
+arrow-select = "58"
+apache-avro = "0.21"
 parquet = { version = "58", default-features = false, features = ["arrow", "zstd", "async"] }
 
 # Storage (same object_store as danube-persistent-storage; parquet's own
@@ -58,7 +60,6 @@ tempfile = { workspace = true }
 crc32fast = "1"
 tokio-stream = { workspace = true }
 futures-util = { workspace = true }
-apache-avro = "0.21"
 
 [lints]
 workspace = true

@@ -19,8 +19,11 @@ service SchemaRegistry {
     // Check if a new schema is compatible with existing versions
     rpc CheckCompatibility(CheckCompatibilityRequest) returns (CheckCompatibilityResponse);
     
-    // Delete a specific schema version
+    // Delete a schema version: soft by default (hidden, still readable by id + version)
     rpc DeleteSchemaVersion(DeleteSchemaVersionRequest) returns (DeleteSchemaVersionResponse);
+
+    // Delete every version of a subject: soft by default, permanent removes its schema id
+    rpc DeleteSubject(DeleteSubjectRequest) returns (DeleteSubjectResponse);
     
     // Set or update compatibility mode for a subject
     rpc SetCompatibilityMode(SetCompatibilityModeRequest) returns (SetCompatibilityModeResponse);
@@ -43,9 +46,9 @@ service SchemaRegistry {
 
 // Request to register a new schema
 message RegisterSchemaRequest {
-    string subject = 1;              // Subject name (defaults to topic name)
-    string schema_type = 2;          // "avro", "json_schema", "protobuf", "bytes", "string", "number"
-    bytes schema_definition = 3;     // Schema content (JSON for Avro/JSON Schema, proto for Protobuf)
+    string subject = 1;              // Subject name: no '/', '..', whitespace, or leading '_'
+    string schema_type = 2;          // "json_schema", "avro", "string", "number", "bytes"
+    bytes schema_definition = 3;     // Schema text for json_schema/avro (max 256 KiB); empty for primitives
     string description = 4;          // Human-readable description
     string created_by = 5;           // Creator identifier
     repeated string tags = 6;        // Tags for categorization
@@ -53,7 +56,7 @@ message RegisterSchemaRequest {
 
 // Response after registering a schema
 message RegisterSchemaResponse {
-    uint64 schema_id = 1;            // Globally unique schema ID
+    uint64 schema_id = 1;            // Schema ID of the subject, shared by all its versions
     uint32 version = 2;              // Version number for this subject
     bool is_new_version = 3;         // false if exact schema already exists
     string fingerprint = 4;          // SHA-256 hash of schema for client caching
@@ -61,8 +64,9 @@ message RegisterSchemaResponse {
 
 // Request to get a schema by ID
 message GetSchemaRequest {
-    uint64 schema_id = 1;            // Global schema ID
-    optional uint32 version = 2;     // Optional version, if omitted returns latest
+    uint64 schema_id = 1;            // Schema ID of a subject (ignored when subject is set)
+    optional uint32 version = 2;     // Version (soft-deleted ones included); omitted: latest active
+    optional string subject = 3;     // Look up by subject instead of schema_id
 }
 
 // Response containing schema details
@@ -70,6 +74,7 @@ message GetSchemaResponse {
     uint64 schema_id = 1;
     uint32 version = 2;
     string subject = 3;
+    // schema_definition (field 5) holds the exact bytes that were registered
     string schema_type = 4;
     bytes schema_definition = 5;
     string description = 6;
@@ -123,10 +128,24 @@ message CheckCompatibilityResponse {
 message DeleteSchemaVersionRequest {
     string subject = 1;
     uint32 version = 2;
+    bool permanent = 3;              // Remove the body; default is a soft delete
+    bool force = 4;                  // Allow a permanent delete of the last version of a subject still in use
 }
 
 // Response for delete operation
 message DeleteSchemaVersionResponse {
+    bool success = 1;
+    string message = 2;
+}
+
+// Request to delete every version of a subject
+message DeleteSubjectRequest {
+    string subject = 1;
+    bool permanent = 2;              // Remove the subject and its schema id; default is a soft delete
+    bool force = 3;                  // Allow a permanent delete while topics or edges still use the subject
+}
+
+message DeleteSubjectResponse {
     bool success = 1;
     string message = 2;
 }
@@ -179,17 +198,17 @@ message GetTopicSchemaConfigResponse {
     string schema_subject = 1;           // Schema subject assigned to topic
     string validation_policy = 2;        // Current validation policy
     bool enable_payload_validation = 3;  // Whether payload validation is enabled
-    uint64 schema_id = 4;                // Cached schema_id for the subject
+    uint64 schema_id = 4;                // Schema ID of the subject (0 when unbound or unregistered)
 }
 
 message ListSubjectsRequest {}
 
 message SubjectSummary {
     string subject = 1;
-    string schema_type = 2;          // "avro", "json_schema", "protobuf", "bytes", "string", "number"
+    string schema_type = 2;          // "json_schema", "avro", "string", "number", "bytes"
     uint32 latest_version = 3;
-    string compatibility_mode = 4;   // "NONE", "BACKWARD", "FORWARD", "FULL"
-    uint64 schema_id = 5;            // Latest schema ID
+    string compatibility_mode = 4;   // "none", "backward", "forward", "full"
+    uint64 schema_id = 5;            // Schema ID of the subject
     repeated string tags = 6;
 }
 

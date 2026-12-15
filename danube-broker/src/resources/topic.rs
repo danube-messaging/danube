@@ -108,10 +108,10 @@ impl TopicResources {
         self.store.get_childrens(&path).await.unwrap_or_default()
     }
 
+    /// Delete the topic's schema config. For a partition this is the base topic's key,
+    /// so deleting a partitioned topic (all its partitions) leaves nothing behind.
     pub(crate) async fn delete_topic_schema(&self, topic_name: &str) -> Result<()> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema"]);
-        self.delete(&path).await?;
-
+        self.store.delete(&schema_config_path(topic_name)).await?;
         Ok(())
     }
 
@@ -571,47 +571,36 @@ impl TopicResources {
         }
     }
 
-    /// Store schema subject reference for a topic
-    pub(crate) async fn add_topic_schema_subject(
-        &self,
-        topic_name: &str,
-        schema_subject: &str,
-    ) -> Result<()> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_subject"]);
-        let data = serde_json::to_value(schema_subject)?;
-        self.create(&path, data).await?;
-        Ok(())
-    }
+    // ========== Topic schema binding ==========
+    //
+    // One key per topic, under its own prefix: `/schema_bindings/{topic}`. A partition
+    // reads and writes the key of its base topic, so a partitioned topic is configured
+    // once, atomically. The prefix holds nothing else, so the owner's watch and the
+    // in-use scan only ever see bindings.
 
-    /// Get schema subject for a topic
-    pub(crate) async fn get_schema_subject(&self, topic_name: &str) -> Option<String> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_subject"]);
-        let value = self.store.get(&path, MetaOptions::None).await.ok()??;
-        serde_json::from_value(value).ok()
-    }
-
-    // ========== Topic Schema Configuration (New) ==========
-
-    /// Store topic schema configuration (subject + validation settings)
+    /// Store the schema config of a topic (of its base topic, for a partition).
     pub(crate) async fn store_schema_config(
         &self,
         topic_name: &str,
         config: &TopicSchemaConfig,
     ) -> Result<()> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_config"]);
         let data = serde_json::to_value(config)?;
-        self.store.put(&path, data, MetaOptions::None).await?;
+        self.store
+            .put(&schema_config_path(topic_name), data, MetaOptions::None)
+            .await?;
         Ok(())
     }
 
-    /// Get topic schema configuration
+    /// The schema config of a topic (of its base topic, for a partition).
     pub(crate) async fn get_schema_config(
         &self,
         topic_name: &str,
     ) -> Result<Option<TopicSchemaConfig>> {
-        let path = join_path(&[BASE_TOPICS_PATH, topic_name, "schema_config"]);
-
-        match self.store.get(&path, MetaOptions::None).await? {
+        match self
+            .store
+            .get(&schema_config_path(topic_name), MetaOptions::None)
+            .await?
+        {
             Some(value) => {
                 let config: TopicSchemaConfig = serde_json::from_value(value)
                     .map_err(|e| anyhow!("Failed to deserialize schema config: {}", e))?;
@@ -620,11 +609,50 @@ impl TopicResources {
             None => Ok(None),
         }
     }
+
+    /// Topics (base names) whose schema config binds `subject`.
+    pub(crate) async fn topics_using_subject(&self, subject: &str) -> Result<Vec<String>> {
+        let mut topics = Vec::new();
+        for key in self.store.get_childrens(SCHEMA_BINDINGS_PREFIX).await? {
+            let Some(topic) = topic_from_schema_config_key(&key) else {
+                continue;
+            };
+            if let Ok(Some(config)) = self.get_schema_config(topic).await {
+                if config.subject == subject {
+                    topics.push(topic.to_string());
+                }
+            }
+        }
+        Ok(topics)
+    }
 }
 
-/// Topic schema configuration
-/// Stores schema subject and validation settings at the topic level
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Raft prefix of topic schema bindings: `/schema_bindings/{namespace}/{topic}`.
+pub(crate) const SCHEMA_BINDINGS_PREFIX: &str = "/schema_bindings/";
+
+/// The topic whose key holds the schema config: the base topic for a partition.
+pub(crate) fn schema_config_topic(topic_name: &str) -> &str {
+    crate::resources::partition_base(topic_name).unwrap_or(topic_name)
+}
+
+fn schema_config_path(topic_name: &str) -> String {
+    let topic = schema_config_topic(topic_name);
+    format!(
+        "{}{}",
+        SCHEMA_BINDINGS_PREFIX,
+        topic.strip_prefix('/').unwrap_or(topic)
+    )
+}
+
+/// Topic name (`/namespace/topic`) from a `/schema_bindings/...` key, if it is one.
+pub(crate) fn topic_from_schema_config_key(key: &str) -> Option<&str> {
+    key.strip_prefix(SCHEMA_BINDINGS_PREFIX)
+        .filter(|t| !t.is_empty())
+        .map(|_| &key[SCHEMA_BINDINGS_PREFIX.len() - 1..])
+}
+
+/// Schema binding of a topic: subject plus validation settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopicSchemaConfig {
     /// Schema subject assigned to this topic
     pub subject: String,
@@ -638,6 +666,51 @@ pub struct TopicSchemaConfig {
 mod tests {
     use super::*;
     use danube_core::metadata::MemoryStore;
+
+    #[test]
+    fn schema_binding_keys_round_trip() {
+        assert_eq!(
+            schema_config_path("/default/orders"),
+            "/schema_bindings/default/orders"
+        );
+        // A partition shares its base topic's key.
+        assert_eq!(
+            schema_config_path("/default/orders-part-2"),
+            "/schema_bindings/default/orders"
+        );
+        assert_eq!(
+            topic_from_schema_config_key("/schema_bindings/default/orders"),
+            Some("/default/orders")
+        );
+        assert_eq!(topic_from_schema_config_key("/schema_bindings/"), None);
+        assert_eq!(
+            topic_from_schema_config_key("/topics/default/orders/schema_config"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn topics_using_subject_scans_only_bindings() {
+        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
+        let resources = TopicResources::new(store);
+        let config = |subject: &str| TopicSchemaConfig {
+            subject: subject.to_string(),
+            validation_policy: ValidationPolicy::Enforce,
+            enable_payload_validation: false,
+        };
+        resources
+            .store_schema_config("/default/a-part-0", &config("orders"))
+            .await
+            .unwrap();
+        resources
+            .store_schema_config("/default/b", &config("users"))
+            .await
+            .unwrap();
+        assert_eq!(
+            resources.topics_using_subject("orders").await.unwrap(),
+            vec!["/default/a".to_string()]
+        );
+    }
 
     #[tokio::test]
     async fn get_subscription_cursor_handles_next_offset_and_numeric() {

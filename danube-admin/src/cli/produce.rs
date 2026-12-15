@@ -10,13 +10,16 @@ use super::{schema_helpers, ClientArgs};
 #[command(
     about = "Publish messages to a topic",
     long_about = "Publish one or more messages to a topic.\n\n\
-The payload comes from --message (string) or --file (raw bytes). If the topic does \
-not exist and auto-creation is enabled, it is created on first publish; prefer \
-`danube topic create --intent <INTENT>` to choose delivery and durability explicitly.",
+The payload comes from --message (string) or --file (raw bytes). With an Avro \
+schema, the payload is JSON and is encoded as an Avro datum before it is sent. If \
+the topic does not exist and auto-creation is enabled, it is created on first \
+publish; prefer `danube topic create --intent <INTENT>` to choose delivery and \
+durability explicitly.",
     after_help = "Examples:
   danube produce /default/events -m 'hello'
   danube produce /default/events -m '{\"id\":1}' --count 10 --interval 200
   danube produce /default/orders -f ./order.json --schema-subject orders-value
+  danube produce /default/users -m '{\"name\":\"ana\",\"age\":31}' --schema-subject users-avro
   danube produce /default/orders -m 'x' --key customer-42 --attr source:cli,env:dev",
     group(ArgGroup::new("payload").required(true).args(["message", "file"]))
 )]
@@ -72,17 +75,23 @@ pub struct Produce {
     #[arg(long, conflicts_with = "schema_file", help_heading = "Schema")]
     pub schema_subject: Option<String>,
 
-    /// Pin an exact schema version
+    /// Pin an exact schema version (versions start at 1)
     #[arg(
         long,
+        value_parser = clap::value_parser!(u32).range(1..),
         requires = "schema_subject",
         conflicts_with = "schema_min_version",
         help_heading = "Schema"
     )]
     pub schema_version: Option<u32>,
 
-    /// Require at least this schema version
-    #[arg(long, requires = "schema_subject", help_heading = "Schema")]
+    /// Require at least this schema version (versions start at 1)
+    #[arg(
+        long,
+        value_parser = clap::value_parser!(u32).range(1..),
+        requires = "schema_subject",
+        help_heading = "Schema"
+    )]
     pub schema_min_version: Option<u32>,
 
     /// Register this schema file and publish with it
@@ -98,14 +107,13 @@ pub struct Produce {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum SchemaTypeArg {
     Bytes,
     String,
-    #[value(alias = "int64")]
     Number,
     JsonSchema,
     Avro,
-    Protobuf,
 }
 
 impl From<SchemaTypeArg> for SchemaType {
@@ -116,7 +124,6 @@ impl From<SchemaTypeArg> for SchemaType {
             SchemaTypeArg::Number => SchemaType::Number,
             SchemaTypeArg::JsonSchema => SchemaType::JsonSchema,
             SchemaTypeArg::Avro => SchemaType::Avro,
-            SchemaTypeArg::Protobuf => SchemaType::Protobuf,
         }
     }
 }
@@ -125,11 +132,17 @@ pub async fn handle(produce: Produce) -> Result<()> {
     let conn = produce.client.resolve()?;
     let client = conn.danube_client().await?;
 
+    // Avro schema text when the payload must be encoded as an Avro datum.
+    let mut avro_schema: Option<String> = None;
+
     let schema_subject = if let Some(schema_file) = &produce.schema_file {
         let schema_type = produce
             .schema_type
             .ok_or_else(|| anyhow::anyhow!("--schema-type is required with --schema-file"))?;
         let schema_data = schema_helpers::load_schema_file(schema_file)?;
+        if matches!(schema_type, SchemaTypeArg::Avro) {
+            avro_schema = Some(String::from_utf8(schema_data.clone())?);
+        }
         schema_helpers::validate_schema_format(&schema_data, schema_type.into())?;
 
         let subject = produce.topic.trim_start_matches('/').replace('/', "-");
@@ -143,8 +156,19 @@ pub async fn handle(produce: Produce) -> Result<()> {
             .context("Failed to register schema")?;
         println!("Schema registered with ID: {}", schema_id);
         Some(subject)
+    } else if let Some(subject) = &produce.schema_subject {
+        let schema_client = client.schema();
+        let info = match produce.schema_version {
+            Some(version) => schema_client.get_subject_version(subject, version).await,
+            None => schema_client.get_latest_schema(subject).await,
+        }
+        .with_context(|| format!("Failed to fetch schema subject '{}'", subject))?;
+        if info.schema_type == SchemaType::Avro.as_str() {
+            avro_schema = info.schema_definition_as_string();
+        }
+        Some(subject.clone())
     } else {
-        produce.schema_subject.clone()
+        None
     };
 
     let mut producer_builder = client
@@ -181,6 +205,14 @@ pub async fn handle(produce: Produce) -> Result<()> {
         message.as_bytes().to_vec()
     } else {
         anyhow::bail!("Either --message or --file must be provided");
+    };
+    let encoded_data = match &avro_schema {
+        Some(schema) => {
+            let json: serde_json::Value = serde_json::from_slice(&encoded_data)
+                .context("An Avro schema needs a JSON payload to encode")?;
+            danube_schema::decode::encode_json_as_avro(schema, &json)?
+        }
+        None => encoded_data,
     };
 
     let mut success_count = 0;

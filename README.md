@@ -52,7 +52,7 @@ docker run -p 6650:6650 ghcr.io/danube-messaging/danube:latest \
 - **Scales in seconds.** Messages tier to a shared filesystem or S3 / GCS / Azure, so moving a topic to another broker is a metadata change, not a data copy. The built-in load manager places new topics on the least loaded broker and can rebalance the rest.
 - **No external dependencies.** Metadata lives in embedded Raft: no ZooKeeper, no BookKeeper, no etcd, no JVM.
 - **Every delivery pattern.** Exclusive, shared, failover and key-shared subscriptions, with retries and dead-letter queues.
-- **Data with a contract.** A built-in schema registry (JSON Schema, Avro, Protobuf) can reject bad messages before they are stored.
+- **Data with a contract.** A built-in schema registry (JSON Schema, Avro, string, number) checks compatibility and can reject bad messages before they are stored.
 - **Secure in one flag.** `--auth auto-tls` gives TLS, tokens and role-based access control.
 
 ### 🧑‍💻 Simple for humans

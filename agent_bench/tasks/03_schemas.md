@@ -13,7 +13,7 @@ Verify the agent can manage schema evolution through MCP (register, compatibilit
 
 > Using Danube MCP:
 > 1. Register a JSON Schema under subject `bench-orders-value` requiring object properties `order_id` (string) and `amount` (number), with both required.
-> 2. Check compatibility of a breaking v2 schema that removes required field `amount` (confirm compatibility fails under default `BACKWARD` mode), then check compatibility of an optional `currency` field (confirm it passes) and register v2. Confirm `list_subjects` includes `bench-orders-value`.
+> 2. Check compatibility of a breaking v2 schema that adds a new required field `currency` (confirm compatibility fails under the default `backward` mode: old orders lack it), then check compatibility of the same field as optional (confirm it passes) and register v2. Confirm `list_subjects` includes `bench-orders-value`.
 > 3. Create topic `/bench/orders` (`intent: "event_stream"`), bind `bench-orders-value` with `configure_topic_schema` (`validation_policy: "enforce"`, `enable_payload_validation: true`), and inspect both `get_topic_schema_config` and `describe_topic` (note any discrepancy in schema metadata if `describe_topic` differs from `get_topic_schema_config`).
 >
 > Using Danube CLI:

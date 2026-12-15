@@ -11,17 +11,20 @@ use openraft::Raft;
 use serde_json::Value;
 use tokio::sync::broadcast;
 use tonic::transport::Endpoint;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use danube_core::metadata::{
-    KeyValueVersion, MetaOptions, MetadataError, MetadataStore, WatchStream,
+    KeyValueVersion, MetaOptions, MetadataError, MetadataStore, TxnCondition, TxnOp, WatchStream,
 };
 use danube_core::raft_proto::raft_transport_client::RaftTransportClient;
 use danube_core::raft_proto::ClientWriteRequest;
 
 type Result<T> = std::result::Result<T, MetadataError>;
 
-use crate::commands::{RaftCommand, RaftResponse};
+/// How long a follower waits for a forwarded write to be applied locally.
+const APPLY_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+use crate::commands::{RaftCommand, RaftResponse, TxnCheck, TxnWrite};
 use crate::state_machine::SharedStateMachineData;
 use crate::typ::TypeConfig;
 
@@ -58,7 +61,9 @@ impl RaftMetadataStore {
                         leader_addr = %leader_node.addr,
                         "forwarding write to leader"
                     );
-                    self.forward_to_leader(&leader_node.addr, cmd).await
+                    let (resp, log_index) = self.forward_to_leader(&leader_node.addr, cmd).await?;
+                    self.wait_applied_locally(log_index).await;
+                    Ok(resp)
                 } else {
                     // Leader unknown
                     Err(MetadataError::Unknown(
@@ -73,8 +78,29 @@ impl RaftMetadataStore {
         }
     }
 
+    /// Wait until the local state machine has applied the entry at `log_index`.
+    ///
+    /// Reads are served from the local replica. Without this, a write forwarded from a
+    /// follower returns once the leader commits, and an immediate local read could still
+    /// see the old value. On timeout the write stays committed; we only log.
+    async fn wait_applied_locally(&self, log_index: u64) {
+        let waited = self
+            .raft
+            .wait(Some(APPLY_WAIT_TIMEOUT))
+            .applied_index_at_least(Some(log_index), "forwarded write applied locally")
+            .await;
+        if let Err(e) = waited {
+            warn!(log_index, error = %e, "forwarded write not yet applied locally");
+        }
+    }
+
     /// Forward a write command to the leader via the ClientWrite gRPC RPC.
-    async fn forward_to_leader(&self, leader_addr: &str, cmd: RaftCommand) -> Result<RaftResponse> {
+    /// Returns the response and the index of the committed log entry.
+    async fn forward_to_leader(
+        &self,
+        leader_addr: &str,
+        cmd: RaftCommand,
+    ) -> Result<(RaftResponse, u64)> {
         let scheme = if self.tls.is_some() { "https" } else { "http" };
         let endpoint_url = format!("{}://{}", scheme, leader_addr);
         let mut endpoint = Endpoint::from_shared(endpoint_url)
@@ -117,7 +143,7 @@ impl RaftMetadataStore {
 
         let raft_resp: RaftResponse = serde_json::from_slice(&reply.data)
             .map_err(|e| MetadataError::Unknown(format!("deserialize response failed: {}", e)))?;
-        Ok(raft_resp)
+        Ok((raft_resp, reply.log_index))
     }
 }
 
@@ -241,6 +267,31 @@ impl MetadataStore for RaftMetadataStore {
         match resp {
             RaftResponse::Ok => Ok(true),
             RaftResponse::CasFailed { .. } => Ok(false),
+            other => Err(MetadataError::Unknown(format!(
+                "unexpected response: {:?}",
+                other
+            ))),
+        }
+    }
+
+    async fn transaction(&self, conditions: Vec<TxnCondition>, ops: Vec<TxnOp>) -> Result<bool> {
+        let conditions = conditions
+            .into_iter()
+            .map(|c| TxnCheck {
+                key: c.key,
+                expected: c.expected,
+            })
+            .collect();
+        let ops = ops
+            .into_iter()
+            .map(|op| match op {
+                TxnOp::Put { key, value } => TxnWrite::Put { key, value },
+                TxnOp::Delete { key } => TxnWrite::Delete { key },
+            })
+            .collect();
+        match self.propose(RaftCommand::Txn { conditions, ops }).await? {
+            RaftResponse::Ok => Ok(true),
+            RaftResponse::TxnFailed => Ok(false),
             other => Err(MetadataError::Unknown(format!(
                 "unexpected response: {:?}",
                 other

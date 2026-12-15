@@ -49,7 +49,7 @@ impl FromStr for CompatibilityMode {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
+        match s {
             "none" => Ok(CompatibilityMode::None),
             "backward" => Ok(CompatibilityMode::Backward),
             "forward" => Ok(CompatibilityMode::Forward),
@@ -70,8 +70,8 @@ pub enum SchemaType {
     /// Use for plain text messages
     String,
 
-    /// Numeric types (int, long, float, double)
-    /// Validates numeric data
+    /// A number as UTF-8 decimal text, e.g. `21.5` or `-3`
+    /// (no whitespace, NaN or infinity)
     Number,
 
     /// Apache Avro schema format
@@ -81,13 +81,14 @@ pub enum SchemaType {
     /// JSON Schema format
     /// JSON-based schema validation
     JsonSchema,
-
-    /// Protocol Buffers schema format
-    /// Google's language-neutral serialization format
-    Protobuf,
 }
 
 impl SchemaType {
+    /// Types that carry a schema definition (the others take none).
+    pub fn has_definition(&self) -> bool {
+        matches!(self, SchemaType::Avro | SchemaType::JsonSchema)
+    }
+
     /// Convert to string representation for API calls
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -96,7 +97,6 @@ impl SchemaType {
             SchemaType::Number => "number",
             SchemaType::Avro => "avro",
             SchemaType::JsonSchema => "json_schema",
-            SchemaType::Protobuf => "protobuf",
         }
     }
 }
@@ -111,14 +111,16 @@ impl FromStr for SchemaType {
     type Err = String;
 
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
+        match s {
             "bytes" => Ok(SchemaType::Bytes),
             "string" => Ok(SchemaType::String),
             "number" => Ok(SchemaType::Number),
             "avro" => Ok(SchemaType::Avro),
-            "json_schema" | "jsonschema" => Ok(SchemaType::JsonSchema),
-            "protobuf" | "proto" => Ok(SchemaType::Protobuf),
-            other => Err(format!("unknown schema type: '{}'", other)),
+            "json_schema" => Ok(SchemaType::JsonSchema),
+            other => Err(format!(
+                "unsupported schema type '{}'; use json_schema, avro, string, number, or bytes",
+                other
+            )),
         }
     }
 }
@@ -137,9 +139,10 @@ pub struct SchemaInfo {
     pub subject: String,
     /// Schema version number
     pub version: u32,
-    /// Schema type (avro, json, protobuf, etc.)
+    /// Schema type: json_schema, avro, string, number or bytes
     pub schema_type: String,
-    /// Schema definition as bytes (e.g., Avro schema JSON, Protobuf descriptor)
+    /// The schema exactly as registered (JSON Schema or Avro JSON); empty for
+    /// string, number and bytes
     pub schema_definition: Vec<u8>,
     /// Fingerprint for deduplication
     pub fingerprint: String,

@@ -139,6 +139,21 @@ impl TopicProducer {
     async fn try_create(&mut self) -> Result<u64> {
         // Stop the previous registration's health checks before registering again.
         self.health_check = None;
+
+        // Resolve the schema first: an unknown subject or version fails here,
+        // before a producer is registered on the broker.
+        if let Some(schema_ref) = self.schema_ref.clone() {
+            let (schema_id, schema_version) = self.resolve_schema_metadata(&schema_ref).await?;
+            self.schema_id = Some(schema_id);
+            self.schema_version = Some(schema_version);
+            tracing::debug!(
+                "Producer '{}' cached schema: id={}, version={}",
+                self.producer_name,
+                schema_id,
+                schema_version
+            );
+        }
+
         let mut stream_client = self.connect().await?;
 
         let producer_request = ProducerRequest {
@@ -183,22 +198,6 @@ impl TopicProducer {
             )
             .await
             .ok();
-
-        // If producer has schema_ref, resolve schema metadata and cache it
-        // IMPORTANT: Schema resolution errors must fail producer creation to ensure
-        // that invalid versions are rejected early
-        if let Some(schema_ref) = self.schema_ref.clone() {
-            let (schema_id, schema_version) = self.resolve_schema_metadata(&schema_ref).await?;
-
-            self.schema_id = Some(schema_id);
-            self.schema_version = Some(schema_version);
-            tracing::debug!(
-                "Producer '{}' cached schema: id={}, version={}",
-                self.producer_name,
-                schema_id,
-                schema_version
-            );
-        }
 
         // Transition to Ready state atomically
         self.state = ProducerState::Ready {
@@ -306,6 +305,16 @@ impl TopicProducer {
         &mut self,
         schema_ref: &SchemaReference,
     ) -> Result<(u64, u32)> {
+        // Versions start at 1: a zero version is a caller bug, caught before any RPC.
+        if let Some(VersionRef::PinnedVersion(0) | VersionRef::MinVersion(0)) =
+            &schema_ref.version_ref
+        {
+            return Err(DanubeError::SchemaError(format!(
+                "schema version 0 is not valid for subject '{}'; versions start at 1",
+                schema_ref.subject
+            )));
+        }
+
         let schema_client = self.client.schema();
 
         // Resolve based on version_ref

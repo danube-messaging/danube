@@ -1,7 +1,9 @@
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::SecurityResources;
 use crate::security::authn::{AuthenticationMethod, Principal, SecurityContext};
-use crate::security::authz::{enforce_authorization, Binding, Permission, Resource, Role};
+use crate::security::authz::{
+    enforce_authorization, enforce_schema_read, Binding, Permission, Resource, Role,
+};
 use danube_core::metadata::MemoryStore;
 
 async fn setup_security() -> SecurityResources {
@@ -404,4 +406,128 @@ async fn test_bindings_survive_cache_reload() {
         result_after.is_ok(),
         "Authorization must still work after cache reload from store"
     );
+}
+
+async fn grant(
+    security: &SecurityResources,
+    user: &str,
+    permissions: Vec<Permission>,
+    scope: &str,
+    resource: &str,
+) -> SecurityContext {
+    let role = Role {
+        name: format!("{}-role", user),
+        permissions,
+        system: false,
+    };
+    security.put_role(&role).await.unwrap();
+    security
+        .put_binding(&Binding {
+            id: format!("{}-binding", user),
+            principal_type: "user".into(),
+            principal_name: user.into(),
+            role_names: vec![role.name.clone()],
+            scope: scope.into(),
+            resource_name: resource.into(),
+        })
+        .await
+        .unwrap();
+    SecurityContext::authenticated(
+        Principal::User { name: user.into() },
+        AuthenticationMethod::Jwt,
+    )
+}
+
+/// Schema reads are allowed for any principal holding Produce, Consume, ReadSchema or
+/// ManageSchema in any binding, whatever its scope: a schema request names a subject,
+/// not the topic the producer is bound to.
+#[tokio::test]
+async fn schema_read_allowed_by_any_data_plane_binding() {
+    let security = setup_security().await;
+    let producer = grant(
+        &security,
+        "p",
+        vec![Permission::Produce],
+        "topic",
+        "/default/orders",
+    )
+    .await;
+    let consumer = grant(
+        &security,
+        "c",
+        vec![Permission::Consume],
+        "namespace",
+        "/default",
+    )
+    .await;
+    let reader = grant(&security, "r", vec![Permission::ReadSchema], "cluster", "").await;
+    let admin = grant(
+        &security,
+        "a",
+        vec![Permission::ManageSchema],
+        "schema_subject",
+        "orders",
+    )
+    .await;
+    for ctx in [&producer, &consumer, &reader, &admin] {
+        enforce_schema_read(ctx, &security).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn schema_read_denied_without_a_reading_permission() {
+    let security = setup_security().await;
+    let lookup_only = grant(&security, "l", vec![Permission::Lookup], "cluster", "").await;
+    let nobody = SecurityContext::authenticated(
+        Principal::User {
+            name: "nobody".into(),
+        },
+        AuthenticationMethod::Jwt,
+    );
+    assert!(enforce_schema_read(&lookup_only, &security).await.is_err());
+    assert!(enforce_schema_read(&nobody, &security).await.is_err());
+}
+
+/// Data-plane permissions never allow schema mutations, and ManageSchema on one
+/// subject does not reach another.
+#[tokio::test]
+async fn manage_schema_is_scoped_to_its_subject() {
+    let security = setup_security().await;
+    let producer = grant(
+        &security,
+        "p",
+        vec![Permission::Produce, Permission::Consume],
+        "cluster",
+        "",
+    )
+    .await;
+    let owner = grant(
+        &security,
+        "o",
+        vec![Permission::ManageSchema],
+        "schema_subject",
+        "orders",
+    )
+    .await;
+
+    for (ctx, subject, allowed) in [
+        (&producer, "orders", false),
+        (&owner, "orders", true),
+        (&owner, "payments", false),
+    ] {
+        let result = enforce_authorization(
+            ctx,
+            &Resource::SchemaSubject(subject.into()),
+            Permission::ManageSchema,
+            &security,
+        )
+        .await;
+        assert_eq!(
+            result.is_ok(),
+            allowed,
+            "{:?} on {}",
+            ctx.principal,
+            subject
+        );
+    }
 }

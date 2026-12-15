@@ -443,7 +443,7 @@ pub async fn configure_topic_schema(
     let req = danube_core::proto::danube_schema::ConfigureTopicSchemaRequest {
         topic_name: params.topic.clone(),
         schema_subject: params.schema_subject.clone(),
-        validation_policy: params.validation_policy.to_uppercase(),
+        validation_policy: params.validation_policy.to_lowercase(),
         enable_payload_validation: params.enable_payload_validation,
     };
 
@@ -454,8 +454,8 @@ pub async fn configure_topic_schema(
                     "✓ Schema configuration set for topic '{}'\n  Subject: {}\n  Policy: {}\n  Validation: {}",
                     params.topic,
                     params.schema_subject,
-                    params.validation_policy.to_uppercase(),
-                    if params.enable_payload_validation { "ENABLED" } else { "DISABLED" }
+                    params.validation_policy.to_lowercase(),
+                    if params.enable_payload_validation { "enabled" } else { "disabled" }
                 )
             } else {
                 format!(
@@ -495,7 +495,7 @@ pub async fn set_validation_policy(
 ) -> String {
     let req = danube_core::proto::danube_schema::UpdateTopicValidationPolicyRequest {
         topic_name: params.topic.clone(),
-        validation_policy: params.policy.to_uppercase(),
+        validation_policy: params.policy.to_lowercase(),
         enable_payload_validation: params.enable_payload_validation,
     };
 
@@ -505,11 +505,11 @@ pub async fn set_validation_policy(
                 format!(
                     "✓ Validation policy updated for topic '{}'\n  Policy: {}\n  Validation: {}",
                     params.topic,
-                    params.policy.to_uppercase(),
+                    params.policy.to_lowercase(),
                     if params.enable_payload_validation {
-                        "ENABLED"
+                        "enabled"
                     } else {
-                        "DISABLED"
+                        "disabled"
                     }
                 )
             } else {
@@ -546,16 +546,13 @@ pub async fn get_topic_schema_config(
             } else {
                 let mut output = format!("Schema Configuration for topic '{}':\n\n", params.topic);
                 output.push_str(&format!("  Subject: {}\n", response.schema_subject));
-                output.push_str(&format!(
-                    "  Policy: {}\n",
-                    response.validation_policy.to_uppercase()
-                ));
+                output.push_str(&format!("  Policy: {}\n", response.validation_policy));
                 output.push_str(&format!(
                     "  Payload Validation: {}\n",
                     if response.enable_payload_validation {
-                        "ENABLED"
+                        "enabled"
                     } else {
-                        "DISABLED"
+                        "disabled"
                     }
                 ));
                 if response.schema_id > 0 {

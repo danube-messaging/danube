@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use danube_core::metadata::{
-    KeyValueVersion, MemoryStore, MetaOptions, MetadataError, MetadataStore, WatchStream,
+    KeyValueVersion, MemoryStore, MetaOptions, MetadataError, MetadataStore, TxnCondition, TxnOp,
+    WatchStream,
 };
 
 type Result<T> = std::result::Result<T, MetadataError>;
@@ -106,6 +107,13 @@ impl MetadataStore for MetadataStorage {
         match self {
             Self::Raft(s) => s.compare_and_swap(key, expected, new_value).await,
             Self::InMemory(s) => s.compare_and_swap(key, expected, new_value).await,
+        }
+    }
+
+    async fn transaction(&self, conditions: Vec<TxnCondition>, ops: Vec<TxnOp>) -> Result<bool> {
+        match self {
+            Self::Raft(s) => s.transaction(conditions, ops).await,
+            Self::InMemory(s) => s.transaction(conditions, ops).await,
         }
     }
 }

@@ -61,6 +61,7 @@ procfs = "0.18"
 workspace = true
 
 [dev-dependencies]
+apache-avro = "0.21"
 futures-util = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util"] }

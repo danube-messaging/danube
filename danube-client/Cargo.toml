@@ -32,6 +32,7 @@ workspace = true
 
 [dev-dependencies]
 anyhow = { workspace = true }
+apache-avro = "0.21"
 tracing-subscriber = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 jsonschema = { workspace = true }

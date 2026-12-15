@@ -98,38 +98,19 @@ impl EdgeReplicatorServiceImpl {
         .await
     }
 
-    /// Resolve a schema subject from the cluster's schema registry.
-    ///
-    /// Returns a `ResolvedSchema` proto message if the subject exists,
-    /// or None if it doesn't.
+    /// Latest active version of `subject`, with the schema exactly as registered.
+    /// None if the subject is unknown or has no active version.
     async fn resolve_schema(&self, subject: &str) -> Option<ResolvedSchema> {
-        // Get metadata (contains schema_id, latest_version, compatibility_mode)
-        let metadata = match self.schema_resources.get_metadata(subject).await {
-            Ok(m) => m,
-            Err(_) => return None,
-        };
-
-        // Get the latest version (contains schema definition, fingerprint)
-        let latest = match self
-            .schema_resources
-            .get_version(subject, metadata.latest_version)
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => return None,
-        };
-
-        // Serialize the schema definition to bytes for the edge
-        let schema_definition = serde_json::to_vec(&latest.schema_def).unwrap_or_default();
-
+        let registry = danube_schema::SchemaRegistry::new(self.schema_resources.clone());
+        let latest = registry.get_latest(subject).await.ok()?;
         Some(ResolvedSchema {
             subject: subject.to_string(),
-            schema_id: metadata.id,
-            schema_version: latest.version,
-            schema_type: latest.schema_def.schema_type().to_string().to_lowercase(),
-            schema_definition,
-            fingerprint: latest.fingerprint.clone(),
-            compatibility_mode: metadata.compatibility_mode.to_string().to_lowercase(),
+            schema_id: latest.subject.id,
+            schema_version: latest.version.version,
+            schema_type: latest.version.schema_def.schema_type().to_string(),
+            schema_definition: latest.version.schema_def.raw_bytes().to_vec(),
+            fingerprint: latest.version.fingerprint,
+            compatibility_mode: latest.subject.compatibility_mode.to_string(),
         })
     }
 

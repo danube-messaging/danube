@@ -254,7 +254,7 @@ async fn schema_evolution_consumer_compatibility() -> Result<()> {
 
 /// Test 4: Avro schema end-to-end
 ///
-/// **What:** Registers Avro schema, sends Avro-serialized message, consumer receives with schema_id.
+/// **What:** Registers Avro schema, sends a raw Avro datum, consumer receives it with schema_id.
 /// **Why:** Validates that Avro schemas work end-to-end with proper serialization and metadata.
 #[tokio::test]
 async fn avro_schema_end_to_end() -> Result<()> {
@@ -301,15 +301,15 @@ async fn avro_schema_end_to_end() -> Result<()> {
 
     sleep(Duration::from_millis(200)).await;
 
-    // For Avro, we'd normally use apache_avro crate to serialize
-    // For this test, we'll send JSON representation (broker validates schema_id)
-    let avro_data = json!({
-        "username": "alice",
-        "age": 30,
-        "active": true
-    });
+    // Payloads are raw Avro datums: no container header, no magic byte.
+    let parsed = apache_avro::Schema::parse_str(avro_schema)?;
+    let mut record = apache_avro::types::Record::new(&parsed).expect("record schema");
+    record.put("username", "alice");
+    record.put("age", 30);
+    record.put("active", true);
+    let datum = apache_avro::to_avro_datum(&parsed, record)?;
 
-    producer.send(serde_json::to_vec(&avro_data)?, None).await?;
+    producer.send(datum, None).await?;
 
     let message = timeout(Duration::from_secs(5), async { stream.recv().await })
         .await?

@@ -1,50 +1,76 @@
+use crate::error::{SchemaError, SchemaResult};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Schema type enumeration
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Supported schema types. Each has exactly one wire spelling (see [`SchemaType::as_str`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SchemaType {
+    /// Opaque bytes, no validation.
     Bytes,
+    /// UTF-8 text.
     String,
-    Number, // Supports int, long, float, double
+    /// UTF-8 finite numeric text, e.g. `42`, `-3.14`, `1e5`.
+    Number,
+    /// Avro record, payloads are raw Avro datum bytes.
     Avro,
+    /// JSON Schema (Draft-07), payloads are JSON documents.
     JsonSchema,
-    Protobuf,
+}
+
+impl SchemaType {
+    pub const ALL: [SchemaType; 5] = [
+        SchemaType::JsonSchema,
+        SchemaType::Avro,
+        SchemaType::String,
+        SchemaType::Number,
+        SchemaType::Bytes,
+    ];
+
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            SchemaType::Bytes => "bytes",
+            SchemaType::String => "string",
+            SchemaType::Number => "number",
+            SchemaType::Avro => "avro",
+            SchemaType::JsonSchema => "json_schema",
+        }
+    }
+
+    /// Parse the wire spelling. Unknown names, including `protobuf`, are rejected.
+    pub fn parse(s: &str) -> SchemaResult<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|t| t.as_str() == s)
+            .ok_or_else(|| {
+                SchemaError::InvalidArgument(format!(
+                    "unsupported schema type '{}'; use json_schema, avro, string, number, or bytes",
+                    s
+                ))
+            })
+    }
+
+    /// Primitive types carry no schema text.
+    pub const fn is_primitive(&self) -> bool {
+        matches!(
+            self,
+            SchemaType::Bytes | SchemaType::String | SchemaType::Number
+        )
+    }
 }
 
 impl fmt::Display for SchemaType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SchemaType::Bytes => write!(f, "bytes"),
-            SchemaType::String => write!(f, "string"),
-            SchemaType::Number => write!(f, "number"),
-            SchemaType::Avro => write!(f, "avro"),
-            SchemaType::JsonSchema => write!(f, "json_schema"),
-            SchemaType::Protobuf => write!(f, "protobuf"),
-        }
-    }
-}
-
-impl SchemaType {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "bytes" => Some(SchemaType::Bytes),
-            "string" => Some(SchemaType::String),
-            "number" | "int64" | "int" | "float" | "double" => Some(SchemaType::Number),
-            "avro" => Some(SchemaType::Avro),
-            "json_schema" | "json" => Some(SchemaType::JsonSchema),
-            "protobuf" | "proto" => Some(SchemaType::Protobuf),
-            _ => None,
-        }
+        f.write_str(self.as_str())
     }
 }
 
 /// Compatibility modes for schema evolution
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CompatibilityMode {
     /// No compatibility checking
     None,
     /// New schema can read data written with old schema (most common)
+    #[default]
     Backward,
     /// Old schema can read data written with new schema
     Forward,
@@ -52,59 +78,51 @@ pub enum CompatibilityMode {
     Full,
 }
 
-impl Default for CompatibilityMode {
-    fn default() -> Self {
-        CompatibilityMode::Backward
+impl CompatibilityMode {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            CompatibilityMode::None => "none",
+            CompatibilityMode::Backward => "backward",
+            CompatibilityMode::Forward => "forward",
+            CompatibilityMode::Full => "full",
+        }
+    }
+
+    pub fn parse(s: &str) -> SchemaResult<Self> {
+        match s {
+            "none" => Ok(CompatibilityMode::None),
+            "backward" => Ok(CompatibilityMode::Backward),
+            "forward" => Ok(CompatibilityMode::Forward),
+            "full" => Ok(CompatibilityMode::Full),
+            _ => Err(SchemaError::InvalidArgument(format!(
+                "invalid compatibility mode '{}'; use none, backward, forward, or full",
+                s
+            ))),
+        }
     }
 }
 
 impl fmt::Display for CompatibilityMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CompatibilityMode::None => write!(f, "none"),
-            CompatibilityMode::Backward => write!(f, "backward"),
-            CompatibilityMode::Forward => write!(f, "forward"),
-            CompatibilityMode::Full => write!(f, "full"),
-        }
-    }
-}
-
-impl CompatibilityMode {
-    pub fn from_str(s: &str) -> Option<Self> {
-        match s.to_lowercase().as_str() {
-            "none" => Some(CompatibilityMode::None),
-            "backward" => Some(CompatibilityMode::Backward),
-            "forward" => Some(CompatibilityMode::Forward),
-            "full" => Some(CompatibilityMode::Full),
-            _ => None,
-        }
+        f.write_str(self.as_str())
     }
 }
 
 /// Validation policy for topics
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum ValidationPolicy {
     /// No validation
+    #[default]
     None,
-    /// Validate and log warnings
+    /// Validate and log warnings; never reject a message
     Warn,
     /// Validate and reject invalid messages
     Enforce,
 }
 
-impl Default for ValidationPolicy {
-    fn default() -> Self {
-        ValidationPolicy::None
-    }
-}
-
 impl fmt::Display for ValidationPolicy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ValidationPolicy::None => write!(f, "none"),
-            ValidationPolicy::Warn => write!(f, "warn"),
-            ValidationPolicy::Enforce => write!(f, "enforce"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
@@ -114,6 +132,18 @@ impl ValidationPolicy {
             ValidationPolicy::None => "none",
             ValidationPolicy::Warn => "warn",
             ValidationPolicy::Enforce => "enforce",
+        }
+    }
+
+    pub fn parse(s: &str) -> SchemaResult<Self> {
+        match s {
+            "none" => Ok(ValidationPolicy::None),
+            "warn" => Ok(ValidationPolicy::Warn),
+            "enforce" => Ok(ValidationPolicy::Enforce),
+            _ => Err(SchemaError::InvalidArgument(format!(
+                "invalid validation policy '{}'; use none, warn, or enforce",
+                s
+            ))),
         }
     }
 
@@ -127,10 +157,9 @@ impl ValidationPolicy {
 
     pub fn from_u8(val: u8) -> Self {
         match val {
-            0 => ValidationPolicy::None,
             1 => ValidationPolicy::Warn,
             2 => ValidationPolicy::Enforce,
-            _ => ValidationPolicy::Warn,
+            _ => ValidationPolicy::None,
         }
     }
 }
@@ -140,55 +169,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compatibility_mode_from_str_case_insensitive() {
-        assert_eq!(
-            CompatibilityMode::from_str("backward"),
-            Some(CompatibilityMode::Backward)
-        );
-        assert_eq!(
-            CompatibilityMode::from_str("FULL"),
-            Some(CompatibilityMode::Full)
-        );
-        assert_eq!(
-            CompatibilityMode::from_str("Forward"),
-            Some(CompatibilityMode::Forward)
-        );
-        assert_eq!(CompatibilityMode::from_str("invalid"), None);
+    fn schema_type_has_one_spelling() {
+        for t in SchemaType::ALL {
+            assert_eq!(SchemaType::parse(t.as_str()).unwrap(), t);
+        }
+        for alias in ["json", "JSON_SCHEMA", "json-schema", "int64", "double"] {
+            assert!(
+                SchemaType::parse(alias).is_err(),
+                "{} must be rejected",
+                alias
+            );
+        }
     }
 
     #[test]
-    fn test_schema_type_from_str_with_aliases() {
-        // Test canonical names
-        assert_eq!(SchemaType::from_str("avro"), Some(SchemaType::Avro));
-        assert_eq!(
-            SchemaType::from_str("json_schema"),
-            Some(SchemaType::JsonSchema)
-        );
-        assert_eq!(SchemaType::from_str("protobuf"), Some(SchemaType::Protobuf));
-
-        // Test aliases (critical for API compatibility)
-        assert_eq!(SchemaType::from_str("json"), Some(SchemaType::JsonSchema));
-        assert_eq!(SchemaType::from_str("proto"), Some(SchemaType::Protobuf));
-        assert_eq!(SchemaType::from_str("int64"), Some(SchemaType::Number));
-        assert_eq!(SchemaType::from_str("double"), Some(SchemaType::Number));
-
-        // Test invalid
-        assert_eq!(SchemaType::from_str("invalid"), None);
+    fn protobuf_is_rejected_with_guidance() {
+        let err = SchemaType::parse("protobuf").unwrap_err().to_string();
+        assert!(err.contains("unsupported schema type 'protobuf'"));
+        assert!(err.contains("json_schema, avro"));
     }
 
     #[test]
-    fn test_validation_policy_conversions_and_as_str() {
-        assert_eq!(ValidationPolicy::None.as_str(), "none");
-        assert_eq!(ValidationPolicy::Warn.as_str(), "warn");
-        assert_eq!(ValidationPolicy::Enforce.as_str(), "enforce");
-
-        assert_eq!(ValidationPolicy::None.to_u8(), 0);
-        assert_eq!(ValidationPolicy::Warn.to_u8(), 1);
-        assert_eq!(ValidationPolicy::Enforce.to_u8(), 2);
-
-        assert_eq!(ValidationPolicy::from_u8(0), ValidationPolicy::None);
-        assert_eq!(ValidationPolicy::from_u8(1), ValidationPolicy::Warn);
-        assert_eq!(ValidationPolicy::from_u8(2), ValidationPolicy::Enforce);
-        assert_eq!(ValidationPolicy::from_u8(99), ValidationPolicy::Warn);
+    fn modes_and_policies_round_trip() {
+        for m in ["none", "backward", "forward", "full"] {
+            assert_eq!(CompatibilityMode::parse(m).unwrap().as_str(), m);
+        }
+        assert!(CompatibilityMode::parse("FULL").is_err());
+        for p in ["none", "warn", "enforce"] {
+            let parsed = ValidationPolicy::parse(p).unwrap();
+            assert_eq!(parsed.as_str(), p);
+            assert_eq!(ValidationPolicy::from_u8(parsed.to_u8()), parsed);
+        }
+        assert!(ValidationPolicy::parse("strict").is_err());
     }
 }

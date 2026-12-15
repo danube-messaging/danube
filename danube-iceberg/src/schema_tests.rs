@@ -6,6 +6,7 @@
 
 use super::*;
 use arrow_array::cast::AsArray;
+use arrow_array::Array;
 use bytes::Bytes;
 use danube_core::message::{MessageID, StreamMessage};
 use std::collections::HashMap;
@@ -226,14 +227,9 @@ fn avro_payload_roundtrip() {
     assert!(!actives.value(1));
 }
 
-/// Verifies that a corrupt/unparseable Avro payload is handled gracefully.
-///
-/// Feeds garbage bytes (`"this is not avro data"`) to `decode_avro_payloads`.
-/// With the Confluent decoder, corrupt payloads cause a decode error that
-/// is logged and skipped — the function should not panic. The resulting batch
-/// may have 0 rows since the corrupt payload was skipped.
+/// A corrupt Avro payload becomes a row of nulls: rows never drop or shift.
 #[test]
-fn avro_payload_corrupt_graceful() {
+fn avro_payload_corrupt_becomes_null_row() {
     let avro_schema_str = r#"{
         "type": "record",
         "name": "Simple",
@@ -241,16 +237,102 @@ fn avro_payload_corrupt_graceful() {
             {"name": "name", "type": "string"}
         ]
     }"#;
+    let schema = apache_avro::Schema::parse_str(avro_schema_str).unwrap();
+    let encode = |name: &str| {
+        let record = apache_avro::types::Value::Record(vec![("name".into(), name.into())]);
+        apache_avro::to_avro_datum(&schema, record).unwrap()
+    };
+    let mut trailing = encode("c");
+    trailing.push(0x00);
 
-    // Garbage bytes that are not valid Avro
-    let msg = test_decoded_message(0, b"this is not avro data");
+    let batch = decode_avro_payloads(
+        &[
+            test_decoded_message(0, &encode("a")),
+            test_decoded_message(1, b"\xff\xff\xff not avro"),
+            test_decoded_message(2, &encode("b")),
+            test_decoded_message(3, &trailing),
+        ],
+        avro_schema_str,
+        1,
+    )
+    .unwrap();
 
-    // The decode should not panic — corrupt payloads are logged and skipped
-    let result = decode_avro_payloads(&[msg], avro_schema_str, 1);
+    assert_eq!(batch.num_rows(), 4);
+    let names = batch.column(0).as_string::<i32>();
+    assert_eq!(names.value(0), "a");
+    assert!(names.is_null(1));
+    assert_eq!(names.value(2), "b");
+    assert!(names.is_null(3), "trailing bytes count as corrupt");
+}
 
-    // decode_avro_payloads should succeed (graceful handling), but the
-    // resulting batch may have 0 rows since the corrupt payload was skipped
-    assert!(result.is_ok(), "corrupt Avro should not panic");
+/// Every payload corrupt: still one (null) row per message.
+#[test]
+fn avro_payload_all_corrupt_keeps_rows() {
+    let avro_schema_str =
+        r#"{"type":"record","name":"Simple","fields":[{"name":"name","type":"string"}]}"#;
+    let batch = decode_avro_payloads(
+        &[
+            test_decoded_message(0, b"\xff"),
+            test_decoded_message(1, b"\xff"),
+        ],
+        avro_schema_str,
+        1,
+    )
+    .unwrap();
+    assert_eq!(batch.num_rows(), 2);
+    assert!(batch.column(0).is_null(0));
+}
+
+/// `number` and `string` subjects export one typed `value` column.
+#[test]
+fn primitive_payloads_become_value_columns() {
+    let number_schema = Arc::new(Schema::new(vec![
+        Field::new("offset", DataType::Int64, false),
+        Field::new("publish_time", DataType::Int64, false),
+        Field::new("producer_name", DataType::Utf8, false),
+        Field::new("routing_key", DataType::Utf8, true),
+        Field::new("value", DataType::Float64, true),
+    ]));
+    let batch = messages_to_registry_batch(
+        &[
+            test_decoded_message(0, b"21.5"),
+            test_decoded_message(1, b"warm"),
+            test_decoded_message(2, b" 3"),
+        ],
+        &number_schema,
+        &PayloadFormat::Number,
+        7,
+    )
+    .unwrap();
+    let values = batch
+        .column(4)
+        .as_primitive::<arrow_array::types::Float64Type>();
+    assert_eq!(values.value(0), 21.5);
+    assert!(values.is_null(1));
+    assert!(values.is_null(2), "whitespace is not a number");
+
+    let text_schema = Arc::new(Schema::new(
+        number_schema
+            .fields()
+            .iter()
+            .take(4)
+            .cloned()
+            .chain([Arc::new(Field::new("value", DataType::Utf8, true))])
+            .collect::<Vec<_>>(),
+    ));
+    let batch = messages_to_registry_batch(
+        &[
+            test_decoded_message(0, b"hello"),
+            test_decoded_message(1, &[0xff]),
+        ],
+        &text_schema,
+        &PayloadFormat::Text,
+        8,
+    )
+    .unwrap();
+    let values = batch.column(4).as_string::<i32>();
+    assert_eq!(values.value(0), "hello");
+    assert!(values.is_null(1));
 }
 
 #[test]
@@ -296,4 +378,60 @@ fn partition_of_topic_parses_suffix() {
     assert_eq!(partition_of_topic("/default/orders-part-12"), Some(12));
     assert_eq!(partition_of_topic("/default/orders"), None);
     assert_eq!(partition_of_topic("/default/orders-part-x"), None);
+}
+
+// ---------------------------------------------------------------------------
+// mode_for_table: an envelope table keeps envelope mode
+// ---------------------------------------------------------------------------
+
+fn registry_mode() -> SchemaMode {
+    SchemaMode::Registry {
+        schema_id: 7,
+        schema_version: 1,
+        schema: Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)])),
+        payload_format: PayloadFormat::Json,
+    }
+}
+
+fn iceberg_schema_of(arrow: &Schema) -> iceberg::spec::Schema {
+    crate::iceberg_schema::arrow_to_iceberg_schema(arrow).unwrap()
+}
+
+#[test]
+fn envelope_table_keeps_envelope_mode() {
+    let table = iceberg_schema_of(&envelope_schema());
+    assert!(matches!(
+        mode_for_table(registry_mode(), Some(&table)),
+        SchemaMode::Envelope
+    ));
+}
+
+#[test]
+fn typed_table_or_no_table_keeps_registry_mode() {
+    let typed = iceberg_schema_of(&Schema::new(vec![
+        Field::new("offset", DataType::Int64, false),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    assert!(matches!(
+        mode_for_table(registry_mode(), Some(&typed)),
+        SchemaMode::Registry { schema_id: 7, .. }
+    ));
+    assert!(matches!(
+        mode_for_table(registry_mode(), None),
+        SchemaMode::Registry { schema_id: 7, .. }
+    ));
+}
+
+#[test]
+fn optional_payload_column_is_not_an_envelope_table() {
+    // A typed table that later gained an optional `payload` column (envelope rows
+    // written after a binding was removed) stays typed.
+    let table = iceberg_schema_of(&Schema::new(vec![
+        Field::new("name", DataType::Utf8, true),
+        Field::new("payload", DataType::Binary, true),
+    ]));
+    assert!(matches!(
+        mode_for_table(registry_mode(), Some(&table)),
+        SchemaMode::Registry { .. }
+    ));
 }

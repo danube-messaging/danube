@@ -63,10 +63,13 @@ enum RolesCommands {
     #[command(after_help = "Examples:
   danube auth role create producer-role --permissions Produce,Lookup
   danube auth role create admin-role --permissions ManageCluster,ManageBroker,ManageNamespace,ManageTopic
+  danube auth role create schema-reader --permissions ReadSchema
 
 Valid permissions:
-  Lookup, Produce, Consume, Replicate, ReadPayload, ManageNamespace, ManageTopic,
-  ManageSchema, ManageBroker, ManageCluster")]
+  Lookup, Produce, Consume, Replicate, ReadPayload, ReadSchema, ManageNamespace,
+  ManageTopic, ManageSchema, ManageBroker, ManageCluster
+
+Reading schemas needs any binding with Produce, Consume, ReadSchema or ManageSchema.")]
     Create {
         /// Role name
         name: String,
@@ -110,7 +113,11 @@ enum BindingsCommands {
     --principal-type service_account --principal-name my-app \\
     --roles consumer-role --scope topic --resource /default/my-topic
 
-Scopes: cluster, namespace, topic")]
+  danube auth binding create b3 \\
+    --principal-type service_account --principal-name schema-ci \\
+    --roles schema-admin --scope schema_subject --resource orders-value
+
+Scopes: cluster, namespace, topic, schema_subject (ManageSchema on one subject)")]
     Create {
         /// Binding ID (unique identifier)
         id: String,
@@ -123,10 +130,10 @@ Scopes: cluster, namespace, topic")]
         /// Comma-separated list of role names to grant
         #[arg(long)]
         roles: String,
-        /// Scope: cluster, namespace, or topic
+        /// Scope: cluster, namespace, topic, or schema_subject
         #[arg(long)]
         scope: String,
-        /// Resource name (empty for cluster scope, namespace name, or topic path)
+        /// Resource name (empty for cluster scope, namespace name, topic path, or subject)
         #[arg(long, default_value = "")]
         resource: String,
     },
@@ -147,7 +154,7 @@ Scopes: cluster, namespace, topic")]
 
     /// List bindings for a scope
     List {
-        /// Scope: cluster, namespace, or topic
+        /// Scope: cluster, namespace, topic, or schema_subject
         #[arg(long)]
         scope: String,
         /// Resource name (empty for cluster scope)

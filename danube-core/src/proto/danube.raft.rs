@@ -36,12 +36,15 @@ pub struct ClientWriteRequest {
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ClientWriteReply {
-    /// bincode-serialized RaftResponse
+    /// serialized RaftResponse
     #[prost(bytes = "vec", tag = "1")]
     pub data: ::prost::alloc::vec::Vec<u8>,
     /// non-empty on failure
     #[prost(string, tag = "2")]
     pub error: ::prost::alloc::string::String,
+    /// index of the committed entry, so a follower can wait to apply it
+    #[prost(uint64, tag = "3")]
+    pub log_index: u64,
 }
 /// Generated client implementations.
 pub mod raft_transport_client {

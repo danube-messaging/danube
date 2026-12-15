@@ -402,10 +402,11 @@ let schema_version = validate_struct_against_registry(
 |------|-------------|----------|
 | `SchemaType::Bytes` | Raw binary data (no validation) | Simple messaging, custom formats |
 | `SchemaType::String` | UTF-8 text data | Plain text messages |
-| `SchemaType::Number` | Numeric data (int, float, double) | Simple numeric values |
+| `SchemaType::Number` | A number as UTF-8 text, e.g. `21.5` | Simple numeric values |
 | `SchemaType::JsonSchema` | JSON with schema validation | Structured JSON data |
-| `SchemaType::Avro` | Apache Avro binary format | High-performance, schema evolution |
-| `SchemaType::Protobuf` | Protocol Buffers | Cross-language compatibility |
+| `SchemaType::Avro` | Raw Avro datums (`to_avro_datum`), no container header | High-performance, schema evolution |
+
+`Bytes`, `String` and `Number` take no schema data.
 
 All schema types are available as type-safe enums for IDE auto-completion and compile-time validation.
 

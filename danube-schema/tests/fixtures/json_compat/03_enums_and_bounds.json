@@ -1,0 +1,37 @@
+[
+  {"name": "add enum value", "backward": true, "forward": false,
+   "old": {"type": "string", "enum": ["a", "b"]},
+   "new": {"type": "string", "enum": ["a", "b", "c"]}},
+
+  {"name": "remove enum value", "backward": false, "forward": true,
+   "old": {"type": "string", "enum": ["a", "b", "c"]},
+   "new": {"type": "string", "enum": ["a", "b"]}},
+
+  {"name": "add enum restriction", "backward": false, "forward": true,
+   "old": {"type": "string"},
+   "new": {"type": "string", "enum": ["a"]}},
+
+  {"name": "enum without type vs typed string", "backward": true, "forward": false,
+   "old": {"enum": ["a", "b"]},
+   "new": {"type": "string"}},
+
+  {"name": "tighten maxLength", "backward": false, "forward": true,
+   "old": {"type": "string", "maxLength": 100},
+   "new": {"type": "string", "maxLength": 50}},
+
+  {"name": "add minimum", "backward": false, "forward": true,
+   "old": {"type": "integer"},
+   "new": {"type": "integer", "minimum": 0}},
+
+  {"name": "relax minimum", "backward": true, "forward": false,
+   "old": {"type": "integer", "minimum": 10},
+   "new": {"type": "integer", "minimum": 0}},
+
+  {"name": "add pattern", "backward": false, "forward": true,
+   "old": {"type": "string"},
+   "new": {"type": "string", "pattern": "^[a-z]+$"}},
+
+  {"name": "same pattern", "backward": true, "forward": true,
+   "old": {"type": "string", "pattern": "^[a-z]+$"},
+   "new": {"type": "string", "pattern": "^[a-z]+$"}}
+]
