@@ -8,11 +8,13 @@
 //!   DANUBE_CA_CERT           — path to CA cert, e.g. "./cert/ca-cert.pem"
 //!   DANUBE_AUTHORIZED_TOKEN  — JWT for a principal with Produce+Consume on the test topic
 //!   DANUBE_DENIED_TOKEN      — JWT for a principal with NO bindings
+//!   DANUBE_SCHEMA_READER_TOKEN — JWT for a principal with ReadSchema on the cluster
+//!   DANUBE_SCHEMA_OWNER_TOKEN  — JWT for a principal with ManageSchema on subject `security-owned`
 
 extern crate danube_client;
 
 use anyhow::Result;
-use danube_client::{DanubeClient, SubType};
+use danube_client::{errors::DanubeError, DanubeClient, SchemaType, SubType};
 use rustls::crypto;
 use tokio::sync::OnceCell;
 use tokio::time::{sleep, Duration};
@@ -206,6 +208,66 @@ async fn security_denied_produce() -> Result<()> {
         "Error should be permission-related, got: {}",
         err_msg
     );
+
+    Ok(())
+}
+
+fn is_permission_denied(err: &DanubeError) -> bool {
+    matches!(err, DanubeError::FromStatus(status) if status.code() == tonic::Code::PermissionDenied)
+}
+
+async fn register_json(client: &DanubeClient, subject: &str) -> Result<u64, DanubeError> {
+    client
+        .schema()
+        .register_schema(subject)
+        .with_type(SchemaType::JsonSchema)
+        .with_schema_data(r#"{"type":"object"}"#.as_bytes())
+        .execute()
+        .await
+}
+
+/// Schema RBAC: `ManageSchema` scoped to one subject, read-only `ReadSchema`, reads
+/// through a data-plane binding, and no access without a binding.
+///
+/// **Precondition:** The CI workflow has bound `schema-owner` to a ManageSchema role on
+/// the `schema_subject` scope `security-owned`, and `schema-reader` to a ReadSchema role
+/// on the cluster. `test-app` holds Produce and Consume on `/default/security-test` only.
+///
+/// **Expected Outcome:** Each principal can do exactly what its bindings allow.
+#[tokio::test]
+#[ignore = "requires security e2e workflow"]
+async fn security_schema_rbac() -> Result<()> {
+    let owner = build_client(&env("DANUBE_SCHEMA_OWNER_TOKEN")).await?;
+    let reader = build_client(&env("DANUBE_SCHEMA_READER_TOKEN")).await?;
+    let app = build_client(&env("DANUBE_AUTHORIZED_TOKEN")).await?;
+    let denied = build_client(&env("DANUBE_DENIED_TOKEN")).await?;
+
+    // ManageSchema on one subject: that subject only.
+    register_json(&owner, "security-owned").await?;
+    let err = register_json(&owner, "security-not-owned")
+        .await
+        .expect_err("a subject-scoped owner must not register other subjects");
+    assert!(is_permission_denied(&err), "got: {err}");
+
+    // ReadSchema: reads, never writes.
+    let latest = reader.schema().get_latest_schema("security-owned").await?;
+    assert_eq!(latest.version, 1);
+    reader.schema().list_subjects().await?;
+    let err = register_json(&reader, "security-owned")
+        .await
+        .expect_err("ReadSchema must not register schemas");
+    assert!(is_permission_denied(&err), "got: {err}");
+
+    // Any data-plane binding (here Produce/Consume on one topic) can read schemas.
+    app.schema().get_latest_schema("security-owned").await?;
+
+    // No binding: no reads.
+    let err = denied
+        .schema()
+        .get_latest_schema("security-owned")
+        .await
+        .expect_err("a principal without bindings must not read schemas");
+    assert!(is_permission_denied(&err), "got: {err}");
 
     Ok(())
 }

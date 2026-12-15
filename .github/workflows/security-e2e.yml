@@ -106,6 +106,14 @@ jobs:
             --subject edge-sec-node --type service_account --jwt-secret "$SECRET_KEY")
           echo "EDGE_TOKEN=$EDGE_TOKEN" >> $GITHUB_ENV
 
+          SCHEMA_READER_TOKEN=$(./target/release/danube auth token create \
+            --subject schema-reader --type service_account --jwt-secret "$SECRET_KEY")
+          echo "SCHEMA_READER_TOKEN=$SCHEMA_READER_TOKEN" >> $GITHUB_ENV
+
+          SCHEMA_OWNER_TOKEN=$(./target/release/danube auth token create \
+            --subject schema-owner --type service_account --jwt-secret "$SECRET_KEY")
+          echo "SCHEMA_OWNER_TOKEN=$SCHEMA_OWNER_TOKEN" >> $GITHUB_ENV
+
           echo "✅ JWT tokens generated for: admin, test-app, unprivileged-app"
 
       # =====================================================================
@@ -167,6 +175,22 @@ jobs:
             --scope namespace \
             --resource edge-sec
 
+          echo ""
+          echo "Schema RBAC: read-only reader, owner of one subject..."
+          $ADMIN_BIN auth role create schema-reader-role --permissions ReadSchema
+          $ADMIN_BIN auth role create schema-owner-role --permissions ManageSchema
+          $ADMIN_BIN auth binding create schema-reader-read \
+            --principal-type service_account \
+            --principal-name schema-reader \
+            --roles schema-reader-role \
+            --scope cluster
+          $ADMIN_BIN auth binding create schema-owner-subject \
+            --principal-type service_account \
+            --principal-name schema-owner \
+            --roles schema-owner-role \
+            --scope schema_subject \
+            --resource security-owned
+
           # Allow cache propagation
           sleep 2
 
@@ -182,6 +206,8 @@ jobs:
           DANUBE_CA_CERT: ../cert/ca-cert.pem
           DANUBE_AUTHORIZED_TOKEN: ${{ env.AUTHORIZED_TOKEN }}
           DANUBE_DENIED_TOKEN: ${{ env.DENIED_TOKEN }}
+          DANUBE_SCHEMA_READER_TOKEN: ${{ env.SCHEMA_READER_TOKEN }}
+          DANUBE_SCHEMA_OWNER_TOKEN: ${{ env.SCHEMA_OWNER_TOKEN }}
           RUST_BACKTRACE: 1
         run: |
           cargo test --release -p danube-broker --test security_e2e -- --ignored --test-threads=1 --nocapture
