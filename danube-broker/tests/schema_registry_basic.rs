@@ -233,12 +233,15 @@ async fn consumer_receives_schema_metadata() -> Result<()> {
         .execute()
         .await?;
 
-    // Create producer with schema
+    // Create producer with schema. Reliable: `receive()` opens the stream in the
+    // background, and a non-reliable topic drops a message sent before the stream is
+    // attached. A reliable subscription keeps it until the stream is up.
     let mut producer = client
         .new_producer()
         .with_topic(&topic)
         .with_name("producer_metadata")
         .with_schema_subject("metadata-test-schema")
+        .with_reliable_dispatch()
         .build()?;
     producer.create().await?;
 
