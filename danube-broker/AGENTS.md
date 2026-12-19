@@ -10,7 +10,7 @@ Builds the `danube` binary: CLI root, node boot, broker service, dispatcher, adm
 - `src/broker_service.rs`, `src/topic*.rs`, `src/producer.rs`, `src/consumer.rs`: topic lifecycle and client sessions.
 - `src/subscription.rs`, `src/dispatcher/`: delivery engines (exclusive, shared, key_shared), dispatch window, pending delivery, poison handler. See `src/dispatcher/README.md`.
 - `src/stream_intent.rs`: intent presets → `ExpandedStreamSettings` (ADR 0007).
-- `src/admin/`: admin gRPC services (topics, cluster, desired-state `apply`, security). A service's `*_admin.rs` holds the trait impl as an index; each handler calls a function in its submodule folder (`topics_admin/lifecycle.rs`, `subscriptions.rs`, `inspect.rs`, ...). Put a new handler's body in the matching submodule.
+- `src/admin/`: admin gRPC services (topics, cluster, desired-state `apply`, security). A service's `*_admin.rs` holds the trait impl as an index; each handler calls a function in its submodule folder (`topics_admin/lifecycle.rs`, `cluster_admin/storage.rs`, ...). Put a new handler's body in the matching submodule.
 - `src/danube_service.rs`: outline of node startup per mode. Steps live in `src/danube_service/` (`node_setup`, `cluster_startup`, `orchestration`, `cluster_config`, `shutdown`, `lakehouse_runtime`) next to the load manager, broker registration, leader election and resource monitor (ADR 0010).
 - `src/watchers/`: metadata watchers that apply Raft changes on this broker (cluster config, schema bindings, subscription configs, topic assignments). Add a new one here, on its own prefix.
 - `src/danube_service/reconcile.rs`: startup reclaim of a broker's own interrupted moves, and the leader reconciler (failover delay, stuck markers, unfinished deletions).

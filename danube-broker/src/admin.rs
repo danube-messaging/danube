@@ -2,7 +2,6 @@ mod brokers_admin;
 mod cluster_admin;
 pub(crate) mod desired_state;
 mod edge_admin;
-mod lakehouse_admin;
 mod namespace_admin;
 mod security_admin;
 mod topics_admin;

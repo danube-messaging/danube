@@ -1,17 +1,20 @@
-//! Admin handlers for cluster-managed lakehouse export (ADR 0013).
+//! Cluster-managed lakehouse export (ADR 0013): the handlers and their helpers.
 //!
 //! Settings are one JSON document in Raft at `/cluster/config/lakehouse`. Every
 //! broker's lakehouse supervisor reads it and exports the topics it owns.
 
 use crate::admin::DanubeAdminImpl;
 use crate::lakehouse::{export_storage, normalize_topic, LakehouseSpec, LAKEHOUSE_CONFIG_PATH};
+use crate::security::authn::get_security_context;
+use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::admin_proto::{
-    LakehouseConfigResponse, LakehouseStatusResponse, LakehouseTopicStatus,
-    UpdateLakehouseConfigRequest,
+    Empty, LakehouseConfigResponse, LakehouseStatusRequest, LakehouseStatusResponse,
+    LakehouseTopicStatus, UpdateLakehouseConfigRequest,
 };
 use danube_core::metadata::{MetaOptions, MetadataStore};
 use danube_persistent_storage::StorageMode;
-use tonic::Status;
+use tonic::{Request, Response, Status};
+use tracing::info;
 
 impl DanubeAdminImpl {
     /// The stored lakehouse settings, `None` when export was never configured.
@@ -245,4 +248,73 @@ impl OffsetReader {
             "exported offset unknown: broker built without lakehouse support".to_string(),
         )
     }
+}
+
+pub(super) async fn get_lakehouse_config(
+    admin: &DanubeAdminImpl,
+    request: Request<Empty>,
+) -> Result<Response<LakehouseConfigResponse>, Status> {
+    let security_context = get_security_context(&request)?;
+    enforce_authorization(
+        &security_context,
+        &Resource::Cluster,
+        Permission::ManageCluster,
+        &admin.resources.security,
+    )
+    .await?;
+    let spec = admin.load_lakehouse_spec().await?;
+    Ok(Response::new(
+        admin.lakehouse_config_response(spec.as_ref()).await,
+    ))
+}
+
+pub(super) async fn update_lakehouse_config(
+    admin: &DanubeAdminImpl,
+    request: Request<UpdateLakehouseConfigRequest>,
+) -> Result<Response<LakehouseConfigResponse>, Status> {
+    let security_context = get_security_context(&request)?;
+    let req = request.into_inner();
+    enforce_authorization(
+        &security_context,
+        &Resource::Cluster,
+        Permission::ManageCluster,
+        &admin.resources.security,
+    )
+    .await?;
+    let spec = admin.update_lakehouse(&req).await?;
+
+    let _ = crate::audit::record_audit_event(
+        &admin.resources.store,
+        security_context.principal.principal_name(),
+        "update_lakehouse_config",
+        "cluster",
+        serde_json::json!({
+            "reset": req.reset,
+            "catalog_type": req.catalog.as_ref().map(|c| c.r#type.clone()),
+            "enable_topics": req.enable_topics.iter().map(|t| t.topic.clone()).collect::<Vec<_>>(),
+            "disable_topics": req.disable_topics,
+        }),
+    )
+    .await;
+    info!(reset = req.reset, "lakehouse configuration updated");
+
+    Ok(Response::new(
+        admin.lakehouse_config_response(spec.as_ref()).await,
+    ))
+}
+
+pub(super) async fn get_lakehouse_status(
+    admin: &DanubeAdminImpl,
+    request: Request<LakehouseStatusRequest>,
+) -> Result<Response<LakehouseStatusResponse>, Status> {
+    let security_context = get_security_context(&request)?;
+    let req = request.into_inner();
+    enforce_authorization(
+        &security_context,
+        &Resource::Cluster,
+        Permission::ManageCluster,
+        &admin.resources.security,
+    )
+    .await?;
+    Ok(Response::new(admin.lakehouse_status(&req.topic).await?))
 }
