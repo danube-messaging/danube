@@ -11,7 +11,8 @@ Builds the `danube` binary: CLI root, node boot, broker service, dispatcher, adm
 - `src/subscription.rs`, `src/dispatcher/`: delivery engines (exclusive, shared, key_shared), dispatch window, pending delivery, poison handler. See `src/dispatcher/README.md`.
 - `src/stream_intent.rs`: intent presets → `ExpandedStreamSettings` (ADR 0007).
 - `src/admin/`: admin gRPC services (topics, cluster, desired-state `apply`, security).
-- `src/danube_service/`: load manager, broker registration/watcher, leader election, resource monitor (ADR 0010).
+- `src/danube_service/`: load manager, broker registration, leader election, resource monitor (ADR 0010).
+- `src/watchers/`: metadata watchers that apply Raft changes on this broker (cluster config, schema bindings, subscription configs, topic assignments). Add a new one here, on its own prefix.
 - `src/danube_service/reconcile.rs`: startup reclaim of a broker's own interrupted moves, and the leader reconciler (failover delay, stuck markers, unfinished deletions).
 - `src/topic_control.rs`: topic load, unload, delete, and shutdown (`shutdown_keep_topics`).
 - `src/security/`: auth modes, auto-TLS, JWT, RBAC authz (ADR 0009).

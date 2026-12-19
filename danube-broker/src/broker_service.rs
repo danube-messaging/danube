@@ -391,7 +391,7 @@ impl BrokerService {
                 Ok(TopicCreated::Loaded)
             }
             BrokerMode::Cluster => {
-                // Full cluster pipeline: unassigned → LoadManager → broker_watcher
+                // Full cluster pipeline: unassigned → LoadManager → topic assignment watcher
                 self.topic_cluster
                     .create_on_cluster(topic_name, dispatch_strategy, schema_ref, None)
                     .await?;
