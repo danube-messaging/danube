@@ -1,16 +1,34 @@
-## Unreleased
+<!-- v0.22.1 START -->
+## v0.22.1 - 2026-12-19
 
-### Fixed
+**Subscription failure policies now apply live and survive reconnects, admin topic commands always run on the topic owner, and dead-letter replay is safer on shared DLQs.**
 
-* **Subscription failure policies update live and survive reconnects.** `set_subscription_failure_policy` updates the running reliable dispatcher on the owning broker at once. In-flight messages keep their lease; scheduled retries and blocked messages are checked again, so a lower `max_redelivery_count` applies right away and switching `block` to `dead_letter` or `drop` unblocks without restarting consumers. A reconnecting or added consumer no longer overwrites the stored policy with an old in-memory copy, and a policy set before the first consumer connects is no longer replaced by the defaults.
-* **Subscription `dispatch_config` (`max_unacked_messages`) is enforced.** The stored value is loaded when a reliable subscription starts and applied live when it changes.
-* **Admin reads run on the topic owner.** `topic peek`, `schema infer`, `branch`, `subscription seek`, `dlq replay` and the matching MCP tools read the topic on its owning broker. A broker that does not own the topic used to read its own, empty, copy of the storage (with local storage, `dlq replay` sent to another broker replayed nothing). It now refuses and names the owner, and the CLI and MCP server send the request there.
-* **`topic branch` works when the branch lands on another broker.** Messages not yet in exported segments are copied through the branch's owner. Before, they were written to the source owner's storage, so a branch placed on another broker came up empty.
-* **Shared-DLQ replay.** `danube topic dlq replay` and the `replay_dlq` MCP tool replay only entries whose `x-original-subscription` and `x-original-topic` match, print the next `--start-offset`, and say that replay republishes to the source topic (all its subscriptions receive the messages) while the DLQ entries stay. New `--dry-run` (MCP `dry_run`) lists the DLQ offsets a replay would copy, selected by the broker exactly as a replay would.
+### 🔁 Live failure policies and flow control
 
-### Changed
+* Updating a subscription's failure policy takes effect immediately on the running dispatcher without restarting consumers or brokers. Lowering retries applies right away, and changing `block` to `dead_letter` or `drop` unblocks immediately.
+* Reconnecting or adding consumers keeps the stored policy. A policy set before the first consumer connects is never overwritten by defaults.
+* Per-subscription `max_unacked_messages` dispatch limits are now loaded on startup and updated live.
 
-* **Subscription settings moved to `/subscription_configs/{ns}/{topic}/{sub}/`** (`failure_policy`, `dispatch_config`), out of `/topics/`, so the owner's watch never sees cursor or producer traffic. Existing keys under `/topics/{ns}/{topic}/subscriptions/{sub}/` are still read and move on the next update. During a rolling upgrade, change policies only once every broker runs the new version.
+### 🎯 Owner-routed admin reads and reliable branching
+
+* `topic peek`, `schema infer`, `branch`, `subscription seek`, `dlq replay`, and the matching MCP tools now always run on the broker that owns the topic. The CLI, Console, and MCP follow redirects automatically.
+* `topic branch` copies recent local messages reliably even when the new branch lands on a different broker.
+
+### 🧹 Safer dead-letter replay
+
+```bash
+danube topic dlq replay /default/orders --subscription billing --dry-run
+danube topic dlq replay /default/orders --subscription billing --max-messages 100
+```
+
+* Shared DLQ replay now filters entries to the requested topic and subscription instead of replaying other subscriptions' dead letters.
+* New `--dry-run` flag (and MCP `dry_run: true`, no confirmation needed) previews the exact DLQ offsets a replay would copy without publishing anything.
+* Replay output prints the next `--start-offset` and reminds operators that replayed messages go to the source topic (all subscriptions receive them) while DLQ entries remain retained.
+
+### ⚠️ Upgrade notes
+
+* During a rolling upgrade from v0.22.0 to v0.22.1, wait until every broker is upgraded before changing subscription failure policies or dispatch configs. Existing settings keep working automatically and migrate on the next update.
+<!-- v0.22.1 END -->
 
 <!-- v0.22.0 START -->
 ## v0.22.0 - 2026-12-15
