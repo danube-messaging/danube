@@ -6,7 +6,7 @@
 //! in the [`OWNER_ADMIN_ADDR_METADATA`] response metadata, so admin clients can send
 //! the request again to the owner.
 
-use super::DanubeAdminImpl;
+use crate::admin::DanubeAdminImpl;
 use crate::cli::up::BrokerMode;
 use crate::topic::TopicStore;
 use danube_core::admin_proto::OWNER_ADMIN_ADDR_METADATA;

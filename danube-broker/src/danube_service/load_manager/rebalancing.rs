@@ -969,7 +969,7 @@ pub(super) async fn execute_rebalancing(
 ///    - Includes timestamp for audit trail
 ///
 /// 2. **Delete source assignment** at `/cluster/brokers/{from_broker}/{topic_name}`:
-///    - Source broker's `broker_watcher` detects deletion
+///    - Source broker's topic assignment watcher detects deletion
 ///    - Triggers existing `topic.unload()` from Phase D
 ///    - Topic gracefully closes producers/consumers
 ///
@@ -981,7 +981,7 @@ pub(super) async fn execute_rebalancing(
 ///
 /// ## Reuses Existing Infrastructure:
 /// - ✅ Phase D unload mechanism (graceful topic migration)
-/// - ✅ broker_watcher (detects assignment changes)
+/// - ✅ topic assignment watcher (detects assignment changes)
 /// - ✅ assign_topic_to_broker (will be enhanced in Step 6)
 ///
 /// ## Parameters:

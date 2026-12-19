@@ -184,7 +184,7 @@ impl SecurityResources {
     /// Spawn a background task that watches `/auth/` and reloads the cache
     /// Watch `/auth/` for role/binding mutations and reload the cache.
     ///
-    /// Follows the same pattern as `broker_watcher::watch_events_for_broker`:
+    /// Follows the same pattern as `watchers::watch_topic_assignments`:
     /// creates the watch stream, spawns processing in a background task.
     /// Handles broadcast lag by doing a full resync (same as load_manager).
     pub(crate) async fn start_watcher(&self) {

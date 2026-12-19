@@ -2,23 +2,15 @@
 //!
 //! The binding lives in Raft at `/schema_bindings/{namespace}/{topic}` (the base topic
 //! for a partitioned topic), so any broker can read and change it. The broker that owns
-//! a topic applies changes through a watch on that prefix, without a restart. The prefix
+//! a topic applies changes through a watch on that prefix (`watchers/schema_binding.rs`),
+//! without a restart. The prefix
 //! holds only bindings, so the watch never sees cursor or producer traffic.
 
-use std::time::Duration;
-
-use danube_core::metadata::{MetadataStore, WatchEvent, WatchStream};
-
-use crate::metadata_storage::MetadataStorage;
 use danube_schema::ValidationPolicy;
-use futures::StreamExt;
 use tonic::Status;
 use tracing::{info, warn};
 
-use crate::resources::{
-    partition_base, schema_config_topic, topic_from_schema_config_key, TopicSchemaConfig,
-    SCHEMA_BINDINGS_PREFIX,
-};
+use crate::resources::{partition_base, schema_config_topic, TopicSchemaConfig};
 use crate::topic_control::TopicManager;
 
 impl TopicManager {
@@ -179,55 +171,5 @@ fn on_off(enabled: bool) -> &'static str {
         "enabled"
     } else {
         "disabled"
-    }
-}
-
-/// Apply `/schema_bindings/` changes to locally owned topics.
-///
-/// The watch is opened before this returns: call it before the broker loads its
-/// topics, so a change written while they load is not missed. The watch covers all
-/// of `/topics`, so most events (subscription cursors, producers) are skipped by
-/// key. If the stream lags or has to be reopened, every local topic is re-read.
-pub(crate) async fn start_topic_schema_watcher(meta_store: MetadataStorage, manager: TopicManager) {
-    let first = meta_store.watch(SCHEMA_BINDINGS_PREFIX).await;
-    tokio::spawn(async move {
-        let mut watch = first;
-        loop {
-            match watch {
-                Ok(stream) => {
-                    run_watch(stream, &manager).await;
-                    warn!("topic schema config watch ended; reopening");
-                }
-                Err(e) => warn!(error = %e, "failed to watch topic schema configs; retrying"),
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            watch = meta_store.watch(SCHEMA_BINDINGS_PREFIX).await;
-            if watch.is_ok() {
-                resync_local_topics(&manager).await;
-            }
-        }
-    });
-}
-
-async fn resync_local_topics(manager: &TopicManager) {
-    for topic in manager.topic_registry.get_all_topics() {
-        manager.apply_schema_config_locally(&topic).await;
-    }
-}
-
-async fn run_watch(mut watch: WatchStream, manager: &TopicManager) {
-    while let Some(event) = watch.next().await {
-        match event {
-            Ok(WatchEvent::Put { key, .. }) | Ok(WatchEvent::Delete { key, .. }) => {
-                let key = String::from_utf8_lossy(&key);
-                if let Some(topic) = topic_from_schema_config_key(&key) {
-                    manager.apply_schema_config_locally(topic).await;
-                }
-            }
-            Err(e) => {
-                warn!(error = %e, "topic schema config watch error; re-reading local topics");
-                resync_local_topics(manager).await;
-            }
-        }
     }
 }

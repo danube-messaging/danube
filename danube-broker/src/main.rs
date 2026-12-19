@@ -22,7 +22,6 @@ mod service_configuration;
 mod storage_configuration;
 mod stream_intent;
 mod subscription;
-mod subscription_config_watcher;
 mod telemetry_ring;
 mod topic;
 mod topic_cluster;
@@ -30,6 +29,7 @@ mod topic_control;
 mod topic_registry;
 mod topic_schema_binding;
 mod utils;
+mod watchers;
 
 use std::{path::Path, sync::Arc};
 

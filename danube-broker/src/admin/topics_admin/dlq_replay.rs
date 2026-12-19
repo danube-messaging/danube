@@ -5,8 +5,8 @@
 //! requested topic and subscription are replayed. With `dry_run` nothing is published:
 //! the response lists the offsets a replay would copy.
 
-use super::topics_admin::collect_topic_messages;
-use super::DanubeAdminImpl;
+use super::collect_topic_messages;
+use crate::admin::DanubeAdminImpl;
 use crate::topic::TopicStore;
 use danube_core::admin_proto::{ReplayDlqRequest, ReplayDlqResponse};
 use danube_core::message::StreamMessage;

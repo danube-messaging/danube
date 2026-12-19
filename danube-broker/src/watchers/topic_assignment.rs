@@ -27,7 +27,7 @@ use crate::{
 /// 2. **Parse Events**: Extracts namespace/topic from assignment paths
 /// 3. **Cache Verification**: Ensures metadata readiness before topic creation
 /// 4. **Local Operations**: Creates/deletes topics in broker's local state
-pub(crate) async fn watch_events_for_broker(
+pub(crate) async fn watch_topic_assignments(
     meta_store: MetadataStorage,
     broker_service: Arc<BrokerService>,
     broker_id: u64,
