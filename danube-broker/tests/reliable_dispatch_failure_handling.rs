@@ -112,6 +112,23 @@ fn run_admin<S: AsRef<OsStr>>(args: &[S]) -> Result<String> {
     String::from_utf8(output.stdout).context("danube output was not valid utf-8")
 }
 
+/// Admin endpoint of a broker that does not own `topic`; `None` with one broker.
+fn non_owner_admin_endpoint(topic: &str) -> Result<Option<String>> {
+    let described: serde_json::Value = serde_json::from_str(&run_admin(&[
+        "topic", "describe", topic, "--output", "json",
+    ])?)?;
+    let owner = described["broker_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let brokers: Vec<serde_json::Value> =
+        serde_json::from_str(&run_admin(&["broker", "list", "--output", "json"])?)?;
+    Ok(brokers
+        .iter()
+        .filter(|b| b["broker_id"].as_str() != Some(owner.as_str()))
+        .find_map(|b| b["admin_addr"].as_str().map(str::to_string)))
+}
+
 fn create_topic(topic: &str, dispatch_strategy: &str) -> Result<()> {
     let args = vec![
         "topic".to_string(),
@@ -751,6 +768,34 @@ async fn shared_dlq_replay_filters_by_original_subscription() -> Result<()> {
             .expect("expected both dead-lettered messages");
         dlq_consumer.ack(&dlq_msg).await?;
     }
+
+    // A broker that does not own the DLQ refuses to read it; the CLI follows the
+    // refusal to the owner. The dry run publishes nothing.
+    let mut dry_run = vec![
+        "topic".to_string(),
+        "dlq".to_string(),
+        "replay".to_string(),
+        topic.clone(),
+        "--subscription".to_string(),
+        "sub_a".to_string(),
+        "--dlq-topic".to_string(),
+        dlq_topic.clone(),
+        "--dry-run".to_string(),
+    ];
+    if let Some(endpoint) = non_owner_admin_endpoint(&dlq_topic)? {
+        dry_run.extend(["--endpoint".to_string(), endpoint]);
+    }
+    let output = run_admin(&dry_run)?;
+    assert!(
+        output.contains("Dry run: would replay 1 message(s)"),
+        "dry run must find only sub_a's dead letter, got: {output}"
+    );
+    assert!(
+        timeout(Duration::from_millis(500), stream_a.recv())
+            .await
+            .is_err(),
+        "a dry run must not publish"
+    );
 
     let output = run_admin(&[
         "topic",

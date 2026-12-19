@@ -10,6 +10,7 @@ Users coming from IBM MQ / Tibco EMS ask for "replicated queues": a message land
 
 - Every topic (or partition `-part-N`) has **exactly one owning broker**, recorded in Raft and chosen by the load manager (0010).
 - Clients do a **lookup**: if they reach a broker that does not own the topic, it answers with a redirect to the owner (`danube-client/src/lookup_service.rs`). Brokers do **not** proxy or forward message data to each other.
+- Admin requests that read a topic's messages (peek, time range, JSON sampling, schema inference, branch, stall diagnosis, seek, DLQ replay) follow the same rule. A broker that does not own the topic refuses with `FailedPrecondition` and puts the owner's admin endpoint in the `x-danube-owner-admin-addr` response metadata (`danube-broker/src/admin/topic_owner.rs`); the admin client sends the request once more, to that endpoint. A non-owner never opens its own copy of the topic's storage: with local storage that copy is empty.
 - The owner writes to its local WAL. Sealed segments are exported to shared FS or object storage and indexed in Raft, so any broker can read the history.
 
 ## How scaling works because of this

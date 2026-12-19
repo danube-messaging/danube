@@ -815,6 +815,8 @@ message ReplayDlqRequest {
   optional string dlq_topic = 3;
   uint32 max_messages = 4;
   uint64 start_offset = 5;
+  // List the entries a replay would copy, without publishing anything.
+  bool dry_run = 6;
 }
 
 message ReplayDlqResponse {
@@ -823,6 +825,10 @@ message ReplayDlqResponse {
   string target_topic = 3;
   uint32 replayed_count = 4;
   uint64 last_replayed_offset = 5;
+  // True when the request was a dry run: nothing was published.
+  bool dry_run = 6;
+  // DLQ offsets replayed (or, in a dry run, that would be replayed).
+  repeated uint64 matched_offsets = 7;
 }
 
 message ConfigureClusterStorageRequest {

@@ -5,14 +5,18 @@ use danube_schema::SchemaResources;
 pub(crate) mod cluster;
 mod namespace;
 mod security;
+mod subscription_config;
 mod topic;
 
 pub(crate) use cluster::ClusterResources;
 pub(crate) use namespace::{partition_base, NamespaceResources};
 pub(crate) use security::SecurityResources;
+pub(crate) use subscription_config::{
+    parse_subscription_config_key, SubscriptionConfigKind, SUBSCRIPTION_CONFIGS_PREFIX,
+};
 pub(crate) use topic::{
-    parse_subscription_config_key, schema_config_topic, topic_from_schema_config_key,
-    SubscriptionConfigKind, TopicResources, TopicSchemaConfig, SCHEMA_BINDINGS_PREFIX,
+    schema_config_topic, topic_from_schema_config_key, TopicResources, TopicSchemaConfig,
+    SCHEMA_BINDINGS_PREFIX,
 };
 
 pub(crate) static BASE_CLUSTER_PATH: &str = "/cluster";

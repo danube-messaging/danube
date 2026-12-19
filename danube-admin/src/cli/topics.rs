@@ -4,7 +4,7 @@ use danube_core::admin_proto::{
     BranchTopicRequest, BrokerRequest, DescribeTopicRequest,
     DispatchStrategy as AdminDispatchStrategy, GetSubscriptionFailurePolicyRequest,
     InferTopicSchemaRequest, NamespaceRequest, NewTopicRequest, PartitionedTopicRequest,
-    PeekMessagesRequest, ReplayDlqRequest, SeekSubscriptionRequest,
+    PeekMessagesRequest, ReplayDlqRequest, ReplayDlqResponse, SeekSubscriptionRequest,
     SetSubscriptionFailurePolicyRequest,
     SubscriptionBackoffStrategy as AdminSubscriptionBackoffStrategy,
     SubscriptionFailurePolicy as AdminSubscriptionFailurePolicy,
@@ -494,6 +494,34 @@ enum DlqCommands {
         )]
         dry_run: bool,
     },
+}
+
+/// Report of `topic dlq replay`, for a replay or a dry run.
+fn print_replay(resp: &ReplayDlqResponse) {
+    let verb = if resp.dry_run {
+        "Dry run: would replay"
+    } else {
+        "Replayed"
+    };
+    println!(
+        "{verb} {} message(s) from {} -> {}",
+        resp.replayed_count, resp.source_dlq_topic, resp.target_topic
+    );
+    if resp.dry_run && !resp.matched_offsets.is_empty() {
+        let offsets: Vec<String> = resp.matched_offsets.iter().map(u64::to_string).collect();
+        println!("DLQ offsets: {}", offsets.join(", "));
+        println!(
+            "Inspect them with: danube topic peek {} --start-offset <offset>",
+            resp.source_dlq_topic
+        );
+    }
+    if let Some(last) = resp.matched_offsets.last() {
+        println!("Next start offset: {}", last + 1);
+    }
+    println!(
+        "All subscriptions on {} receive replayed messages; DLQ entries stay in {}.",
+        resp.target_topic, resp.source_dlq_topic
+    );
 }
 
 pub async fn handle(cmd: Topics) -> Result<()> {
@@ -1100,104 +1128,17 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                 },
         } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
-            if dry_run {
-                let source_dlq_topic = if let Some(explicit) = dlq_topic
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    explicit.to_string()
-                } else {
-                    let policy_resp = client
-                        .get_subscription_failure_policy(GetSubscriptionFailurePolicyRequest {
-                            topic: topic_name.clone(),
-                            subscription: subscription.clone(),
-                        })
-                        .await?;
-                    policy_resp
-                        .failure_policy
-                        .and_then(|p| p.dead_letter_topic)
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| {
-                            format!("{}/{}-dlq", topic_name.trim_end_matches('/'), subscription)
-                        })
-                };
-
-                let peek_count = if max_messages == 0 {
-                    100
-                } else {
-                    max_messages.min(1_000)
-                };
-                let peek_resp = client
-                    .peek_messages(PeekMessagesRequest {
-                        topic: source_dlq_topic.clone(),
-                        start_offset,
-                        count: peek_count,
-                    })
-                    .await?;
-                let matched: Vec<_> = peek_resp
-                    .messages
-                    .into_iter()
-                    .filter(|m| {
-                        if let Some(orig_sub) = m.attributes.get("x-original-subscription") {
-                            if orig_sub != &subscription {
-                                return false;
-                            }
-                        }
-                        if let Some(orig_topic) = m.attributes.get("x-original-topic") {
-                            if orig_topic.trim_start_matches('/')
-                                != topic_name.trim_start_matches('/')
-                            {
-                                return false;
-                            }
-                        }
-                        true
-                    })
-                    .collect();
-
-                println!(
-                    "Dry run: {} matching message(s) in {} (start_offset={}) -> {}",
-                    matched.len(),
-                    source_dlq_topic,
+            let resp = client
+                .replay_dlq(ReplayDlqRequest {
+                    topic: topic_name,
+                    subscription,
+                    dlq_topic,
+                    max_messages,
                     start_offset,
-                    topic_name
-                );
-                for msg in &matched {
-                    let preview = String::from_utf8_lossy(&msg.payload);
-                    println!("  [dlq_offset={}] payload={}", msg.offset, preview);
-                }
-                if let Some(last) = matched.last() {
-                    println!("Next start offset after replay: {}", last.offset + 1);
-                }
-                println!(
-                    "Note: running without --dry-run republishes to {}; all subscriptions on that topic will receive them, and DLQ entries remain retained.",
-                    topic_name
-                );
-            } else {
-                let resp = client
-                    .replay_dlq(ReplayDlqRequest {
-                        topic: topic_name,
-                        subscription,
-                        dlq_topic,
-                        max_messages,
-                        start_offset,
-                    })
-                    .await?;
-                println!(
-                    "Replayed {} message(s) from {} -> {} (last_replayed_offset={})",
-                    resp.replayed_count,
-                    resp.source_dlq_topic,
-                    resp.target_topic,
-                    resp.last_replayed_offset
-                );
-                if resp.replayed_count > 0 {
-                    println!("Next start offset: {}", resp.last_replayed_offset + 1);
-                }
-                println!(
-                    "All subscriptions on {} will receive replayed messages; DLQ entries are retained in {}.",
-                    resp.target_topic, resp.source_dlq_topic
-                );
-            }
+                    dry_run,
+                })
+                .await?;
+            print_replay(&resp);
         }
         TopicsCommands::Peek {
             topic,

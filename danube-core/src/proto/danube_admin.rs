@@ -1061,6 +1061,9 @@ pub struct ReplayDlqRequest {
     pub max_messages: u32,
     #[prost(uint64, tag = "5")]
     pub start_offset: u64,
+    /// List the entries a replay would copy, without publishing anything.
+    #[prost(bool, tag = "6")]
+    pub dry_run: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1075,6 +1078,12 @@ pub struct ReplayDlqResponse {
     pub replayed_count: u32,
     #[prost(uint64, tag = "5")]
     pub last_replayed_offset: u64,
+    /// True when the request was a dry run: nothing was published.
+    #[prost(bool, tag = "6")]
+    pub dry_run: bool,
+    /// DLQ offsets replayed (or, in a dry run, that would be replayed).
+    #[prost(uint64, repeated, tag = "7")]
+    pub matched_offsets: ::prost::alloc::vec::Vec<u64>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]

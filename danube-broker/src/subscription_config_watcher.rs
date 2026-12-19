@@ -1,9 +1,10 @@
 //! Live propagation of per-subscription failure policies and dispatch configs.
 //!
-//! Both `/topics/{ns}/{topic}/subscriptions/{sub}/failure_policy` and
-//! `/topics/{ns}/{topic}/subscriptions/{sub}/dispatch_config` live in Raft so any
+//! Both `/subscription_configs/{ns}/{topic}/{sub}/failure_policy` and
+//! `/subscription_configs/{ns}/{topic}/{sub}/dispatch_config` live in Raft so any
 //! broker can update them. The broker that owns the topic applies updates through
-//! this metadata watch without a restart.
+//! this metadata watch without a restart. The prefix holds only these settings, so
+//! the watch never sees cursor or producer traffic.
 
 use std::time::Duration;
 
@@ -12,23 +13,22 @@ use futures::StreamExt;
 use tracing::warn;
 
 use crate::metadata_storage::MetadataStorage;
-use crate::resources::{parse_subscription_config_key, SubscriptionConfigKind};
+use crate::resources::{
+    parse_subscription_config_key, SubscriptionConfigKind, SUBSCRIPTION_CONFIGS_PREFIX,
+};
 use crate::topic_control::TopicManager;
 
-const TOPICS_PREFIX: &str = "/topics/";
-
-/// Watch `/topics/` for subscription `failure_policy` and `dispatch_config` updates
+/// Watch `/subscription_configs/` for `failure_policy` and `dispatch_config` updates
 /// and apply them to locally owned topics.
 ///
 /// The watch is opened before this returns: call it before the broker loads its
-/// topics so a change written while they load is not missed. Most events under
-/// `/topics/` (cursors, producers) are skipped by key. If the stream lags or has to
-/// be reopened, every materialized local subscription is re-read from Raft.
+/// topics so a change written while they load is not missed. If the stream lags or
+/// has to be reopened, every materialized local subscription is re-read from Raft.
 pub(crate) async fn start_subscription_config_watcher(
     meta_store: MetadataStorage,
     manager: TopicManager,
 ) {
-    let first = meta_store.watch(TOPICS_PREFIX).await;
+    let first = meta_store.watch(SUBSCRIPTION_CONFIGS_PREFIX).await;
     tokio::spawn(async move {
         let mut watch = first;
         loop {
@@ -40,7 +40,7 @@ pub(crate) async fn start_subscription_config_watcher(
                 Err(e) => warn!(error = %e, "failed to watch subscription configs; retrying"),
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-            watch = meta_store.watch(TOPICS_PREFIX).await;
+            watch = meta_store.watch(SUBSCRIPTION_CONFIGS_PREFIX).await;
             if watch.is_ok() {
                 resync_local_subscriptions(&manager).await;
             }
