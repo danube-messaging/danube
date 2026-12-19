@@ -60,7 +60,7 @@ impl DanubeAdminImpl {
         if !req.dry_run {
             for message in messages {
                 let message = prepare_replay(message, &req, &dlq_topic);
-                self.publish_replayed(&req.topic, message).await?;
+                self.publish_to_topic_owner(&req.topic, message).await?;
             }
             self.audit_replay(actor, &req, &dlq_topic, &matched_offsets)
                 .await;
@@ -103,34 +103,6 @@ impl DanubeAdminImpl {
                 req.subscription
             )
         })
-    }
-
-    /// Publish through the replicator, which follows the topic to its owner. When that
-    /// fails and the topic is loaded here, append to its store directly.
-    async fn publish_replayed(&self, topic: &str, message: StreamMessage) -> Result<(), Status> {
-        let Err(err) = self
-            .broker_service
-            .replicator
-            .publish_message_async(topic, message.clone())
-            .await
-        else {
-            return Ok(());
-        };
-        let registry = &self.broker_service.topic_registry;
-        let store = registry
-            .get_topic(topic)
-            .or_else(|| registry.get_topic(topic.trim_start_matches('/')))
-            .and_then(|loaded| loaded.topic_store().cloned());
-        match store {
-            Some(store) => store
-                .store_message(message)
-                .await
-                .map(|_| ())
-                .map_err(|e| Status::internal(format!("failed replaying DLQ message: {e}"))),
-            None => Err(Status::internal(format!(
-                "failed replaying DLQ message via replicator: {err}"
-            ))),
-        }
     }
 
     async fn audit_replay(

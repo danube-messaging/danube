@@ -1396,24 +1396,27 @@ impl TopicAdmin for DanubeAdminImpl {
             .await
             .map_err(|e| Status::internal(format!("failed to create branch topic: {e}")))?;
 
+        // The tail not yet in exported segments is copied as new messages. The load
+        // manager may place the branch on any broker, so they go through its owner.
         let mut copied_local_messages = 0u64;
-        if let Some(limit_off) = target_max_offset {
-            let local_start = durable_end.map(|e| e.saturating_add(1)).unwrap_or(0);
-            if local_start <= limit_off && local_start < head {
-                let target_store = self.resolve_topic_store(&target_topic).await?;
-                let count = (limit_off - local_start + 1).min(5_000) as u32;
-                let msgs = collect_topic_messages(&source_store, local_start, count).await?;
-                for mut msg in msgs {
-                    if msg.msg_id.topic_offset > limit_off {
-                        break;
-                    }
-                    msg.msg_id.topic_name = target_topic.clone();
-                    target_store
-                        .store_message(msg)
-                        .await
-                        .map_err(|e| Status::internal(format!("failed copying message: {e}")))?;
-                    copied_local_messages += 1;
+        let local_start = durable_end.map(|e| e.saturating_add(1)).unwrap_or(0);
+        if let Some(limit_off) = target_max_offset.filter(|limit| {
+            matches!(dispatch_strategy, CoreDispatchStrategy::Reliable)
+                && local_start <= *limit
+                && local_start < head
+        }) {
+            let count = (limit_off - local_start + 1).min(5_000) as u32;
+            let msgs = collect_topic_messages(&source_store, local_start, count).await?;
+            for mut msg in msgs {
+                if msg.msg_id.topic_offset > limit_off {
+                    break;
                 }
+                msg.msg_id.producer_id = 0;
+                msg.msg_id.topic_name = target_topic.clone();
+                msg.msg_id.topic_offset = 0;
+                msg.subscription_name = None;
+                self.publish_to_topic_owner(&target_topic, msg).await?;
+                copied_local_messages += 1;
             }
         }
 

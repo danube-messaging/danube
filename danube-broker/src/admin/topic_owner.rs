@@ -10,6 +10,7 @@ use super::DanubeAdminImpl;
 use crate::cli::up::BrokerMode;
 use crate::topic::TopicStore;
 use danube_core::admin_proto::OWNER_ADMIN_ADDR_METADATA;
+use danube_core::message::StreamMessage;
 use serde_json::{Map, Value};
 use tonic::metadata::MetadataValue;
 use tonic::Status;
@@ -50,6 +51,10 @@ impl DanubeAdminImpl {
         // for a topic that does not exist either (danube#262).
         self.ensure_topic_exists(topic_name, false).await?;
 
+        // Raft first: while a topic unloads after its ownership moved, the old owner
+        // still has it in its registry and must not serve it.
+        self.ensure_topic_served_here(topic_name).await?;
+
         let trimmed = topic_name.trim_start_matches('/');
         if let Some(topic) = self
             .broker_service
@@ -62,8 +67,6 @@ impl DanubeAdminImpl {
             }
         }
 
-        self.ensure_topic_served_here(topic_name).await?;
-
         // Not loaded here, and no other broker owns it: standalone, or a topic waiting
         // for assignment. Its storage is this node's (or the shared tier).
         let normalized = format!("/{trimmed}");
@@ -74,6 +77,39 @@ impl DanubeAdminImpl {
             .await
             .map_err(|e| Status::not_found(format!("topic storage unavailable: {e}")))?;
         Ok(TopicStore::new(normalized, storage))
+    }
+
+    /// Publish a copy of a message to `topic` through the replicator, which follows
+    /// the topic to its owner. When that fails and the topic is loaded here, append
+    /// to its store directly. Used by DLQ replay and topic branching.
+    pub(super) async fn publish_to_topic_owner(
+        &self,
+        topic: &str,
+        message: StreamMessage,
+    ) -> Result<(), Status> {
+        let Err(err) = self
+            .broker_service
+            .replicator
+            .publish_message_async(topic, message.clone())
+            .await
+        else {
+            return Ok(());
+        };
+        let registry = &self.broker_service.topic_registry;
+        let store = registry
+            .get_topic(topic)
+            .or_else(|| registry.get_topic(topic.trim_start_matches('/')))
+            .and_then(|loaded| loaded.topic_store().cloned());
+        match store {
+            Some(store) => {
+                store.store_message(message).await.map(|_| ()).map_err(|e| {
+                    Status::internal(format!("failed storing message on {topic}: {e}"))
+                })
+            }
+            None => Err(Status::internal(format!(
+                "failed publishing to {topic}: {err}"
+            ))),
+        }
     }
 }
 
