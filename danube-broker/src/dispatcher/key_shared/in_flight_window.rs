@@ -99,6 +99,25 @@ impl InFlightWindow {
         self.in_flight.len() + self.blocked_queue.len() < self.max_window_size
     }
 
+    /// Update the maximum window size and recompute the fair compute cost budget.
+    pub(crate) fn set_max_window_size(&mut self, max_window_size: usize) {
+        self.max_window_size = max_window_size.max(1);
+        self.max_cost_budget = (self.max_window_size as u64).saturating_mul(10).max(10);
+    }
+
+    /// Re-evaluate all in-flight and blocked entries against an updated failure policy.
+    pub(crate) fn apply_updated_policy(
+        &mut self,
+        policy: &crate::subscription::SubscriptionFailurePolicy,
+    ) {
+        for entry in self.in_flight.values_mut() {
+            entry.delivery.apply_updated_policy(policy);
+        }
+        for delivery in &mut self.blocked_queue {
+            delivery.apply_updated_policy(policy);
+        }
+    }
+
     /// Check if a routing key is currently in-flight (would need to be blocked).
     pub(crate) fn is_key_active(&self, key: &str) -> bool {
         self.active_keys.contains_key(key)

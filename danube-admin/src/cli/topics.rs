@@ -4,7 +4,7 @@ use danube_core::admin_proto::{
     BranchTopicRequest, BrokerRequest, DescribeTopicRequest,
     DispatchStrategy as AdminDispatchStrategy, GetSubscriptionFailurePolicyRequest,
     InferTopicSchemaRequest, NamespaceRequest, NewTopicRequest, PartitionedTopicRequest,
-    PeekMessagesRequest, ReplayDlqRequest, SeekSubscriptionRequest,
+    PeekMessagesRequest, ReplayDlqRequest, ReplayDlqResponse, SeekSubscriptionRequest,
     SetSubscriptionFailurePolicyRequest,
     SubscriptionBackoffStrategy as AdminSubscriptionBackoffStrategy,
     SubscriptionFailurePolicy as AdminSubscriptionFailurePolicy,
@@ -459,8 +459,8 @@ enum TopicSchemaCommands {
 #[derive(Debug, Subcommand)]
 enum DlqCommands {
     #[command(
-        about = "Replay messages from a dead-letter topic back to the source topic",
-        after_help = "Example:\n  danube topic dlq replay /default/mytopic --subscription sub1 --max-messages 100",
+        about = "Republish matching dead-letter messages to the source topic (visible to all subscriptions)",
+        after_help = "Example:\n  danube topic dlq replay /default/mytopic --subscription sub1 --max-messages 100\n  danube topic dlq replay /default/mytopic --subscription sub1 --dry-run\n\nNotes:\n  - Replay republishes to the source topic, so all subscriptions on that topic receive replayed messages.\n  - Shared DLQs are filtered by x-original-subscription and x-original-topic when present.\n  - DLQ entries are retained after replay; pass --start-offset <last+1> on subsequent runs to avoid duplicates.",
         arg_required_else_help = true
     )]
     Replay {
@@ -468,7 +468,11 @@ enum DlqCommands {
         topic: String,
         #[arg(long, help = "Namespace (if topic provided without namespace)")]
         namespace: Option<String>,
-        #[arg(short, long, help = "Subscription name whose DLQ should be replayed")]
+        #[arg(
+            short,
+            long,
+            help = "Subscription name whose DLQ entries should be replayed"
+        )]
         subscription: String,
         #[arg(
             long,
@@ -478,12 +482,46 @@ enum DlqCommands {
         #[arg(
             long,
             default_value_t = 100,
-            help = "Maximum number of messages to replay"
+            help = "Maximum number of matching messages to replay"
         )]
         max_messages: u32,
         #[arg(long, default_value_t = 0, help = "Starting offset in the DLQ topic")]
         start_offset: u64,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Preview matching DLQ messages without republishing"
+        )]
+        dry_run: bool,
     },
+}
+
+/// Report of `topic dlq replay`, for a replay or a dry run.
+fn print_replay(resp: &ReplayDlqResponse) {
+    let verb = if resp.dry_run {
+        "Dry run: would replay"
+    } else {
+        "Replayed"
+    };
+    println!(
+        "{verb} {} message(s) from {} -> {}",
+        resp.replayed_count, resp.source_dlq_topic, resp.target_topic
+    );
+    if resp.dry_run && !resp.matched_offsets.is_empty() {
+        let offsets: Vec<String> = resp.matched_offsets.iter().map(u64::to_string).collect();
+        println!("DLQ offsets: {}", offsets.join(", "));
+        println!(
+            "Inspect them with: danube topic peek {} --start-offset <offset>",
+            resp.source_dlq_topic
+        );
+    }
+    if let Some(last) = resp.matched_offsets.last() {
+        println!("Next start offset: {}", last + 1);
+    }
+    println!(
+        "All subscriptions on {} receive replayed messages; DLQ entries stay in {}.",
+        resp.target_topic, resp.source_dlq_topic
+    );
 }
 
 pub async fn handle(cmd: Topics) -> Result<()> {
@@ -1086,6 +1124,7 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     dlq_topic,
                     max_messages,
                     start_offset,
+                    dry_run,
                 },
         } => {
             let topic_name = normalize_topic(&topic, namespace.as_deref())?;
@@ -1096,15 +1135,10 @@ pub async fn handle(cmd: Topics) -> Result<()> {
                     dlq_topic,
                     max_messages,
                     start_offset,
+                    dry_run,
                 })
                 .await?;
-            println!(
-                "Replayed {} message(s) from {} -> {} (last_replayed_offset={})",
-                resp.replayed_count,
-                resp.source_dlq_topic,
-                resp.target_topic,
-                resp.last_replayed_offset
-            );
+            print_replay(&resp);
         }
         TopicsCommands::Peek {
             topic,
@@ -1275,6 +1309,16 @@ mod tests {
                 "/default/orders",
                 "--subscription",
                 "s",
+            ],
+            vec![
+                "danube",
+                "topic",
+                "dlq",
+                "replay",
+                "/default/orders",
+                "--subscription",
+                "s",
+                "--dry-run",
             ],
         ] {
             TestCli::try_parse_from(&args).unwrap_or_else(|e| panic!("{args:?}: {e}"));

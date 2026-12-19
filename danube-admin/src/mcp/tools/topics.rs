@@ -937,28 +937,37 @@ pub async fn seek_subscription(
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ReplayDlqParams {
-    /// Target topic path to republish dead-lettered messages into, e.g. "/default/orders"
+    /// Target topic path to republish matching dead-lettered messages into, e.g. "/default/orders".
+    /// All active subscriptions on this topic will receive the replayed messages.
     pub topic: String,
-    /// Subscription name associated with the dead-letter queue
+    /// Subscription name whose dead-letter entries should be replayed.
+    /// Shared DLQs are filtered by `x-original-subscription` (and `x-original-topic`).
     pub subscription: String,
     /// Optional explicit DLQ topic path (defaults to subscription failure policy's DLQ)
     pub dlq_topic: Option<String>,
-    /// Maximum number of messages to replay (default: 100)
+    /// Maximum number of matching messages to replay (default: 100)
     #[serde(default = "default_sample_size")]
     pub max_messages: u32,
-    /// Starting offset in the DLQ topic (default: 0)
+    /// Starting offset in the DLQ topic (default: 0). Original DLQ entries are retained,
+    /// so pass `last_replayed_offset + 1` on subsequent runs to avoid duplicates.
     #[serde(default)]
     pub start_offset: u64,
+    /// List the DLQ offsets a replay would copy, without publishing anything.
+    /// A dry run needs no confirmation.
+    #[serde(default)]
+    pub dry_run: bool,
     /// Must be true to republish DLQ messages onto the live topic
     #[serde(default)]
     pub confirm_destructive: bool,
 }
 
 pub async fn replay_dlq(client: &Arc<AdminGrpcClient>, params: ReplayDlqParams) -> String {
-    if let Some(refused) =
-        super::require_destructive_confirmation(params.confirm_destructive, "replay_dlq")
-    {
-        return refused;
+    if !params.dry_run {
+        if let Some(refused) =
+            super::require_destructive_confirmation(params.confirm_destructive, "replay_dlq")
+        {
+            return refused;
+        }
     }
     let req = danube_core::admin_proto::ReplayDlqRequest {
         topic: params.topic,
@@ -966,15 +975,36 @@ pub async fn replay_dlq(client: &Arc<AdminGrpcClient>, params: ReplayDlqParams) 
         dlq_topic: params.dlq_topic,
         max_messages: params.max_messages,
         start_offset: params.start_offset,
+        dry_run: params.dry_run,
     };
     match client.replay_dlq(req).await {
-        Ok(resp) => format!(
-            "Replayed {} message(s) from '{}' -> '{}' (last_replayed_offset={})",
-            resp.replayed_count,
-            resp.source_dlq_topic,
-            resp.target_topic,
-            resp.last_replayed_offset
-        ),
+        Ok(resp) => {
+            let next = resp
+                .matched_offsets
+                .last()
+                .map(|last| format!(" next_start_offset={}.", last + 1))
+                .unwrap_or_default();
+            if resp.dry_run {
+                format!(
+                    "Dry run: {} message(s) in '{}' would be replayed to '{}' (DLQ offsets: {:?}).{} Nothing was published.",
+                    resp.replayed_count,
+                    resp.source_dlq_topic,
+                    resp.target_topic,
+                    resp.matched_offsets,
+                    next
+                )
+            } else {
+                format!(
+                    "Replayed {} message(s) from '{}' -> '{}'.{} Note: all subscriptions on '{}' receive replayed messages; DLQ entries are retained in '{}'.",
+                    resp.replayed_count,
+                    resp.source_dlq_topic,
+                    resp.target_topic,
+                    next,
+                    resp.target_topic,
+                    resp.source_dlq_topic
+                )
+            }
+        }
         Err(e) => format!("Error replaying DLQ: {}", e),
     }
 }

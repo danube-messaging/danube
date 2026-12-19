@@ -1,3 +1,17 @@
+## Unreleased
+
+### Fixed
+
+* **Subscription failure policies update live and survive reconnects.** `set_subscription_failure_policy` updates the running reliable dispatcher on the owning broker at once. In-flight messages keep their lease; scheduled retries and blocked messages are checked again, so a lower `max_redelivery_count` applies right away and switching `block` to `dead_letter` or `drop` unblocks without restarting consumers. A reconnecting or added consumer no longer overwrites the stored policy with an old in-memory copy, and a policy set before the first consumer connects is no longer replaced by the defaults.
+* **Subscription `dispatch_config` (`max_unacked_messages`) is enforced.** The stored value is loaded when a reliable subscription starts and applied live when it changes.
+* **Admin reads run on the topic owner.** `topic peek`, `schema infer`, `branch`, `subscription seek`, `dlq replay` and the matching MCP tools read the topic on its owning broker. A broker that does not own the topic used to read its own, empty, copy of the storage (with local storage, `dlq replay` sent to another broker replayed nothing). It now refuses and names the owner, and the CLI and MCP server send the request there.
+* **`topic branch` works when the branch lands on another broker.** Messages not yet in exported segments are copied through the branch's owner. Before, they were written to the source owner's storage, so a branch placed on another broker came up empty.
+* **Shared-DLQ replay.** `danube topic dlq replay` and the `replay_dlq` MCP tool replay only entries whose `x-original-subscription` and `x-original-topic` match, print the next `--start-offset`, and say that replay republishes to the source topic (all its subscriptions receive the messages) while the DLQ entries stay. New `--dry-run` (MCP `dry_run`) lists the DLQ offsets a replay would copy, selected by the broker exactly as a replay would.
+
+### Changed
+
+* **Subscription settings moved to `/subscription_configs/{ns}/{topic}/{sub}/`** (`failure_policy`, `dispatch_config`), out of `/topics/`, so the owner's watch never sees cursor or producer traffic. Existing keys under `/topics/{ns}/{topic}/subscriptions/{sub}/` are still read and move on the next update. During a rolling upgrade, change policies only once every broker runs the new version.
+
 <!-- v0.22.0 START -->
 ## v0.22.0 - 2026-12-15
 

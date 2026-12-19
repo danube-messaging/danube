@@ -503,6 +503,13 @@ impl TopicAdmin for DanubeAdminImpl {
             .await
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
 
+        // Apply immediately on a local owner before returning; remote owners pick it up
+        // via the subscription config watcher.
+        self.broker_service
+            .topic_manager
+            .apply_subscription_failure_policy_locally(&req.topic, &req.subscription)
+            .await;
+
         let _ = crate::audit::record_audit_event(
             &self.resources.store,
             security_context.principal.principal_name(),
@@ -799,6 +806,13 @@ impl TopicAdmin for DanubeAdminImpl {
             .await
             .map_err(|e| Status::internal(format!("Failed to set dispatch config: {}", e)))?;
 
+        // Apply immediately on a local owner before returning; remote owners pick it up
+        // via the subscription config watcher.
+        self.broker_service
+            .topic_manager
+            .apply_subscription_dispatch_config_locally(&req.topic, &req.subscription)
+            .await;
+
         trace!(
             topic = %req.topic,
             subscription = %req.subscription,
@@ -1088,6 +1102,8 @@ impl TopicAdmin for DanubeAdminImpl {
             &self.resources.security,
         )
         .await?;
+        // Live dispatch state exists only on the owning broker.
+        self.ensure_topic_served_here(&req.topic).await?;
 
         let subs = self
             .resources
@@ -1380,24 +1396,27 @@ impl TopicAdmin for DanubeAdminImpl {
             .await
             .map_err(|e| Status::internal(format!("failed to create branch topic: {e}")))?;
 
+        // The tail not yet in exported segments is copied as new messages. The load
+        // manager may place the branch on any broker, so they go through its owner.
         let mut copied_local_messages = 0u64;
-        if let Some(limit_off) = target_max_offset {
-            let local_start = durable_end.map(|e| e.saturating_add(1)).unwrap_or(0);
-            if local_start <= limit_off && local_start < head {
-                let target_store = self.resolve_topic_store(&target_topic).await?;
-                let count = (limit_off - local_start + 1).min(5_000) as u32;
-                let msgs = collect_topic_messages(&source_store, local_start, count).await?;
-                for mut msg in msgs {
-                    if msg.msg_id.topic_offset > limit_off {
-                        break;
-                    }
-                    msg.msg_id.topic_name = target_topic.clone();
-                    target_store
-                        .store_message(msg)
-                        .await
-                        .map_err(|e| Status::internal(format!("failed copying message: {e}")))?;
-                    copied_local_messages += 1;
+        let local_start = durable_end.map(|e| e.saturating_add(1)).unwrap_or(0);
+        if let Some(limit_off) = target_max_offset.filter(|limit| {
+            matches!(dispatch_strategy, CoreDispatchStrategy::Reliable)
+                && local_start <= *limit
+                && local_start < head
+        }) {
+            let count = (limit_off - local_start + 1).min(5_000) as u32;
+            let msgs = collect_topic_messages(&source_store, local_start, count).await?;
+            for mut msg in msgs {
+                if msg.msg_id.topic_offset > limit_off {
+                    break;
                 }
+                msg.msg_id.producer_id = 0;
+                msg.msg_id.topic_name = target_topic.clone();
+                msg.msg_id.topic_offset = 0;
+                msg.subscription_name = None;
+                self.publish_to_topic_owner(&target_topic, msg).await?;
+                copied_local_messages += 1;
             }
         }
 
@@ -1444,6 +1463,8 @@ impl TopicAdmin for DanubeAdminImpl {
         if req.subscription.trim().is_empty() {
             return Err(Status::invalid_argument("subscription must be provided"));
         }
+        // The owner holds the subscription's cursor in memory and must drop it.
+        self.ensure_topic_served_here(&req.topic).await?;
 
         let resolved_offset = if let Some(to_offset) = req.to_offset {
             to_offset
@@ -1536,136 +1557,14 @@ impl TopicAdmin for DanubeAdminImpl {
         )
         .await?;
 
-        if req.subscription.trim().is_empty() {
-            return Err(Status::invalid_argument("subscription must be provided"));
-        }
-
-        let source_dlq_topic = if let Some(explicit) = req
-            .dlq_topic
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            explicit.to_string()
-        } else if let Ok(Some(policy)) = self
-            .resources
-            .topic
-            .get_subscription_failure_policy(&req.subscription, &req.topic)
-            .await
-        {
-            policy.dead_letter_topic.unwrap_or_else(|| {
-                format!(
-                    "{}/{}-dlq",
-                    req.topic.trim_end_matches('/'),
-                    req.subscription
-                )
-            })
-        } else {
-            format!(
-                "{}/{}-dlq",
-                req.topic.trim_end_matches('/'),
-                req.subscription
-            )
-        };
-
-        let max_messages = if req.max_messages == 0 {
-            100
-        } else {
-            req.max_messages.min(1_000)
-        };
-
-        let dlq_store = self.resolve_topic_store(&source_dlq_topic).await?;
-        let msgs = collect_topic_messages(&dlq_store, req.start_offset, max_messages).await?;
-
-        let mut replayed_count = 0u32;
-        let mut last_replayed_offset = req.start_offset;
-
-        for mut msg in msgs {
-            let source_offset = msg.msg_id.topic_offset;
-            msg.attributes.retain(|k, _| {
-                !matches!(
-                    k.as_str(),
-                    "x-original-topic"
-                        | "x-original-subscription"
-                        | "x-original-topic-offset"
-                        | "x-original-producer-id"
-                        | "x-original-broker-addr"
-                        | "x-poison-policy"
-                        | "x-delivery-attempt"
-                        | "x-failure-reason"
-                )
-            });
-            msg.attributes.insert(
-                "x-danube-replayed-from-dlq".to_string(),
-                source_dlq_topic.clone(),
-            );
-            msg.attributes.insert(
-                "x-danube-replayed-subscription".to_string(),
-                req.subscription.clone(),
-            );
-            msg.msg_id.producer_id = 0;
-            msg.msg_id.topic_name = req.topic.clone();
-            msg.msg_id.topic_offset = 0;
-            msg.subscription_name = None;
-
-            if let Err(err) = self
-                .broker_service
-                .replicator
-                .publish_message_async(&req.topic, msg.clone())
-                .await
-            {
-                let trimmed = req.topic.trim_start_matches('/');
-                if let Some(topic) = self
-                    .broker_service
-                    .topic_registry
-                    .get_topic(&req.topic)
-                    .or_else(|| self.broker_service.topic_registry.get_topic(trimmed))
-                {
-                    if let Some(store) = topic.topic_store() {
-                        store.store_message(msg).await.map_err(|e| {
-                            Status::internal(format!("failed replaying DLQ message: {e}"))
-                        })?;
-                    } else {
-                        return Err(Status::internal(format!(
-                            "failed replaying DLQ message via replicator: {err}"
-                        )));
-                    }
-                } else {
-                    return Err(Status::internal(format!(
-                        "failed replaying DLQ message via replicator: {err}"
-                    )));
-                }
-            }
-
-            replayed_count += 1;
-            last_replayed_offset = source_offset;
-        }
-
-        let _ = crate::audit::record_audit_event(
-            &self.resources.store,
-            security_context.principal.principal_name(),
-            "replay_dlq",
-            &req.topic,
-            serde_json::json!({
-                "subscription": req.subscription,
-                "source_dlq_topic": source_dlq_topic,
-                "replayed_count": replayed_count,
-                "last_replayed_offset": last_replayed_offset,
-            }),
-        )
-        .await;
-
-        Ok(Response::new(ReplayDlqResponse {
-            success: true,
-            source_dlq_topic,
-            target_topic: req.topic,
-            replayed_count,
-            last_replayed_offset,
-        }))
+        let response = self
+            .replay_dead_letters(req, security_context.principal.principal_name())
+            .await?;
+        Ok(Response::new(response))
     }
 }
 
-async fn collect_topic_messages(
+pub(super) async fn collect_topic_messages(
     store: &TopicStore,
     start_offset: u64,
     count: u32,
@@ -1947,7 +1846,7 @@ impl DanubeAdminImpl {
     /// NotFound unless the topic exists and is not being deleted. A partitioned topic's
     /// base name counts only with `allow_partitioned_base`: it has no messages of its
     /// own, its partitions do.
-    async fn ensure_topic_exists(
+    pub(super) async fn ensure_topic_exists(
         &self,
         topic_name: &str,
         allow_partitioned_base: bool,
@@ -1985,38 +1884,6 @@ impl DanubeAdminImpl {
             )));
         }
         Err(not_found())
-    }
-
-    async fn resolve_topic_store(&self, topic_name: &str) -> Result<TopicStore, Status> {
-        // Before the registry: a topic being deleted may still be loaded (see
-        // `ensure_topic_exists`). Opening storage for a name creates it, so never do that
-        // for a topic that does not exist either (danube#262).
-        self.ensure_topic_exists(topic_name, false).await?;
-
-        let trimmed = topic_name.trim_start_matches('/');
-        if let Some(topic) = self
-            .broker_service
-            .topic_registry
-            .get_topic(topic_name)
-            .or_else(|| self.broker_service.topic_registry.get_topic(trimmed))
-        {
-            if let Some(store) = topic.topic_store() {
-                return Ok(store.clone());
-            }
-        }
-
-        let normalized = if topic_name.starts_with('/') {
-            topic_name.to_string()
-        } else {
-            format!("/{topic_name}")
-        };
-        let storage = self
-            .broker_service
-            .storage_factory()
-            .for_topic(&normalized)
-            .await
-            .map_err(|e| Status::not_found(format!("topic storage unavailable: {e}")))?;
-        Ok(TopicStore::new(normalized, storage))
     }
 }
 

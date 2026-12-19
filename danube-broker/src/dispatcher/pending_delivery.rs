@@ -95,6 +95,9 @@ pub(super) enum PendingDeliveryStatus {
 #[derive(Debug, Clone)]
 pub(super) struct PendingDelivery {
     pub(super) message: StreamMessage,
+    /// Delivery attempts so far (kept in broker memory only; no hot-path Raft writes).
+    /// Both the consumer-facing `delivery_count` hint and the enforced retry budget
+    /// reset after a broker restart or topic ownership transfer.
     pub(super) delivery_attempt: u32,
     pub(super) first_sent_at: Instant,
     pub(super) last_sent_at: Instant,
@@ -261,6 +264,40 @@ impl PendingDelivery {
         self.next_redelivery_at = now;
         self.target_consumer_id = None;
         self.status = PendingDeliveryStatus::WaitingToRetry;
+    }
+
+    /// Re-evaluate an in-flight entry against an updated failure policy.
+    ///
+    /// - `AwaitingAck`: keep the current lease (`ack_deadline_at`); future timeouts,
+    ///   nacks and redeliveries use the new policy.
+    /// - `WaitingToRetry`: exhaust immediately if the new limit is already met;
+    ///   otherwise cap `next_redelivery_at` to the new `max_redelivery_delay_ms`.
+    /// - `RetryExhausted`: revive for immediate retry if the limit was raised above
+    ///   `delivery_attempt`; otherwise leave exhausted so poison policy changes
+    ///   (e.g. `Block` -> `DeadLetter`/`Drop`) take effect at once.
+    /// - `ReadyToSend`: no change.
+    pub(super) fn apply_updated_policy(&mut self, policy: &SubscriptionFailurePolicy) {
+        match self.status {
+            PendingDeliveryStatus::AwaitingAck | PendingDeliveryStatus::ReadyToSend => {}
+            PendingDeliveryStatus::WaitingToRetry => {
+                if self.should_stop_retrying(policy) {
+                    self.mark_retry_exhausted(self.last_failure_reason.clone());
+                } else {
+                    let cap =
+                        Instant::now() + Duration::from_millis(policy.max_redelivery_delay_ms);
+                    if self.next_redelivery_at > cap {
+                        self.next_redelivery_at = cap;
+                    }
+                }
+            }
+            PendingDeliveryStatus::RetryExhausted => {
+                if !self.should_stop_retrying(policy) {
+                    self.next_redelivery_at = Instant::now();
+                    self.target_consumer_id = None;
+                    self.status = PendingDeliveryStatus::WaitingToRetry;
+                }
+            }
+        }
     }
 }
 
@@ -443,5 +480,85 @@ mod tests {
 
         let healthy = make_msg(9, 19, "/default/topic");
         assert!(!cache.is_cancelled(&healthy));
+    }
+
+    #[test]
+    fn apply_updated_policy_exhausts_waiting_to_retry_when_limit_lowered() {
+        let mut pending = PendingDelivery::new(make_msg(10, 20, "/default/topic"));
+        pending.delivery_attempt = 3;
+        pending.status = PendingDeliveryStatus::WaitingToRetry;
+        pending.last_failure_reason = Some("boom".to_string());
+
+        let policy = SubscriptionFailurePolicy {
+            max_redelivery_count: 2,
+            ..SubscriptionFailurePolicy::new("/default/topic")
+        };
+
+        pending.apply_updated_policy(&policy);
+
+        assert_eq!(pending.status, PendingDeliveryStatus::RetryExhausted);
+        assert_eq!(pending.last_failure_reason.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn apply_updated_policy_caps_waiting_to_retry_delay_to_new_max() {
+        let mut pending = PendingDelivery::new(make_msg(11, 21, "/default/topic"));
+        pending.delivery_attempt = 1;
+        pending.status = PendingDeliveryStatus::WaitingToRetry;
+        pending.next_redelivery_at = Instant::now() + Duration::from_secs(60);
+
+        let policy = SubscriptionFailurePolicy {
+            max_redelivery_count: 5,
+            max_redelivery_delay_ms: 500,
+            ..SubscriptionFailurePolicy::new("/default/topic")
+        };
+
+        let before = Instant::now();
+        pending.apply_updated_policy(&policy);
+        let after = Instant::now();
+
+        assert_eq!(pending.status, PendingDeliveryStatus::WaitingToRetry);
+        assert!(pending.next_redelivery_at >= before + Duration::from_millis(500));
+        assert!(pending.next_redelivery_at <= after + Duration::from_millis(500));
+    }
+
+    #[test]
+    fn apply_updated_policy_revives_retry_exhausted_when_limit_raised() {
+        let mut pending = PendingDelivery::new(make_msg(12, 22, "/default/topic"));
+        pending.delivery_attempt = 3;
+        pending.mark_retry_exhausted(Some("old limit".to_string()));
+        pending.next_redelivery_at = Instant::now() + Duration::from_secs(60);
+
+        let policy = SubscriptionFailurePolicy {
+            max_redelivery_count: 5,
+            ..SubscriptionFailurePolicy::new("/default/topic")
+        };
+
+        let before = Instant::now();
+        pending.apply_updated_policy(&policy);
+        let after = Instant::now();
+
+        assert_eq!(pending.status, PendingDeliveryStatus::WaitingToRetry);
+        assert!(pending.next_redelivery_at >= before);
+        assert!(pending.next_redelivery_at <= after);
+    }
+
+    #[test]
+    fn apply_updated_policy_keeps_awaiting_ack_deadline_unchanged() {
+        let mut pending = PendingDelivery::new(make_msg(13, 23, "/default/topic"));
+        pending.on_send_attempt(1, Duration::from_secs(30));
+        pending.delivery_attempt = 5;
+        let original_deadline = pending.ack_deadline_at;
+
+        let policy = SubscriptionFailurePolicy {
+            max_redelivery_count: 1,
+            ack_timeout_ms: 1_000,
+            ..SubscriptionFailurePolicy::new("/default/topic")
+        };
+
+        pending.apply_updated_policy(&policy);
+
+        assert_eq!(pending.status, PendingDeliveryStatus::AwaitingAck);
+        assert_eq!(pending.ack_deadline_at, original_deadline);
     }
 }

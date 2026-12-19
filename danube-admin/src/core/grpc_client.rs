@@ -7,6 +7,38 @@ use tonic::{metadata::MetadataValue, Request, Status};
 
 use super::config::GrpcClientConfig;
 
+/// Adds the admin token, if any, as a bearer `authorization` header.
+#[derive(Clone)]
+pub(super) struct BearerToken(Option<String>);
+
+impl tonic::service::Interceptor for BearerToken {
+    fn call(&mut self, mut request: Request<()>) -> Result<Request<()>, Status> {
+        if let Some(token) = self.0.as_deref() {
+            let value = MetadataValue::try_from(format!("Bearer {}", token))
+                .map_err(|_| Status::unauthenticated("Invalid admin token"))?;
+            request.metadata_mut().insert("authorization", value);
+        }
+        Ok(request)
+    }
+}
+
+type TopicAdminClient = admin::topic_admin_client::TopicAdminClient<
+    tonic::service::interceptor::InterceptedService<Channel, BearerToken>,
+>;
+
+/// The owner's admin endpoint, from a broker's refusal to serve a topic it does not own.
+fn owner_admin_endpoint(status: &Status) -> Option<String> {
+    if status.code() != tonic::Code::FailedPrecondition {
+        return None;
+    }
+    status
+        .metadata()
+        .get(admin::OWNER_ADMIN_ADDR_METADATA)?
+        .to_str()
+        .ok()
+        .map(str::to_string)
+}
+
 /// Unified gRPC client for Danube admin operations
 /// Shared by the `danube` CLI, `danube console` and `danube mcp`.
 #[derive(Clone)]
@@ -108,18 +140,45 @@ impl AdminGrpcClient {
         }
     }
 
-    pub(super) fn auth_interceptor(
-        &self,
-    ) -> impl FnMut(Request<()>) -> Result<Request<()>, Status> + Clone + 'static {
-        let token = self.token.clone();
-        move |mut request: Request<()>| {
-            if let Some(token) = token.as_deref() {
-                let value = MetadataValue::try_from(format!("Bearer {}", token))
-                    .map_err(|_| Status::unauthenticated("Invalid admin token"))?;
-                request.metadata_mut().insert("authorization", value);
-            }
-            Ok(request)
-        }
+    pub(super) fn auth_interceptor(&self) -> BearerToken {
+        BearerToken(self.token.clone())
+    }
+
+    fn topic_admin(&self) -> TopicAdminClient {
+        admin::topic_admin_client::TopicAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        )
+    }
+
+    /// Run a request that reads a topic's messages. Only the broker that owns the
+    /// topic serves it: another broker refuses and names the owner's admin endpoint,
+    /// and the request is sent once more, to that endpoint.
+    async fn on_topic_owner<Req, T, F, Fut>(&self, req: Req, call: F) -> Result<T>
+    where
+        Req: Clone,
+        F: Fn(&AdminGrpcClient, Req) -> Fut,
+        Fut: std::future::Future<Output = Result<tonic::Response<T>, Status>>,
+    {
+        let status = match tokio::time::timeout(self.timeout, call(self, req.clone())).await {
+            Err(_) => return Err(anyhow!("request timeout")),
+            Ok(Ok(resp)) => return Ok(resp.into_inner()),
+            Ok(Err(status)) => status,
+        };
+        let Some(owner) = owner_admin_endpoint(&status) else {
+            return Err(anyhow!("gRPC error: {}", status));
+        };
+        let owner_client = AdminGrpcClient::connect(self.config_for_endpoint(owner.clone()))
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "{} (connecting to the owner at {owner}: {e})",
+                    status.message()
+                )
+            })?;
+        owner_client
+            .execute_with_timeout(call(&owner_client, req))
+            .await
     }
 
     /// Helper: Execute request with timeout
@@ -593,96 +652,88 @@ impl AdminGrpcClient {
         &self,
         req: admin::PeekMessagesRequest,
     ) -> Result<admin::PeekMessagesResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.peek_messages(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.peek_messages(req).await }
+        })
+        .await
     }
 
     pub async fn get_topic_time_range(
         &self,
         req: admin::TopicRequest,
     ) -> Result<admin::GetTopicTimeRangeResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.get_topic_time_range(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.get_topic_time_range(req).await }
+        })
+        .await
     }
 
     pub async fn sample_topic_json(
         &self,
         req: admin::SampleTopicJsonRequest,
     ) -> Result<admin::SampleTopicJsonResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.sample_topic_json(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.sample_topic_json(req).await }
+        })
+        .await
     }
 
     pub async fn explain_consumer_stall(
         &self,
         req: admin::ExplainConsumerStallRequest,
     ) -> Result<admin::ExplainConsumerStallResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.explain_consumer_stall(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.explain_consumer_stall(req).await }
+        })
+        .await
     }
 
     pub async fn infer_topic_schema(
         &self,
         req: admin::InferTopicSchemaRequest,
     ) -> Result<admin::InferTopicSchemaResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.infer_topic_schema(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.infer_topic_schema(req).await }
+        })
+        .await
     }
 
     pub async fn branch_topic(
         &self,
         req: admin::BranchTopicRequest,
     ) -> Result<admin::BranchTopicResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.branch_topic(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.branch_topic(req).await }
+        })
+        .await
     }
 
     pub async fn seek_subscription(
         &self,
         req: admin::SeekSubscriptionRequest,
     ) -> Result<admin::SeekSubscriptionResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.seek_subscription(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.seek_subscription(req).await }
+        })
+        .await
     }
 
     pub async fn replay_dlq(
         &self,
         req: admin::ReplayDlqRequest,
     ) -> Result<admin::ReplayDlqResponse> {
-        let mut client = admin::topic_admin_client::TopicAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.replay_dlq(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_topic_owner(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.replay_dlq(req).await }
+        })
+        .await
     }
 
     // ===== SCHEMA REGISTRY METHODS =====
@@ -992,5 +1043,41 @@ impl AdminGrpcClient {
         );
         let fut = async move { client.get_metrics_snapshot(req).await };
         self.execute_with_timeout(fut).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::owner_admin_endpoint;
+    use danube_core::admin_proto::OWNER_ADMIN_ADDR_METADATA;
+    use tonic::Status;
+
+    fn with_owner(mut status: Status, endpoint: &str) -> Status {
+        status
+            .metadata_mut()
+            .insert(OWNER_ADMIN_ADDR_METADATA, endpoint.parse().unwrap());
+        status
+    }
+
+    #[test]
+    fn owner_endpoint_comes_from_a_refusal_naming_the_owner() {
+        let refused = with_owner(
+            Status::failed_precondition("served by broker 7"),
+            "http://10.0.0.7:6650",
+        );
+        assert_eq!(
+            owner_admin_endpoint(&refused).as_deref(),
+            Some("http://10.0.0.7:6650")
+        );
+    }
+
+    #[test]
+    fn other_errors_are_not_retried_on_another_broker() {
+        assert_eq!(
+            owner_admin_endpoint(&Status::failed_precondition("no owner key")),
+            None
+        );
+        let not_found = with_owner(Status::not_found("x"), "http://10.0.0.7:6650");
+        assert_eq!(owner_admin_endpoint(&not_found), None);
     }
 }

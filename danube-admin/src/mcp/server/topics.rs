@@ -302,7 +302,14 @@ impl DanubeMcpServer {
         Ok(Self::tool_result(output))
     }
 
-    /// Replay messages from a dead-letter topic back to its source topic (requires confirm_destructive=true).
+    /// Republish matching messages from a dead-letter topic back to its source topic (requires confirm_destructive=true).
+    ///
+    /// All active subscriptions on the source topic will receive replayed messages.
+    /// Shared DLQs are filtered by `x-original-subscription` (and `x-original-topic`).
+    /// Original DLQ entries remain readable; use `start_offset = last_replayed_offset + 1`
+    /// on subsequent runs to avoid replaying duplicates. Pass `dry_run = true` first to
+    /// list the DLQ offsets a replay would copy: a dry run publishes nothing and needs no
+    /// confirmation.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,

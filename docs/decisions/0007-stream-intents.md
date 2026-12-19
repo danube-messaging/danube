@@ -15,7 +15,7 @@ Choosing dispatch strategy, WAL sync mode, retries, backoff and DLQ per topic is
 - `task_queue` (`tasks`, `work_queue`, `agent_task_queue`): reliable, `fsync_batch`, 5 retries at 1000 ms, DLQ `<topic>-dlq`
 - `audit_log` (`audit`, `tool_log`, `state_log`): reliable, `fsync_batch`, 10 retries at 500 ms, poison policy `block` (no DLQ, strict order)
 
-When a subscription is created without an explicit failure policy, the topic's intent settings are copied into `/topics/{ns}/{topic}/subscriptions/{sub}/failure_policy`.
+When a subscription is created without an explicit failure policy, the topic's intent settings are copied into `/subscription_configs/{ns}/{topic}/{sub}/failure_policy`, with a create-if-absent write so a policy set by an operator first is kept. That prefix holds only per-subscription settings (`failure_policy`, `dispatch_config`), and the owning broker watches it to apply changes live, as with `/schema_bindings/` in [0011](0011-embedded-schema-registry.md). Older clusters kept these keys under `/topics/{ns}/{topic}/subscriptions/{sub}/`: they are still read there, and the next write moves them.
 
 Partitions and schema subject stay **explicit**: partitioning changes ordering semantics and cannot be undone.
 

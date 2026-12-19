@@ -75,6 +75,21 @@ impl DispatchWindow {
         self.in_flight.len() < self.max_unacked
     }
 
+    /// Update the maximum number of in-flight messages.
+    pub(crate) fn set_max_unacked(&mut self, max_unacked: usize) {
+        self.max_unacked = max_unacked.max(1);
+    }
+
+    /// Re-evaluate all in-flight entries against an updated failure policy.
+    pub(crate) fn apply_updated_policy(
+        &mut self,
+        policy: &crate::subscription::SubscriptionFailurePolicy,
+    ) {
+        for pending in self.in_flight.values_mut() {
+            pending.apply_updated_policy(policy);
+        }
+    }
+
     /// Record that `offset` was read from the stream. Call it right after every poll,
     /// whatever happens to the message next.
     pub(crate) fn record_polled(&mut self, offset: u64) {

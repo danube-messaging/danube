@@ -122,7 +122,7 @@ async fn handle_command(
     cmd: DispatcherCommand,
     state: &mut KeySharedConsumerState,
     engine: &mut SubscriptionEngine,
-    _replicator: Option<&Replicator>,
+    replicator: Option<&Replicator>,
     window: &mut InFlightWindow,
 ) {
     match cmd {
@@ -256,6 +256,19 @@ async fn handle_command(
             if let Some(tx) = reply {
                 let _ = tx.send(evicted);
             }
+        }
+        DispatcherCommand::UpdateFailurePolicy(policy) => {
+            engine.set_failure_policy(policy.clone());
+            window.apply_updated_policy(&policy);
+            handle_retry_exhausted_entries(engine, replicator, window).await;
+            dispatch_unblocked(state, engine, window).await;
+            handle_poll_and_dispatch(state, engine, window).await;
+        }
+        DispatcherCommand::UpdateMaxUnacked(max_unacked) => {
+            engine.set_max_unacked_messages(max_unacked);
+            window.set_max_window_size(max_unacked);
+            dispatch_unblocked(state, engine, window).await;
+            handle_poll_and_dispatch(state, engine, window).await;
         }
     }
 }

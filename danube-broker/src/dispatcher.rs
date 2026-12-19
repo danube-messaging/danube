@@ -437,4 +437,29 @@ impl Dispatcher {
             _ => Ok(0),
         }
     }
+
+    /// Push an updated failure policy to a reliable dispatcher.
+    pub(crate) async fn update_failure_policy(
+        &self,
+        policy: crate::subscription::SubscriptionFailurePolicy,
+    ) -> Result<()> {
+        match &self.handle {
+            DispatcherHandle::Reliable { control_tx, .. } => control_tx
+                .send(DispatcherCommand::UpdateFailurePolicy(policy))
+                .await
+                .map_err(|_| anyhow!("Failed to send update failure policy command")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Push an updated `max_unacked_messages` window size to a reliable dispatcher.
+    pub(crate) async fn update_max_unacked(&self, max_unacked: usize) -> Result<()> {
+        match &self.handle {
+            DispatcherHandle::Reliable { control_tx, .. } => control_tx
+                .send(DispatcherCommand::UpdateMaxUnacked(max_unacked))
+                .await
+                .map_err(|_| anyhow!("Failed to send update max unacked command")),
+            _ => Ok(()),
+        }
+    }
 }

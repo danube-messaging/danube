@@ -5,15 +5,12 @@ use danube_core::metadata::{MetaOptions, MetadataStore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{
-    policies::Policies, resources::BASE_TOPICS_PATH, subscription::SubscriptionFailurePolicy,
-    utils::join_path,
-};
+use crate::{policies::Policies, resources::BASE_TOPICS_PATH, utils::join_path};
 use danube_schema::ValidationPolicy;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TopicResources {
-    store: MetadataStorage,
+    pub(super) store: MetadataStorage,
 }
 
 impl TopicResources {
@@ -140,6 +137,7 @@ impl TopicResources {
     }
 
     pub(crate) async fn delete_all_subscriptions(&self, topic_name: &str) -> Result<()> {
+        self.delete_topic_subscription_configs(topic_name).await;
         let prefix = join_path(&[BASE_TOPICS_PATH, topic_name, "subscriptions"]);
         let keys = self.store.get_childrens(&prefix).await.unwrap_or_default();
         for key in keys {
@@ -212,12 +210,12 @@ impl TopicResources {
             subscription_name,
             "cursor",
         ]);
-        let failure_policy_path = join_path(&[
+        let checkpoints_path = join_path(&[
             BASE_TOPICS_PATH,
             topic_name,
             "subscriptions",
             subscription_name,
-            "failure_policy",
+            "checkpoints",
         ]);
         let path = join_path(&[
             BASE_TOPICS_PATH,
@@ -227,7 +225,9 @@ impl TopicResources {
         ]);
 
         let _ = self.delete(&cursor_path).await;
-        let _ = self.delete(&failure_policy_path).await;
+        self.delete_subscription_configs(subscription_name, topic_name)
+            .await;
+        let _ = self.delete(&checkpoints_path).await;
         self.delete(&path).await?;
 
         Ok(())
@@ -430,50 +430,6 @@ impl TopicResources {
         }
     }
 
-    pub(crate) async fn set_subscription_failure_policy(
-        &self,
-        subscription_name: &str,
-        topic_name: &str,
-        failure_policy: &SubscriptionFailurePolicy,
-    ) -> Result<()> {
-        failure_policy.validate()?;
-        let path = join_path(&[
-            BASE_TOPICS_PATH,
-            topic_name,
-            "subscriptions",
-            subscription_name,
-            "failure_policy",
-        ]);
-        let data = serde_json::to_value(failure_policy)?;
-        self.store.put(&path, data, MetaOptions::None).await?;
-        Ok(())
-    }
-
-    pub(crate) async fn get_subscription_failure_policy(
-        &self,
-        subscription_name: &str,
-        topic_name: &str,
-    ) -> Result<Option<SubscriptionFailurePolicy>> {
-        let path = join_path(&[
-            BASE_TOPICS_PATH,
-            topic_name,
-            "subscriptions",
-            subscription_name,
-            "failure_policy",
-        ]);
-
-        match self.store.get(&path, MetaOptions::None).await? {
-            Some(value) => {
-                let policy: SubscriptionFailurePolicy =
-                    serde_json::from_value(value).map_err(|e| {
-                        anyhow!("Failed to deserialize subscription failure policy: {}", e)
-                    })?;
-                Ok(Some(policy))
-            }
-            None => Ok(None),
-        }
-    }
-
     pub(crate) async fn get_subscription_options(
         &self,
         subscription_name: &str,
@@ -489,86 +445,6 @@ impl TopicResources {
             .get(&path, MetaOptions::None)
             .await
             .map_err(|e| anyhow::anyhow!(e))
-    }
-
-    pub(crate) async fn ensure_subscription_failure_policy(
-        &self,
-        subscription_name: &str,
-        topic_name: &str,
-    ) -> Result<SubscriptionFailurePolicy> {
-        match self
-            .get_subscription_failure_policy(subscription_name, topic_name)
-            .await?
-        {
-            Some(policy) => {
-                policy.validate()?;
-                Ok(policy)
-            }
-            None => {
-                let mut policy = SubscriptionFailurePolicy::new(topic_name);
-                if let Some(intent) = self.get_topic_intent(topic_name).await {
-                    policy.max_redelivery_count = intent.max_retries;
-                    policy.base_redelivery_delay_ms = intent.backoff_ms;
-                    if let Some(ref suffix) = intent.dlq_suffix {
-                        if !suffix.trim().is_empty() {
-                            policy.poison_policy =
-                                crate::subscription::SubscriptionPoisonPolicy::DeadLetter;
-                            policy.dead_letter_topic = Some(format!("{}{}", topic_name, suffix));
-                        }
-                    }
-                }
-                policy.validate()?;
-                self.set_subscription_failure_policy(subscription_name, topic_name, &policy)
-                    .await?;
-                Ok(policy)
-            }
-        }
-    }
-
-    /// Store per-subscription dispatch config override (max_unacked_messages).
-    pub(crate) async fn set_subscription_dispatch_config(
-        &self,
-        subscription_name: &str,
-        topic_name: &str,
-        max_unacked_messages: usize,
-    ) -> Result<()> {
-        let path = join_path(&[
-            BASE_TOPICS_PATH,
-            topic_name,
-            "subscriptions",
-            subscription_name,
-            "dispatch_config",
-        ]);
-        let data = serde_json::to_value(
-            serde_json::json!({ "max_unacked_messages": max_unacked_messages }),
-        )?;
-        self.store.put(&path, data, MetaOptions::None).await?;
-        Ok(())
-    }
-
-    /// Get per-subscription dispatch config override.
-    pub(crate) async fn get_subscription_dispatch_config(
-        &self,
-        subscription_name: &str,
-        topic_name: &str,
-    ) -> Result<Option<usize>> {
-        let path = join_path(&[
-            BASE_TOPICS_PATH,
-            topic_name,
-            "subscriptions",
-            subscription_name,
-            "dispatch_config",
-        ]);
-        match self.store.get(&path, MetaOptions::None).await? {
-            Some(value) => {
-                let max = value
-                    .get("max_unacked_messages")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as usize);
-                Ok(max)
-            }
-            None => Ok(None),
-        }
     }
 
     // ========== Topic schema binding ==========
@@ -651,6 +527,7 @@ pub(crate) fn topic_from_schema_config_key(key: &str) -> Option<&str> {
         .map(|_| &key[SCHEMA_BINDINGS_PREFIX.len() - 1..])
 }
 
+/// Kind of per-subscription configuration key stored under `/topics/.../subscriptions/{sub}/`.
 /// Schema binding of a topic: subject plus validation settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopicSchemaConfig {

@@ -1,10 +1,12 @@
 mod brokers_admin;
 mod cluster_admin;
 pub(crate) mod desired_state;
+mod dlq_replay;
 mod edge_admin;
 mod lakehouse_admin;
 mod namespace_admin;
 mod security_admin;
+mod topic_owner;
 mod topics_admin;
 
 use crate::{
