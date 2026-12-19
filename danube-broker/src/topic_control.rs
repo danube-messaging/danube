@@ -728,27 +728,74 @@ impl TopicManager {
             )
             .await?;
 
-        if let Some(topic) = self.topic_registry.get_topic(&topic_name) {
-            let failure_policy = {
-                let subscriptions = topic.subscriptions.read().await;
-                subscriptions
-                    .get(&subscription_options.subscription_name)
-                    .map(|subscription| subscription.failure_policy.clone())
-            };
+        Ok(consumer_id)
+    }
 
-            if let Some(failure_policy) = failure_policy {
-                self.resources
-                    .topic
-                    .set_subscription_failure_policy(
-                        &subscription_options.subscription_name,
-                        &topic_name,
-                        &failure_policy,
-                    )
-                    .await?;
+    /// Re-read a subscription's failure policy from Raft and apply it locally if owned here.
+    pub(crate) async fn apply_subscription_failure_policy_locally(
+        &self,
+        topic_name: &str,
+        subscription_name: &str,
+    ) {
+        let normalized = format!("/{}", topic_name.trim_start_matches('/'));
+        let Some(topic) = self.topic_registry.get_topic(&normalized) else {
+            return;
+        };
+        match self
+            .resources
+            .topic
+            .get_subscription_failure_policy(subscription_name, &normalized)
+            .await
+        {
+            Ok(Some(policy)) => {
+                topic
+                    .update_subscription_failure_policy(subscription_name, policy)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    topic = %normalized,
+                    subscription = %subscription_name,
+                    error = %err,
+                    "failed to read subscription failure policy"
+                );
             }
         }
+    }
 
-        Ok(consumer_id)
+    /// Re-read a subscription's `dispatch_config` (`max_unacked_messages`) from Raft
+    /// and apply it locally if owned here.
+    pub(crate) async fn apply_subscription_dispatch_config_locally(
+        &self,
+        topic_name: &str,
+        subscription_name: &str,
+    ) {
+        let normalized = format!("/{}", topic_name.trim_start_matches('/'));
+        let Some(topic) = self.topic_registry.get_topic(&normalized) else {
+            return;
+        };
+        match self
+            .resources
+            .topic
+            .get_subscription_dispatch_config(subscription_name, &normalized)
+            .await
+        {
+            Ok(Some(max_unacked)) => {
+                topic
+                    .update_subscription_max_unacked(subscription_name, max_unacked)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(
+                    topic = %normalized,
+                    subscription = %subscription_name,
+                    error = %err,
+                    "failed to read subscription dispatch config"
+                );
+            }
+        }
     }
 
     /// Finds consumer by id via the consumer index and topic subscriptions.

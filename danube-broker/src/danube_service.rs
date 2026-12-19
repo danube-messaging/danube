@@ -306,6 +306,14 @@ impl DanubeService {
         )
         .await;
 
+        // 4d. Subscription failure policies and dispatch configs live in Raft. Watch
+        //     before loading topics so updates from any broker apply live on the owner.
+        crate::subscription_config_watcher::start_subscription_config_watcher(
+            self.meta_store.clone(),
+            self.broker.topic_manager.clone(),
+        )
+        .await;
+
         // 5. Recover this broker's interrupted moves and deletions (#256), then load the
         //    topics it owns.
         reconcile::reclaim_interrupted_moves(
@@ -413,6 +421,14 @@ impl DanubeService {
 
         // 4c. Topic schema bindings live in Raft; apply changes to topics owned here.
         crate::topic_schema_binding::start_topic_schema_watcher(
+            self.meta_store.clone(),
+            self.broker.topic_manager.clone(),
+        )
+        .await;
+
+        // 4d. Subscription failure policies and dispatch configs live in Raft; apply
+        //     changes to materialized subscriptions owned here.
+        crate::subscription_config_watcher::start_subscription_config_watcher(
             self.meta_store.clone(),
             self.broker.topic_manager.clone(),
         )

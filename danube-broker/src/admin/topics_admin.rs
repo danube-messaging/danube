@@ -503,6 +503,13 @@ impl TopicAdmin for DanubeAdminImpl {
             .await
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
 
+        // Apply immediately on a local owner before returning; remote owners pick it up
+        // via the subscription config watcher.
+        self.broker_service
+            .topic_manager
+            .apply_subscription_failure_policy_locally(&req.topic, &req.subscription)
+            .await;
+
         let _ = crate::audit::record_audit_event(
             &self.resources.store,
             security_context.principal.principal_name(),
@@ -798,6 +805,13 @@ impl TopicAdmin for DanubeAdminImpl {
             .set_subscription_dispatch_config(&req.subscription, &req.topic, max_unacked)
             .await
             .map_err(|e| Status::internal(format!("Failed to set dispatch config: {}", e)))?;
+
+        // Apply immediately on a local owner before returning; remote owners pick it up
+        // via the subscription config watcher.
+        self.broker_service
+            .topic_manager
+            .apply_subscription_dispatch_config_locally(&req.topic, &req.subscription)
+            .await;
 
         trace!(
             topic = %req.topic,
@@ -1575,7 +1589,14 @@ impl TopicAdmin for DanubeAdminImpl {
         };
 
         let dlq_store = self.resolve_topic_store(&source_dlq_topic).await?;
-        let msgs = collect_topic_messages(&dlq_store, req.start_offset, max_messages).await?;
+        let msgs = collect_matching_dlq_messages(
+            &dlq_store,
+            req.start_offset,
+            max_messages,
+            &req.topic,
+            &req.subscription,
+        )
+        .await?;
 
         let mut replayed_count = 0u32;
         let mut last_replayed_offset = req.start_offset;
@@ -2061,6 +2082,105 @@ mod tests {
         assert!(!req_keys.contains(&"score"));
         assert!(!req_keys.contains(&"meta"));
     }
+
+    #[test]
+    fn dlq_message_matches_replay_filters_shared_dlq_entries() {
+        use super::dlq_message_matches_replay;
+        use std::collections::HashMap;
+
+        let mut tagged = HashMap::new();
+        tagged.insert(
+            "x-original-topic".to_string(),
+            "/default/orders".to_string(),
+        );
+        tagged.insert("x-original-subscription".to_string(), "sub-a".to_string());
+        assert!(dlq_message_matches_replay(
+            &tagged,
+            "/default/orders",
+            "sub-a"
+        ));
+        assert!(dlq_message_matches_replay(
+            &tagged,
+            "default/orders",
+            "sub-a"
+        ));
+        assert!(!dlq_message_matches_replay(
+            &tagged,
+            "/default/orders",
+            "sub-b"
+        ));
+        assert!(!dlq_message_matches_replay(
+            &tagged,
+            "/default/other",
+            "sub-a"
+        ));
+
+        // Untagged messages remain replayable.
+        let untagged = HashMap::new();
+        assert!(dlq_message_matches_replay(
+            &untagged,
+            "/default/orders",
+            "sub-a"
+        ));
+    }
+}
+
+/// Whether a DLQ message belongs to a replay targeting `(target_topic, subscription)`.
+///
+/// Shared DLQs hold dead letters from multiple subscriptions. Messages tagged with
+/// `x-original-subscription` or `x-original-topic` must match the request; untagged
+/// messages (e.g. manually published) are still accepted.
+fn dlq_message_matches_replay(
+    attributes: &std::collections::HashMap<String, String>,
+    target_topic: &str,
+    subscription: &str,
+) -> bool {
+    if let Some(orig_sub) = attributes.get("x-original-subscription") {
+        if orig_sub != subscription {
+            return false;
+        }
+    }
+    if let Some(orig_topic) = attributes.get("x-original-topic") {
+        if orig_topic.trim_start_matches('/') != target_topic.trim_start_matches('/') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Scan forward from `start_offset` up to the DLQ head, collecting up to `max_messages`
+/// entries matching `(target_topic, subscription)`.
+async fn collect_matching_dlq_messages(
+    store: &TopicStore,
+    start_offset: u64,
+    max_messages: u32,
+    target_topic: &str,
+    subscription: &str,
+) -> Result<Vec<StreamMessage>, Status> {
+    const CHUNK_SIZE: u32 = 500;
+    let head = store.current_offset();
+    if head == 0 || start_offset >= head || max_messages == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut matched = Vec::with_capacity(max_messages.min(CHUNK_SIZE) as usize);
+    let mut cursor = start_offset;
+    while cursor < head && matched.len() < max_messages as usize {
+        let chunk = collect_topic_messages(store, cursor, CHUNK_SIZE).await?;
+        let Some(last_offset) = chunk.last().map(|m| m.msg_id.topic_offset) else {
+            break;
+        };
+        for msg in chunk {
+            if dlq_message_matches_replay(&msg.attributes, target_topic, subscription) {
+                matched.push(msg);
+                if matched.len() >= max_messages as usize {
+                    break;
+                }
+            }
+        }
+        cursor = last_offset.saturating_add(1);
+    }
+    Ok(matched)
 }
 
 /// Warning for a newly created reliable topic whose data stays on its broker (cluster

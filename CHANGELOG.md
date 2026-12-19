@@ -1,3 +1,11 @@
+## Unreleased
+
+### Fixed
+
+* **Subscription failure policies update live and survive reconnects.** `set_subscription_failure_policy` now updates the active reliable dispatcher immediately on the owning broker and propagates across brokers via a metadata watch (in-flight messages keep their current lease; scheduled retries and blocked messages re-evaluate immediately, so lowering `max_redelivery_count` takes effect right away and switching `block` to `dead_letter`/`drop` unblocks without restarting consumers). Reconnecting or scaling out a consumer on an existing subscription no longer overwrites the stored policy with a stale in-memory copy.
+* **Subscription `dispatch_config` (`max_unacked_messages`) is now enforced.** Persisted values are loaded when a reliable subscription materializes and applied live across the cluster when updated.
+* **Shared-DLQ replay filtering and clearer UX.** `danube topic dlq replay` (and the `replay_dlq` MCP tool) now filters shared dead-letter topics by `x-original-subscription` (and `x-original-topic`), adds `--dry-run` preview in the CLI, prints the next `--start-offset`, and clarifies that replay republishes to the source topic (visible to all subscriptions) while retaining DLQ entries.
+
 <!-- v0.22.0 START -->
 ## v0.22.0 - 2026-12-15
 

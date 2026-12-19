@@ -696,6 +696,16 @@ impl SubscriptionEngine {
         &self.failure_policy
     }
 
+    /// Replace the active failure policy in place.
+    pub(super) fn set_failure_policy(&mut self, policy: SubscriptionFailurePolicy) {
+        self.failure_policy = policy;
+    }
+
+    /// Replace the maximum unacked messages limit in place.
+    pub(super) fn set_max_unacked_messages(&mut self, max_unacked: usize) {
+        self.max_unacked_messages = max_unacked.max(1);
+    }
+
     /// Consumer explicitly rejected the message (NACK).
     ///
     /// Applies the failure policy to decide whether to schedule a retry

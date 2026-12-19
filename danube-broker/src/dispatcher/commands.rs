@@ -78,6 +78,12 @@ pub(super) enum DispatcherCommand {
 
     /// Report the live state of the dispatch window (for `ExplainConsumerStall`).
     WindowStatus(tokio::sync::oneshot::Sender<WindowStatus>),
+
+    /// Apply an updated failure policy to the running dispatcher and in-flight entries.
+    UpdateFailurePolicy(crate::subscription::SubscriptionFailurePolicy),
+
+    /// Update the maximum number of unacked messages in the dispatch window.
+    UpdateMaxUnacked(usize),
 }
 
 /// Live state of a reliable dispatcher's window.

@@ -194,6 +194,64 @@ impl Topic {
         ))
     }
 
+    /// Names of subscriptions currently materialized on this topic.
+    pub(crate) async fn subscription_names(&self) -> Vec<String> {
+        self.subscriptions.read().await.keys().cloned().collect()
+    }
+
+    /// Apply an updated failure policy to a materialized subscription and its dispatcher.
+    pub(crate) async fn update_subscription_failure_policy(
+        &self,
+        subscription_name: &str,
+        policy: SubscriptionFailurePolicy,
+    ) {
+        let dispatcher = {
+            let mut subs = self.subscriptions.write().await;
+            let Some(sub) = subs.get_mut(subscription_name) else {
+                return;
+            };
+            sub.failure_policy = policy.clone();
+            sub.dispatcher.clone()
+        };
+        if let Some(dispatcher) = dispatcher {
+            if let Err(err) = dispatcher.update_failure_policy(policy).await {
+                warn!(
+                    topic = %self.topic_name,
+                    subscription = %subscription_name,
+                    error = %err,
+                    "failed to push updated failure policy to dispatcher"
+                );
+            }
+        }
+    }
+
+    /// Apply an updated `max_unacked_messages` window size to a materialized subscription
+    /// and its dispatcher.
+    pub(crate) async fn update_subscription_max_unacked(
+        &self,
+        subscription_name: &str,
+        max_unacked: usize,
+    ) {
+        let dispatcher = {
+            let mut subs = self.subscriptions.write().await;
+            let Some(sub) = subs.get_mut(subscription_name) else {
+                return;
+            };
+            sub.max_unacked_messages = max_unacked.max(1);
+            sub.dispatcher.clone()
+        };
+        if let Some(dispatcher) = dispatcher {
+            if let Err(err) = dispatcher.update_max_unacked(max_unacked).await {
+                warn!(
+                    topic = %self.topic_name,
+                    subscription = %subscription_name,
+                    error = %err,
+                    "failed to push updated max_unacked_messages to dispatcher"
+                );
+            }
+        }
+    }
+
     /// Get subscription count for metrics
     #[allow(dead_code)]
     pub(crate) async fn get_subscription_count(&self) -> usize {
@@ -558,19 +616,33 @@ impl Topic {
             !subs.contains_key(&options.subscription_name)
         };
 
-        if is_new {
+        let (failure_policy, max_unacked_messages) = if is_new {
             // Policy: max_subscriptions_per_topic (only when creating a new subscription)
             self.can_add_subscription().await?;
 
-            let failure_policy = if let DispatchStrategy::Reliable = &self.dispatch_strategy {
-                self.resources_topic
+            let (failure_policy, max_unacked_messages) = if let DispatchStrategy::Reliable =
+                &self.dispatch_strategy
+            {
+                let fp = self
+                    .resources_topic
                     .ensure_subscription_failure_policy(
                         &options.subscription_name,
                         &self.topic_name,
                     )
-                    .await?
+                    .await?;
+                let max_unacked = self
+                    .resources_topic
+                    .get_subscription_dispatch_config(&options.subscription_name, &self.topic_name)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(self.default_max_unacked_messages);
+                (fp, max_unacked)
             } else {
-                SubscriptionFailurePolicy::new(&self.topic_name)
+                (
+                    SubscriptionFailurePolicy::new(&self.topic_name),
+                    self.default_max_unacked_messages,
+                )
             };
             failure_policy.validate()?;
 
@@ -578,8 +650,8 @@ impl Topic {
             let mut new_subscription = Subscription::new(
                 options.clone(),
                 &self.topic_name,
-                failure_policy,
-                self.default_max_unacked_messages,
+                failure_policy.clone(),
+                max_unacked_messages,
                 sub_metadata,
             );
             // install per-subscription dispatch limiter if configured
@@ -628,6 +700,38 @@ impl Topic {
             self.metrics_collector
                 .set_subscription_count(&self.topic_name, subs.len())
                 .await;
+            (Some(failure_policy), Some(max_unacked_messages))
+        } else {
+            (None, None)
+        };
+
+        // Close the subscribe-vs-update race: if an admin changed the policy or
+        // dispatch_config while this new subscription was materializing, apply it now.
+        if let (Some(initial_fp), Some(initial_max), DispatchStrategy::Reliable) = (
+            failure_policy,
+            max_unacked_messages,
+            &self.dispatch_strategy,
+        ) {
+            if let Ok(Some(latest_fp)) = self
+                .resources_topic
+                .get_subscription_failure_policy(&options.subscription_name, &self.topic_name)
+                .await
+            {
+                if latest_fp != initial_fp {
+                    self.update_subscription_failure_policy(&options.subscription_name, latest_fp)
+                        .await;
+                }
+            }
+            if let Ok(Some(latest_max)) = self
+                .resources_topic
+                .get_subscription_dispatch_config(&options.subscription_name, &self.topic_name)
+                .await
+            {
+                if latest_max != initial_max {
+                    self.update_subscription_max_unacked(&options.subscription_name, latest_max)
+                        .await;
+                }
+            }
         }
 
         // Policy: consumer limits (per-subscription and per-topic)

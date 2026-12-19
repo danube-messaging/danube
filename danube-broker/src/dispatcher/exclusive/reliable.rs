@@ -338,6 +338,19 @@ async fn handle_command(
                 let _ = tx.send(evicted);
             }
         }
+        DispatcherCommand::UpdateFailurePolicy(policy) => {
+            engine.set_failure_policy(policy.clone());
+            window.apply_updated_policy(&policy);
+            handle_retry_exhausted_entries(engine, replicator, window).await;
+            let metric_context = subscription_metric_context(engine, None);
+            update_window_metrics(&metric_context, engine.failure_policy(), window);
+            handle_poll_and_dispatch(state, engine, replicator, window).await;
+        }
+        DispatcherCommand::UpdateMaxUnacked(max_unacked) => {
+            engine.set_max_unacked_messages(max_unacked);
+            window.set_max_unacked(max_unacked);
+            handle_poll_and_dispatch(state, engine, replicator, window).await;
+        }
     }
 }
 

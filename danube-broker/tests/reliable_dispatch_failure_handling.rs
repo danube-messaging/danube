@@ -593,3 +593,193 @@ async fn reliable_retry_exhausted_deadletter_routes_message_to_dlq() -> Result<(
 
     Ok(())
 }
+
+#[tokio::test]
+async fn failure_policy_update_applies_live_and_survives_reconnect() -> Result<()> {
+    let client = test_utils::setup_client().await?;
+    let topic = test_utils::unique_topic("/default/failure_live_update");
+    let dlq_topic = format!("{topic}-dlq");
+    let subscription = "sub_live_update";
+
+    create_topic(&topic, "reliable")?;
+    create_topic(&dlq_topic, "reliable")?;
+
+    let producer = create_reliable_producer(&client, &topic, "producer_live_update").await?;
+    let mut consumer = create_consumer(
+        &client,
+        &topic,
+        "consumer_live_update_1",
+        subscription,
+        SubType::Exclusive,
+    )
+    .await?;
+    let mut stream = consumer.receive().await?;
+
+    // Update policy AFTER the consumer has already subscribed (default was 5 retries / block).
+    let updated = fixed_failure_policy(2, 5_000, "dead_letter", Some(dlq_topic.clone()));
+    set_failure_policy(&topic, subscription, &updated)?;
+    sleep(Duration::from_millis(250)).await;
+
+    let mut dlq_consumer = create_consumer(
+        &client,
+        &dlq_topic,
+        "consumer_live_update_dlq",
+        "sub_live_update_dlq",
+        SubType::Exclusive,
+    )
+    .await?;
+    let mut dlq_stream = dlq_consumer.receive().await?;
+
+    producer.send(b"live-poison".to_vec(), None).await?;
+
+    for expected_attempt in 1..=3u32 {
+        let msg = timeout(Duration::from_secs(5), stream.recv())
+            .await?
+            .expect("expected delivery");
+        assert_eq!(msg.payload.as_ref(), b"live-poison");
+        assert_eq!(msg.delivery_count, expected_attempt);
+        consumer
+            .nack(&msg, Some(0), Some(format!("fail-{expected_attempt}")))
+            .await?;
+    }
+
+    let dlq_msg = timeout(Duration::from_secs(5), dlq_stream.recv())
+        .await?
+        .expect("expected dlq message after 3 total deliveries");
+    assert_eq!(dlq_msg.payload.as_ref(), b"live-poison");
+    dlq_consumer.ack(&dlq_msg).await?;
+
+    // Clean reconnect must not revert the stored policy.
+    drop(stream);
+    consumer.close().await;
+    drop(consumer);
+    sleep(Duration::from_millis(300)).await;
+
+    let _consumer2 = create_consumer(
+        &client,
+        &topic,
+        "consumer_live_update_2",
+        subscription,
+        SubType::Exclusive,
+    )
+    .await?;
+    sleep(Duration::from_millis(300)).await;
+
+    let stored = get_failure_policy(&topic, subscription)?;
+    assert_eq!(stored.max_redelivery_count, 2);
+    assert_eq!(stored.poison_policy, "dead_letter");
+    assert_eq!(
+        stored.dead_letter_topic.as_deref(),
+        Some(dlq_topic.as_str())
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn shared_dlq_replay_filters_by_original_subscription() -> Result<()> {
+    let client = test_utils::setup_client().await?;
+    let topic = test_utils::unique_topic("/default/shared_dlq_replay");
+    let dlq_topic = format!("{topic}-dlq");
+
+    create_topic(&topic, "reliable")?;
+    create_topic(&dlq_topic, "reliable")?;
+
+    let policy = fixed_failure_policy(0, 5_000, "dead_letter", Some(dlq_topic.clone()));
+    set_failure_policy(&topic, "sub_a", &policy)?;
+    set_failure_policy(&topic, "sub_b", &policy)?;
+
+    let producer = create_reliable_producer(&client, &topic, "producer_shared_dlq").await?;
+    let mut consumer_a = create_consumer(
+        &client,
+        &topic,
+        "consumer_shared_a",
+        "sub_a",
+        SubType::Exclusive,
+    )
+    .await?;
+    let mut stream_a = consumer_a.receive().await?;
+    let mut consumer_b = create_consumer(
+        &client,
+        &topic,
+        "consumer_shared_b",
+        "sub_b",
+        SubType::Exclusive,
+    )
+    .await?;
+    let mut stream_b = consumer_b.receive().await?;
+
+    let mut dlq_consumer = create_consumer(
+        &client,
+        &dlq_topic,
+        "consumer_shared_dlq_watch",
+        "sub_dlq_watch",
+        SubType::Exclusive,
+    )
+    .await?;
+    let mut dlq_stream = dlq_consumer.receive().await?;
+
+    sleep(Duration::from_millis(200)).await;
+    producer.send(b"job-a".to_vec(), None).await?;
+    producer.send(b"job-b".to_vec(), None).await?;
+
+    // sub_a rejects job-a and acks job-b; sub_b acks job-a and rejects job-b.
+    for _ in 0..2 {
+        let m = timeout(Duration::from_secs(5), stream_a.recv())
+            .await?
+            .expect("sub_a msg");
+        if m.payload.as_ref() == b"job-a" {
+            consumer_a.nack(&m, Some(0), Some("a-fail".into())).await?;
+        } else {
+            consumer_a.ack(&m).await?;
+        }
+    }
+    for _ in 0..2 {
+        let m = timeout(Duration::from_secs(5), stream_b.recv())
+            .await?
+            .expect("sub_b msg");
+        if m.payload.as_ref() == b"job-b" {
+            consumer_b.nack(&m, Some(0), Some("b-fail".into())).await?;
+        } else {
+            consumer_b.ack(&m).await?;
+        }
+    }
+
+    for _ in 0..2 {
+        let dlq_msg = timeout(Duration::from_secs(5), dlq_stream.recv())
+            .await?
+            .expect("expected both dead-lettered messages");
+        dlq_consumer.ack(&dlq_msg).await?;
+    }
+
+    let output = run_admin(&[
+        "topic",
+        "dlq",
+        "replay",
+        &topic,
+        "--subscription",
+        "sub_a",
+        "--dlq-topic",
+        &dlq_topic,
+    ])?;
+    assert!(
+        output.contains("Replayed 1 message(s)"),
+        "expected only sub_a's message to be replayed, got: {output}"
+    );
+    assert!(output.contains("Next start offset:"), "output: {output}");
+
+    let replayed = timeout(Duration::from_secs(5), stream_a.recv())
+        .await?
+        .expect("expected replayed job-a");
+    assert_eq!(replayed.payload.as_ref(), b"job-a");
+    assert_eq!(
+        replayed
+            .attributes
+            .get("x-danube-replayed-subscription")
+            .map(String::as_str),
+        Some("sub_a")
+    );
+    consumer_a.ack(&replayed).await?;
+
+    Ok(())
+}

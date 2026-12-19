@@ -22,6 +22,7 @@ mod service_configuration;
 mod storage_configuration;
 mod stream_intent;
 mod subscription;
+mod subscription_config_watcher;
 mod telemetry_ring;
 mod topic;
 mod topic_cluster;

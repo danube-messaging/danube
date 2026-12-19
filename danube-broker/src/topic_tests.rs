@@ -593,3 +593,239 @@ async fn expiry_keeps_live_consumers_and_the_subscription() {
     assert!(sub.get_consumer(live).is_some());
     assert!(sub.get_consumer(gone).is_none());
 }
+
+#[tokio::test]
+async fn reliable_subscription_loads_dispatch_config_and_applies_live_updates() -> AnyResult<()> {
+    let topic_name = "/default/live-sub-config";
+    let topic = mk_reliable_topic(topic_name).await;
+
+    // Pre-configure dispatch_config before subscription materializes.
+    topic
+        .resources_topic
+        .set_subscription_dispatch_config("sub-a", topic_name, 3)
+        .await?;
+
+    let _ = topic
+        .subscribe(topic_name, sub_opts("sub-a", "c1", 1))
+        .await?;
+
+    {
+        let subs = topic.subscriptions.read().await;
+        let sub = subs.get("sub-a").expect("subscription exists");
+        assert_eq!(sub.max_unacked_messages, 3);
+    }
+
+    let updated = SubscriptionFailurePolicy {
+        max_redelivery_count: 2,
+        ack_timeout_ms: 10_000,
+        base_redelivery_delay_ms: 200,
+        max_redelivery_delay_ms: 1_000,
+        poison_policy: SubscriptionPoisonPolicy::Drop,
+        ..SubscriptionFailurePolicy::new(topic_name)
+    };
+    topic
+        .resources_topic
+        .set_subscription_failure_policy("sub-a", topic_name, &updated)
+        .await?;
+    topic
+        .update_subscription_failure_policy("sub-a", updated.clone())
+        .await;
+    topic.update_subscription_max_unacked("sub-a", 7).await;
+
+    // Reconnecting / adding a second consumer on the same Shared subscription must keep both updates.
+    let _ = topic
+        .subscribe(topic_name, sub_opts("sub-a", "c2", 1))
+        .await?;
+
+    let stored = topic
+        .resources_topic
+        .get_subscription_failure_policy("sub-a", topic_name)
+        .await?
+        .expect("stored policy");
+    assert_eq!(stored, updated);
+
+    let subs = topic.subscriptions.read().await;
+    let sub = subs.get("sub-a").expect("subscription exists");
+    assert_eq!(sub.failure_policy, updated);
+    assert_eq!(sub.max_unacked_messages, 7);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_failure_policy_update_enforces_lower_limit_and_unblocks_poison() -> AnyResult<()> {
+    let topic_name = "/default/live-policy-dispatch";
+    let topic = mk_reliable_topic(topic_name).await;
+
+    // Set max_unacked_messages = 1 so offset 1 waits behind offset 0 until resolved.
+    topic
+        .resources_topic
+        .set_subscription_dispatch_config("sub-live", topic_name, 1)
+        .await?;
+
+    // Subscribe first with default policy (max_redelivery_count=5, poison_policy=Block).
+    let consumer_id = topic
+        .subscribe(topic_name, sub_opts("sub-live", "c1", 0))
+        .await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    {
+        let subs = topic.subscriptions.read().await;
+        let consumer = subs
+            .get("sub-live")
+            .unwrap()
+            .get_consumer(consumer_id)
+            .unwrap();
+        let _ = consumer.attach_stream(tx).await;
+    }
+
+    // Lower max_redelivery_count from 5 -> 2 on the active dispatcher while staying in Block.
+    let lower_limit = SubscriptionFailurePolicy {
+        max_redelivery_count: 2,
+        ack_timeout_ms: 5_000,
+        base_redelivery_delay_ms: 50,
+        max_redelivery_delay_ms: 50,
+        poison_policy: SubscriptionPoisonPolicy::Block,
+        ..SubscriptionFailurePolicy::new(topic_name)
+    };
+    topic
+        .update_subscription_failure_policy("sub-live", lower_limit)
+        .await;
+
+    let store = topic.topic_store().expect("reliable topic store");
+    let first = make_msg(0, topic_name);
+    let second = make_msg(1, topic_name);
+    store.store_message(first).await?;
+    store.store_message(second).await?;
+    {
+        let subs = topic.subscriptions.read().await;
+        subs.get("sub-live")
+            .unwrap()
+            .dispatcher
+            .as_ref()
+            .unwrap()
+            .wake_dispatch()?;
+    }
+
+    // Expect exactly 3 deliveries (1 initial + 2 retries), then Block halts offset 1.
+    for expected_count in 1..=3u32 {
+        let msg = timeout(Duration::from_secs(5), rx.recv())
+            .await?
+            .expect("expected delivery")
+            .expect("stream item ok");
+        let msg_id = msg.msg_id.expect("msg_id");
+        assert_eq!(msg_id.topic_offset, 0);
+        assert_eq!(msg.delivery_count, expected_count);
+        topic
+            .nack_message(crate::message::NackMessage {
+                request_id: msg.request_id,
+                msg_id: MessageID {
+                    producer_id: msg_id.producer_id,
+                    topic_name: msg_id.topic_name,
+                    broker_addr: msg_id.broker_addr,
+                    topic_offset: msg_id.topic_offset,
+                },
+                subscription_name: "sub-live".to_string(),
+                delay_ms: Some(0),
+                reason: Some("fail".to_string()),
+            })
+            .await?;
+    }
+
+    // Offset 1 must stay blocked while poison_policy is Block.
+    assert!(timeout(Duration::from_millis(300), rx.recv())
+        .await
+        .is_err());
+
+    // Switch Block -> Drop live: offset 0 is skipped and offset 1 arrives without restart.
+    let drop_policy = SubscriptionFailurePolicy {
+        max_redelivery_count: 2,
+        ack_timeout_ms: 5_000,
+        base_redelivery_delay_ms: 50,
+        max_redelivery_delay_ms: 50,
+        poison_policy: SubscriptionPoisonPolicy::Drop,
+        ..SubscriptionFailurePolicy::new(topic_name)
+    };
+    topic
+        .update_subscription_failure_policy("sub-live", drop_policy)
+        .await;
+
+    let next = timeout(Duration::from_secs(5), rx.recv())
+        .await?
+        .expect("offset 1 should arrive after switching Block -> Drop")
+        .expect("stream item ok");
+    assert_eq!(next.msg_id.expect("msg_id").topic_offset, 1);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn topic_manager_subscribe_does_not_overwrite_stored_failure_policy() -> AnyResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let mem = MemoryStore::new().await.expect("init memory store");
+    let store = MetadataStorage::InMemory(mem.clone());
+    let resources = Arc::new(crate::resources::Resources::new(
+        store.clone(),
+        None,
+        Vec::new(),
+    ));
+    let factory = danube_persistent_storage::StorageFactory::new(
+        danube_persistent_storage::StorageFactoryConfig::local(
+            WalConfig {
+                dir: Some(tmp.path().join("wal")),
+                ..Default::default()
+            },
+            "/danube",
+            None,
+        ),
+        Arc::new(mem),
+    );
+    let manager = crate::topic_control::TopicManager::new(
+        1,
+        Arc::new(crate::topic_registry::TopicRegistry::new(None)),
+        factory,
+        resources.clone(),
+        crate::topic_control::ProducerRegistry::new(),
+        crate::topic_control::ConsumerRegistry::new(),
+        Arc::new(crate::danube_service::metrics_collector::MetricsCollector::new()),
+        mk_replicator(),
+        10,
+    );
+    let topic_name = "/default/no-overwrite-sub";
+    resources
+        .topic
+        .add_topic_delivery(topic_name, ConfigDispatchStrategy::Reliable)
+        .await?;
+    let _ = manager.ensure_local(topic_name).await?;
+
+    let c1 = manager
+        .subscribe(topic_name.to_string(), sub_opts("workers", "c1", 1))
+        .await?;
+
+    let custom = SubscriptionFailurePolicy {
+        max_redelivery_count: 2,
+        ack_timeout_ms: 10_000,
+        base_redelivery_delay_ms: 500,
+        max_redelivery_delay_ms: 2_000,
+        poison_policy: SubscriptionPoisonPolicy::Drop,
+        ..SubscriptionFailurePolicy::new(topic_name)
+    };
+    resources
+        .topic
+        .set_subscription_failure_policy("workers", topic_name, &custom)
+        .await?;
+    let _ = manager.close_consumer(c1).await?;
+
+    // Clean reconnect via TopicManager must not revert Raft back to the stale in-memory default.
+    let _c2 = manager
+        .subscribe(topic_name.to_string(), sub_opts("workers", "c2", 1))
+        .await?;
+
+    let stored = resources
+        .topic
+        .get_subscription_failure_policy("workers", topic_name)
+        .await?
+        .expect("stored policy");
+    assert_eq!(stored, custom);
+
+    Ok(())
+}

@@ -219,6 +219,20 @@ impl TopicResources {
             subscription_name,
             "failure_policy",
         ]);
+        let dispatch_config_path = join_path(&[
+            BASE_TOPICS_PATH,
+            topic_name,
+            "subscriptions",
+            subscription_name,
+            "dispatch_config",
+        ]);
+        let checkpoints_path = join_path(&[
+            BASE_TOPICS_PATH,
+            topic_name,
+            "subscriptions",
+            subscription_name,
+            "checkpoints",
+        ]);
         let path = join_path(&[
             BASE_TOPICS_PATH,
             topic_name,
@@ -228,6 +242,8 @@ impl TopicResources {
 
         let _ = self.delete(&cursor_path).await;
         let _ = self.delete(&failure_policy_path).await;
+        let _ = self.delete(&dispatch_config_path).await;
+        let _ = self.delete(&checkpoints_path).await;
         self.delete(&path).await?;
 
         Ok(())
@@ -651,6 +667,33 @@ pub(crate) fn topic_from_schema_config_key(key: &str) -> Option<&str> {
         .map(|_| &key[SCHEMA_BINDINGS_PREFIX.len() - 1..])
 }
 
+/// Kind of per-subscription configuration key stored under `/topics/.../subscriptions/{sub}/`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubscriptionConfigKind {
+    FailurePolicy,
+    DispatchConfig,
+}
+
+/// Parse `/topics/{ns}/{topic}/subscriptions/{sub}/(failure_policy|dispatch_config)`
+/// into `(topic_with_leading_slash, subscription_name, kind)`.
+pub(crate) fn parse_subscription_config_key(
+    key: &str,
+) -> Option<(String, &str, SubscriptionConfigKind)> {
+    let rest = key.strip_prefix(BASE_TOPICS_PATH)?.strip_prefix('/')?;
+    let (rest, kind) = if let Some(prefix) = rest.strip_suffix("/failure_policy") {
+        (prefix, SubscriptionConfigKind::FailurePolicy)
+    } else if let Some(prefix) = rest.strip_suffix("/dispatch_config") {
+        (prefix, SubscriptionConfigKind::DispatchConfig)
+    } else {
+        return None;
+    };
+    let (topic, sub) = rest.rsplit_once("/subscriptions/")?;
+    if topic.is_empty() || sub.is_empty() || sub.contains('/') {
+        return None;
+    }
+    Some((format!("/{}", topic), sub, kind))
+}
+
 /// Schema binding of a topic: subject plus validation settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TopicSchemaConfig {
@@ -751,6 +794,52 @@ mod tests {
                 .await
                 .unwrap(),
             Some(5)
+        );
+    }
+
+    #[test]
+    fn parse_subscription_config_key_parses_only_policy_and_dispatch_config() {
+        assert_eq!(
+            parse_subscription_config_key(
+                "/topics/default/orders/subscriptions/sub-a/failure_policy"
+            ),
+            Some((
+                "/default/orders".to_string(),
+                "sub-a",
+                SubscriptionConfigKind::FailurePolicy
+            ))
+        );
+        assert_eq!(
+            parse_subscription_config_key(
+                "/topics/default/orders-part-0/subscriptions/workers/dispatch_config"
+            ),
+            Some((
+                "/default/orders-part-0".to_string(),
+                "workers",
+                SubscriptionConfigKind::DispatchConfig
+            ))
+        );
+        assert_eq!(
+            parse_subscription_config_key("/topics/default/orders/subscriptions/sub-a/cursor"),
+            None
+        );
+        assert_eq!(
+            parse_subscription_config_key("/topics/default/orders/producers/p1"),
+            None
+        );
+        assert_eq!(
+            parse_subscription_config_key("/topics/default/orders/subscriptions//failure_policy"),
+            None
+        );
+        assert_eq!(
+            parse_subscription_config_key(
+                "/topics/default/orders/subscriptions/a/b/failure_policy"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_subscription_config_key("/topics//subscriptions/sub-a/failure_policy"),
+            None
         );
     }
 }

@@ -937,16 +937,19 @@ pub async fn seek_subscription(
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ReplayDlqParams {
-    /// Target topic path to republish dead-lettered messages into, e.g. "/default/orders"
+    /// Target topic path to republish matching dead-lettered messages into, e.g. "/default/orders".
+    /// All active subscriptions on this topic will receive the replayed messages.
     pub topic: String,
-    /// Subscription name associated with the dead-letter queue
+    /// Subscription name whose dead-letter entries should be replayed.
+    /// Shared DLQs are filtered by `x-original-subscription` (and `x-original-topic`).
     pub subscription: String,
     /// Optional explicit DLQ topic path (defaults to subscription failure policy's DLQ)
     pub dlq_topic: Option<String>,
-    /// Maximum number of messages to replay (default: 100)
+    /// Maximum number of matching messages to replay (default: 100)
     #[serde(default = "default_sample_size")]
     pub max_messages: u32,
-    /// Starting offset in the DLQ topic (default: 0)
+    /// Starting offset in the DLQ topic (default: 0). Original DLQ entries are retained,
+    /// so pass `last_replayed_offset + 1` on subsequent runs to avoid duplicates.
     #[serde(default)]
     pub start_offset: u64,
     /// Must be true to republish DLQ messages onto the live topic
@@ -968,13 +971,23 @@ pub async fn replay_dlq(client: &Arc<AdminGrpcClient>, params: ReplayDlqParams) 
         start_offset: params.start_offset,
     };
     match client.replay_dlq(req).await {
-        Ok(resp) => format!(
-            "Replayed {} message(s) from '{}' -> '{}' (last_replayed_offset={})",
-            resp.replayed_count,
-            resp.source_dlq_topic,
-            resp.target_topic,
-            resp.last_replayed_offset
-        ),
+        Ok(resp) => {
+            let next = if resp.replayed_count > 0 {
+                format!(", next_start_offset={}", resp.last_replayed_offset + 1)
+            } else {
+                String::new()
+            };
+            format!(
+                "Replayed {} message(s) from '{}' -> '{}' (last_replayed_offset={}{}). Note: all subscriptions on '{}' will receive replayed messages; DLQ entries are retained in '{}'.",
+                resp.replayed_count,
+                resp.source_dlq_topic,
+                resp.target_topic,
+                resp.last_replayed_offset,
+                next,
+                resp.target_topic,
+                resp.source_dlq_topic
+            )
+        }
         Err(e) => format!("Error replaying DLQ: {}", e),
     }
 }
