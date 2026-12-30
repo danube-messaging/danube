@@ -12,11 +12,7 @@ pub struct ClusterActionRequest {
     pub action: String,    // unload | activate
     pub broker_id: String, // required for both
     // unload-only params (optional)
-    pub max_parallel: Option<u32>,
-    pub namespaces_include: Option<Vec<String>>,
-    pub namespaces_exclude: Option<Vec<String>>,
     pub dry_run: Option<bool>,
-    pub timeout_seconds: Option<u32>,
     // activate-only params (optional)
     pub reason: Option<String>,
 }
@@ -45,28 +41,14 @@ pub async fn cluster_actions(
 
     let res = match action.as_str() {
         "unload" => {
-            let max_parallel = req.max_parallel.unwrap_or(1);
-            let namespaces_include = req.namespaces_include.unwrap_or_default();
-            let namespaces_exclude = req.namespaces_exclude.unwrap_or_default();
             let dry_run = req.dry_run.unwrap_or(false);
-            let timeout_seconds = req.timeout_seconds.unwrap_or(60);
             info!(
                 target = "gateway",
-                "cluster_actions unload request: broker_id={}, max_parallel={}, namespaces_include={:?}, namespaces_exclude={:?}, dry_run={}, timeout_seconds={}",
-                req.broker_id,
-                max_parallel,
-                namespaces_include,
-                namespaces_exclude,
-                dry_run,
-                timeout_seconds
+                "cluster_actions unload request: broker_id={}, dry_run={}", req.broker_id, dry_run
             );
             let request = danube_core::admin_proto::UnloadBrokerRequest {
                 broker_id: req.broker_id.clone(),
-                max_parallel,
-                namespaces_include,
-                namespaces_exclude,
                 dry_run,
-                timeout_seconds,
                 ..Default::default()
             };
             state.client.unload_broker(request).await.map(|r| {

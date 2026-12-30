@@ -236,7 +236,7 @@ fn mcp_legacy_initialize_handshake_still_works() {
         let tools = tools["result"]["tools"]
             .as_array()
             .unwrap_or_else(|| panic!("{version}: tools/list failed: {tools}"));
-        assert_eq!(tools.len(), 75, "{version}: tool count");
+        assert_eq!(tools.len(), 76, "{version}: tool count");
         assert!(
             tools.iter().all(|t| t["annotations"].is_object()),
             "{version}: every tool carries annotations"
@@ -320,8 +320,8 @@ fn mcp_tools_discovery() {
 
     assert_eq!(
         tools.len(),
-        75,
-        "Expected 75 tools, found {}. Full list: {:?}",
+        76,
+        "Expected 76 tools, found {}. Full list: {:?}",
         tools.len(),
         tools.iter().map(|t| t["name"].as_str()).collect::<Vec<_>>()
     );

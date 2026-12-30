@@ -1,8 +1,10 @@
 //! Broker admin gRPC service (`BrokerAdmin`).
 //!
 //! - `drain`: take a broker out of service and back (`broker unload`, `broker activate`)
+//! - `advice`: what the balance report recommends
 //! - `balance`: load per broker and manual rebalance, answered by the leader only
 
+mod advice;
 mod balance;
 mod drain;
 

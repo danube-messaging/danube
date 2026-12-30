@@ -3,6 +3,26 @@
 
 **A new load manager: add brokers and the topics spread out in minutes, with a dry run that shows exactly what will move. Producers and consumers now follow a topic that moves.**
 
+### 🎛️ Four settings instead of twelve
+
+```bash
+danube cluster load-manager --mode auto --pace normal
+danube cluster load-manager --pin /default/payments
+```
+
+* `--mode advise` (default) shows what to move, `--mode auto` also moves it.
+* `--pace slow|normal|fast` sets how many topics move at once.
+* `--pin` and `--unpin` keep a topic or a namespace where it is.
+* `--failover-delay-seconds` stays. Values under 32 are refused, because they had no effect.
+* `danube apply` refuses unknown `load_manager` fields. It ignored them before.
+
+### 🧭 Advice, and moving one topic
+
+* `danube broker balance` starts with what to do, for example that one topic is 80% of the load of a broker and needs more partitions. It lists CPU, memory and the busiest topics of each broker.
+* `danube topic move /default/orders --to <broker-id>` moves one topic to a chosen broker. It checks the target first. The MCP tool is `move_topic`.
+* The console shows the same advice, and the progress of a rebalance with a button to cancel it.
+* `danube cluster node add`, `promote` and `remove` work on any broker. They failed unless sent to the leader.
+
 ### 🚚 Rebalancing that finishes
 
 * `danube broker rebalance --dry-run` shows the whole plan, with the load variation before and after. The same planner runs manual and automatic rebalances.
@@ -28,7 +48,6 @@
 
 * A broker drained with `danube broker unload` stays drained after a restart, until `danube broker activate`.
 * A broker stopped with SIGTERM comes back active, and hands over its last topic before it exits.
-* `unload` with a namespace filter moves those topics and leaves the broker active, instead of stuck in `draining`.
 * `unload` and `activate` refuse an unknown broker id. `activate` refuses a `--role lakehouse` node.
 
 ### 📈 Load that matches reality
@@ -36,7 +55,7 @@
 * In containers, CPU is measured against the container's limit, and memory no longer counts the page cache. A broker that writes a lot of data no longer looks full.
 * Disk and network are real rates. Traffic sent to consumers counts, so a topic with many subscriptions is seen as the load it is.
 * Load reports stay under 8 KB, also with 10,000 topics.
-* `danube_cluster_imbalance_cv` is updated every 10 seconds, also while automatic rebalancing is off.
+* `danube_cluster_imbalance_cv` is updated every 5 seconds, also while automatic rebalancing is off.
 
 ### 🩹 Missed events repaired
 
@@ -46,8 +65,13 @@
 
 * The stored broker state has a new format and the old one is not read. Drain brokers again after the upgrade if they must stay drained.
 * Load reports have a new format too. Keep automatic rebalancing off until every broker is upgraded.
-* These `cluster load-manager` settings have no effect any more: assignment strategy, check interval, moves per hour, cooldown, minimum brokers and minimum topic age. The profile is now the pace of a rebalance.
-* The rebalance response of the admin API and the console gateway has new fields. Upgrade the CLI and the console together with the brokers.
+* The old load manager settings are gone and not converted. Set the mode, pace, pins and failover delay again after the upgrade, and update your `danube apply` manifests, Helm values and recovery files:
+  * `rebalancing.enabled: true` is now `mode: auto`.
+  * `aggressiveness` `conservative`, `balanced` and `aggressive` are now `pace` `slow`, `normal` and `fast`.
+  * `blacklist_topics` is now `pinned_topics`.
+  * Remove the assignment strategy, report interval, check interval, moves per hour, cooldown, minimum brokers and minimum topic age.
+* `broker unload` lost `--max-parallel` and `--timeout-seconds`, which did nothing, and the namespace filters. Use `danube topic move` for single topics.
+* The admin API and the console gateway have new fields. Upgrade the CLI and the console together with the brokers.
 <!-- Unreleased END -->
 
 <!-- v0.22.1 START -->

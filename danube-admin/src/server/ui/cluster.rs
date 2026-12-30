@@ -211,7 +211,11 @@ pub struct ClusterBalanceInfo {
     pub min_load: f64,
     pub std_deviation: f64,
     pub broker_count: u32,
-    pub assignment_strategy: String,
+    pub balanced: bool,
+    /// What to do. The first line is a summary.
+    pub advice: Vec<String>,
+    pub mode: String,
+    pub pace: String,
     pub brokers: Vec<BrokerLoadInfo>,
 }
 
@@ -222,6 +226,17 @@ pub struct BrokerLoadInfo {
     pub topic_count: u32,
     pub is_overloaded: bool,
     pub is_underloaded: bool,
+    /// The broker reported its load lately.
+    pub reporting: bool,
+    pub cpu_percent: Option<f64>,
+    pub memory_percent: Option<f64>,
+    pub top_topics: Vec<TopicLoadInfo>,
+}
+
+#[derive(Serialize)]
+pub struct TopicLoadInfo {
+    pub topic_name: String,
+    pub load: f64,
 }
 
 pub async fn cluster_balance(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -238,6 +253,17 @@ pub async fn cluster_balance(State(state): State<Arc<AppState>>) -> impl IntoRes
                     topic_count: b.topic_count,
                     is_overloaded: b.is_overloaded,
                     is_underloaded: b.is_underloaded,
+                    reporting: b.reporting,
+                    cpu_percent: b.cpu_percent,
+                    memory_percent: b.memory_percent,
+                    top_topics: b
+                        .top_topics
+                        .into_iter()
+                        .map(|t| TopicLoadInfo {
+                            topic_name: t.topic_name,
+                            load: t.load,
+                        })
+                        .collect(),
                 })
                 .collect();
             let info = ClusterBalanceInfo {
@@ -247,18 +273,15 @@ pub async fn cluster_balance(State(state): State<Arc<AppState>>) -> impl IntoRes
                 min_load: res.min_load,
                 std_deviation: res.std_deviation,
                 broker_count: res.broker_count,
-                assignment_strategy: res.assignment_strategy,
+                balanced: res.balanced,
+                advice: res.advice,
+                mode: res.mode,
+                pace: res.pace,
                 brokers,
             };
             Json(info).into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({
-                "error": e.to_string()
-            })),
-        )
-            .into_response(),
+        Err(e) => bad_gateway(e),
     }
 }
 
@@ -322,12 +345,51 @@ pub async fn cluster_rebalance(
             })
             .into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => bad_gateway(e),
     }
+}
+
+#[derive(Serialize)]
+pub struct RebalanceStatusDto {
+    pub running: bool,
+    /// "manual" or "auto". Empty when there was no rebalance.
+    pub trigger: String,
+    pub planned: u32,
+    pub in_progress: u32,
+    pub moved: u32,
+    pub skipped: u32,
+    pub message: String,
+}
+
+pub async fn cluster_rebalance_status(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match get_leader_client(&state).await.rebalance_status().await {
+        Ok(status) => Json(RebalanceStatusDto {
+            running: status.running,
+            trigger: status.trigger,
+            planned: status.planned,
+            in_progress: status.in_progress,
+            moved: status.moved,
+            skipped: status.skipped,
+            message: status.message,
+        })
+        .into_response(),
+        Err(e) => bad_gateway(e),
+    }
+}
+
+pub async fn cluster_rebalance_cancel(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    match get_leader_client(&state).await.cancel_rebalance().await {
+        Ok(res) => Json(serde_json::json!({ "cancelled": res.cancelled })).into_response(),
+        Err(e) => bad_gateway(e),
+    }
+}
+
+fn bad_gateway(error: anyhow::Error) -> axum::response::Response {
+    (
+        axum::http::StatusCode::BAD_GATEWAY,
+        Json(serde_json::json!({ "error": error.to_string() })),
+    )
+        .into_response()
 }
 
 async fn get_leader_client(state: &AppState) -> crate::core::AdminGrpcClient {

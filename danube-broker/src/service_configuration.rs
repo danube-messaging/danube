@@ -374,6 +374,9 @@ impl ServiceConfiguration {
             self.storage = storage;
         }
         if let Some(load_manager) = recovery.load_manager {
+            load_manager
+                .validate()
+                .map_err(|e| anyhow::anyhow!("invalid load_manager section: {e}"))?;
             self.load_manager = Some(load_manager);
         }
         if let Some(auth) = recovery.auth {

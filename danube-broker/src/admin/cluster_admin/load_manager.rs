@@ -1,9 +1,7 @@
-//! `cluster load-manager`: the assignment strategy and rebalancing settings.
+//! `cluster load-manager`: change the load manager settings.
 
 use crate::admin::DanubeAdminImpl;
-use crate::danube_service::load_manager::config::{
-    AssignmentStrategy, LoadManagerConfig, RebalancingAggressiveness,
-};
+use crate::danube_service::load_manager::config::{LoadManagerConfig, Mode, Pace};
 use crate::security::authn::get_security_context;
 use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::admin_proto::{ConfigureLoadManagerRequest, ConfigureLoadManagerResponse};
@@ -29,53 +27,7 @@ pub(super) async fn configure_load_manager(
 
     let mut cfg = cluster.load_manager.current_config();
 
-    if let Some(ref strategy_str) = req.assignment_strategy {
-        cfg.assignment_strategy =
-            AssignmentStrategy::from_str_name(strategy_str).map_err(Status::invalid_argument)?;
-    }
-    if let Some(interval) = req.load_report_interval_seconds {
-        if interval == 0 {
-            return Err(Status::invalid_argument(
-                "load_report_interval_seconds must be greater than 0",
-            ));
-        }
-        cfg.load_report_interval_seconds = interval;
-    }
-    if let Some(enabled) = req.rebalancing_enabled {
-        cfg.rebalancing.enabled = enabled;
-    }
-    if let Some(ref profile_str) = req.rebalancing_profile {
-        let agg = RebalancingAggressiveness::from_str_name(profile_str)
-            .map_err(Status::invalid_argument)?;
-        cfg.rebalancing.apply_profile(agg);
-    }
-    if let Some(interval) = req.check_interval_seconds {
-        if interval == 0 {
-            return Err(Status::invalid_argument(
-                "check_interval_seconds must be greater than 0",
-            ));
-        }
-        cfg.rebalancing.check_interval_seconds = interval;
-    }
-    if let Some(max_moves) = req.max_moves_per_hour {
-        cfg.rebalancing.max_moves_per_hour = max_moves as usize;
-    }
-    if let Some(cooldown) = req.cooldown_seconds {
-        cfg.rebalancing.cooldown_seconds = cooldown;
-    }
-    if let Some(min_brokers) = req.min_brokers_for_rebalance {
-        cfg.rebalancing.min_brokers_for_rebalance = min_brokers as usize;
-    }
-    if let Some(min_age) = req.min_topic_age_seconds {
-        cfg.rebalancing.min_topic_age_seconds = min_age;
-    }
-    if req.replace_blacklist || !req.blacklist_topics.is_empty() {
-        cfg.rebalancing.blacklist_topics = req.blacklist_topics.clone();
-    }
-    if let Some(delay) = req.failover_delay_seconds {
-        cfg.failover_delay_seconds = delay;
-    }
-
+    change(&mut cfg, req).map_err(Status::invalid_argument)?;
     admin.apply_load_manager_config(&cfg).await?;
 
     let _ = crate::audit::record_audit_event(
@@ -89,11 +41,31 @@ pub(super) async fn configure_load_manager(
 
     Ok(Response::new(ConfigureLoadManagerResponse {
         success: true,
-        message: format!(
-            "Updated LoadManager (strategy={:?}, rebalancing={}, profile={:?})",
-            cfg.assignment_strategy, cfg.rebalancing.enabled, cfg.rebalancing.aggressiveness
-        ),
+        message: format!("Updated: {}", cfg.summary()),
     }))
+}
+
+/// Apply the fields that are set.
+fn change(cfg: &mut LoadManagerConfig, req: ConfigureLoadManagerRequest) -> Result<(), String> {
+    if let Some(mode) = &req.mode {
+        cfg.mode = Mode::from_name(mode)?;
+    }
+    if let Some(pace) = &req.pace {
+        cfg.pace = Pace::from_name(pace)?;
+    }
+    if let Some(delay) = req.failover_delay_seconds {
+        cfg.failover_delay_seconds = delay;
+    }
+    if let Some(unknown) = req.unpin.iter().find(|p| !cfg.pinned_topics.contains(p)) {
+        return Err(format!("{unknown} is not pinned"));
+    }
+    cfg.pinned_topics.retain(|p| !req.unpin.contains(p));
+    for pin in req.pin {
+        if !cfg.pinned_topics.contains(&pin) {
+            cfg.pinned_topics.push(pin);
+        }
+    }
+    cfg.validate()
 }
 
 impl DanubeAdminImpl {
@@ -120,3 +92,7 @@ impl DanubeAdminImpl {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "load_manager_test.rs"]
+mod tests;

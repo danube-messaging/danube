@@ -45,14 +45,13 @@ impl DanubeMcpServer {
         Ok(Self::tool_result(output))
     }
 
-    /// Get load balance metrics for the cluster.
+    /// Show how the load is spread over the brokers, and what to do about it.
     ///
-    /// Returns Coefficient of Variation (CV), mean/max/min load, and per-broker topic counts.
-    /// CV interpretation: <20% = well balanced, 20-30% = balanced, 30-40% = imbalanced,
-    /// >40% = severely imbalanced.
+    /// The first lines are the advice of the load manager: whether the cluster is balanced,
+    /// what a rebalance would bring, and topics too hot for any broker. Then the load, CPU,
+    /// memory and busiest topics of each broker.
     ///
-    /// Use this to assess if trigger_rebalance is needed. Run before and after rebalancing
-    /// to verify improvements.
+    /// Follow the advice instead of judging the numbers.
     #[tool(annotations(
         read_only_hint = true,
         destructive_hint = false,
@@ -69,11 +68,9 @@ impl DanubeMcpServer {
     /// Side effects: Moves topics between brokers gracefully. With shared cluster storage no
     /// messages are lost. With local storage, reliable topics would leave their stored
     /// messages behind, so they stay where they are and the warnings name them.
-    /// Topics are reassigned to balance load automatically based on current broker utilization.
     ///
-    /// Always use dry_run=true first to preview which topics will move without applying changes.
-    /// Only execute when get_cluster_balance shows CV > 30%. Use after adding/removing brokers
-    /// or before maintenance windows.
+    /// Always use dry_run=true first: it shows exactly the moves that would run.
+    /// Only execute when get_cluster_balance advises it, for example after adding brokers.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,
@@ -118,7 +115,7 @@ impl DanubeMcpServer {
     /// Unload all topics from a broker to prepare for maintenance or removal.
     ///
     /// Side effects: Topics are unloaded and reassigned to other brokers automatically.
-    /// The broker goes into draining/drained mode and owns no topics after completion.
+    /// The broker stays drained, also after a restart, until activate_broker.
     ///
     /// Use this before graceful broker shutdown, rolling upgrades, or decommissioning.
     /// Always use dry_run=true first to preview which topics will be unloaded.
@@ -158,7 +155,8 @@ impl DanubeMcpServer {
     /// Activate a broker to bring it back into service after maintenance.
     ///
     /// Side effects: Changes broker state to active, making it eligible for topic assignment.
-    /// The broker will start receiving new topics during rebalancing operations.
+    /// It gets new topics at once. Existing topics move to it with trigger_rebalance, or on
+    /// their own when the load manager mode is "auto".
     ///
     /// Use this after completing maintenance on a broker that was previously unloaded.
     /// Provide a reason parameter for audit trail and operational documentation.
@@ -268,7 +266,7 @@ impl DanubeMcpServer {
     /// log replication but cannot participate in elections or quorum decisions.
     ///
     /// Workflow: Start broker with --join → add_cluster_node → promote_cluster_node →
-    /// activate_broker → trigger_rebalance. Use cluster_status to verify the node appears
+    /// trigger_rebalance. Use cluster_status to verify the node appears
     /// as a learner after this operation.
     #[tool(annotations(
         read_only_hint = false,
@@ -292,8 +290,8 @@ impl DanubeMcpServer {
     /// Side effects: The node becomes a full voter, participating in leader elections and
     /// quorum decisions. Quorum size increases (e.g., 2-node → needs 2/2, 3-node → needs 2/3).
     ///
-    /// Use cluster_status first to verify the node is a learner. After promotion, use
-    /// activate_broker to allow topic assignment.
+    /// Use cluster_status first to verify the node is a learner. A learner serves topics too:
+    /// promotion only changes who votes.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = true,
@@ -410,7 +408,10 @@ impl DanubeMcpServer {
         Ok(Self::tool_result(output))
     }
 
-    /// Configure LoadManager placement strategy and automated rebalancing live via Raft.
+    /// Change how topics are balanced: mode, pace, pinned topics and failover delay.
+    ///
+    /// Only the given settings change. export_cluster_config shows the current ones.
+    /// Mode "auto" lets the cluster move topics on its own.
     #[tool(annotations(
         read_only_hint = false,
         destructive_hint = false,

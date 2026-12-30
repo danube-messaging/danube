@@ -5,8 +5,11 @@
 //! assigns the target and removes the marker. If the leader changes, the reconciler
 //! finishes the move.
 
+use std::time::Duration;
+
 use anyhow::Result;
 use danube_core::metadata::{MetaOptions, MetadataStore};
+use tokio::time::{sleep, Instant};
 use tracing::info;
 
 use super::planner::PlannedMove;
@@ -14,6 +17,8 @@ use super::LoadManager;
 use crate::resources::cluster::{new_marker_id, BrokerState};
 use crate::resources::{BASE_BROKER_PATH, BASE_REGISTER_PATH, BASE_UNASSIGNED_PATH};
 use crate::utils::join_path;
+
+const CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, PartialEq)]
 pub(super) enum StartedMove {
@@ -55,6 +60,37 @@ impl LoadManager {
         Ok(StartedMove::Started)
     }
 
+    /// Move one topic for an admin. `Err` in the result says why nothing was done.
+    /// Otherwise the broker that serves the topic now, or `None` when the move is still
+    /// going on after `time_limit`.
+    pub(crate) async fn move_topic(
+        &self,
+        topic: &str,
+        from: u64,
+        to: u64,
+        time_limit: Duration,
+    ) -> Result<std::result::Result<Option<u64>, &'static str>> {
+        let mv = PlannedMove {
+            topic: topic.to_string(),
+            from,
+            to,
+            cost: 0.0,
+        };
+        if let StartedMove::Outdated(reason) = self.start_move(&mv).await? {
+            return Ok(Err(reason));
+        }
+        // Automatic rebalancing leaves a topic alone for a while after a move.
+        self.remember_move(topic);
+        let deadline = Instant::now() + time_limit;
+        while Instant::now() < deadline {
+            if self.has_finished_moving(topic).await? {
+                return Ok(Ok(self.topic_owner(topic).await));
+            }
+            sleep(CHECK_INTERVAL).await;
+        }
+        Ok(Ok(None))
+    }
+
     /// True when a broker has taken the topic over.
     pub(super) async fn has_finished_moving(&self, topic: &str) -> Result<bool> {
         let marker = self
@@ -81,3 +117,7 @@ impl LoadManager {
 fn marker_path(topic: &str) -> String {
     join_path(&[BASE_UNASSIGNED_PATH, topic])
 }
+
+#[cfg(test)]
+#[path = "moves_test.rs"]
+mod tests;

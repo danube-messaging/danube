@@ -11,8 +11,9 @@ use danube_raft::Raft;
 use tokio::time::{self, Duration};
 use tracing::{debug, info, warn};
 
+use super::load_manager::config::LOAD_REPORT_INTERVAL;
 use super::load_report::LoadReporter;
-use super::{storage_apply, ClusterServices, DanubeService, LoadManager};
+use super::{storage_apply, ClusterServices, DanubeService};
 use crate::{
     broker_service::BrokerService, metadata_storage::MetadataStorage,
     resources::BASE_BROKER_LOAD_PATH, utils::join_path, watchers,
@@ -56,7 +57,6 @@ impl DanubeService {
         tokio::spawn(post_load_reports(
             Arc::clone(&self.broker),
             self.meta_store.clone(),
-            cluster.load_manager.clone(),
         ));
 
         // Broker watcher (watches for topic assignment/unload events)
@@ -69,11 +69,7 @@ impl DanubeService {
 }
 
 /// Publish this broker's load at `/cluster/load/{broker_id}`, every report interval.
-async fn post_load_reports(
-    broker_service: Arc<BrokerService>,
-    meta_store: MetadataStorage,
-    load_manager: LoadManager,
-) {
+async fn post_load_reports(broker_service: Arc<BrokerService>, meta_store: MetadataStorage) {
     let broker_id = broker_service.broker_id;
     let path = join_path(&[BASE_BROKER_LOAD_PATH, &broker_id.to_string()]);
     let mut reporter = LoadReporter::new(broker_id);
@@ -87,12 +83,7 @@ async fn post_load_reports(
         if let Err(e) = posted {
             warn!(broker_id, error = %e, "unable to post the load report");
         }
-        // Read the interval every second, so a new setting applies at once.
-        let mut waited = Duration::ZERO;
-        while waited < load_manager.report_interval() {
-            time::sleep(Duration::from_secs(1)).await;
-            waited += Duration::from_secs(1);
-        }
+        time::sleep(LOAD_REPORT_INTERVAL).await;
     }
 }
 

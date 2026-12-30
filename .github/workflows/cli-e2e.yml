@@ -126,20 +126,19 @@ jobs:
             --rotate-max-bytes 268435456 \
             --flush-interval-ms 10
           $ADMIN_BIN cluster load-manager \
-            --assignment-strategy balanced \
-            --load-report-interval-seconds 15 \
-            --rebalance true \
-            --profile aggressive
+            --mode auto --pace fast --pin /default/pinned
           $ADMIN_BIN cluster storage shared-fs --root ./danube-data/shared-fs
           $ADMIN_BIN cluster storage show
           sleep 1
 
           # Inspection commands print only their own section
-          $ADMIN_BIN cluster storage show | grep -q "shared_fs"
-          if $ADMIN_BIN cluster storage show | grep -q "load_manager"; then
+          # (grep reads a file: `grep -q` on a pipe quits while the command still prints)
+          $ADMIN_BIN cluster storage show > temp/storage_show.txt
+          grep -q "shared_fs" temp/storage_show.txt
+          if grep -q "load_manager" temp/storage_show.txt; then
             echo "FAIL: storage show must not print load_manager"; exit 1
           fi
-          $ADMIN_BIN cluster load-manager | grep -q "assignment_strategy"
+          $ADMIN_BIN cluster load-manager | grep -q "mode: auto"
           if $ADMIN_BIN cluster load-manager | grep -q "storage:"; then
             echo "FAIL: load-manager must not print storage"; exit 1
           fi
@@ -152,11 +151,11 @@ jobs:
           grep -q "./danube-data/shared-fs" temp/exported_recovery.yaml
           grep -q "./danube-data/broker-1/custom-wal" temp/exported_recovery.yaml
           grep -q "1440" temp/exported_recovery.yaml
-          grep -q "balanced" temp/exported_recovery.yaml
-          grep -q "aggressive" temp/exported_recovery.yaml
+          grep -q "pace: fast" temp/exported_recovery.yaml
+          grep -q "/default/pinned" temp/exported_recovery.yaml
 
           $ADMIN_BIN cluster export-config --format json > temp/exported_recovery.json
-          jq -e '.storage.mode == "shared_fs" and .storage.durable.root == "./danube-data/shared-fs" and .storage.local_wal_root == "./danube-data/broker-1/custom-wal" and .storage.local_retention.time_minutes == 1440 and .storage.wal.rotation.max_bytes == 268435456 and .load_manager.assignment_strategy == "balanced" and .load_manager.load_report_interval_seconds == 15 and .load_manager.rebalancing.enabled == true and .load_manager.rebalancing.aggressiveness == "aggressive"' temp/exported_recovery.json
+          jq -e '.storage.mode == "shared_fs" and .storage.durable.root == "./danube-data/shared-fs" and .storage.local_wal_root == "./danube-data/broker-1/custom-wal" and .storage.local_retention.time_minutes == 1440 and .storage.wal.rotation.max_bytes == 268435456 and .load_manager.mode == "auto" and .load_manager.pace == "fast" and .load_manager.pinned_topics == ["/default/pinned"]' temp/exported_recovery.json
           echo "✅ Dynamic cluster configuration & break-glass export-config verified"
 
           # 3. Verify declarative desired-state dry-run & apply with cluster blocks and stream intents
@@ -164,11 +163,9 @@ jobs:
           shared_fs:
             root: ./danube-data/shared-fs
           load_manager:
-            assignment_strategy: weighted_load
-            load_report_interval_seconds: 10
-            rebalancing:
-              enabled: true
-              aggressiveness: conservative
+            mode: advise
+            pace: slow
+            failover_delay_seconds: 60
           namespaces:
             - agentic-e2e
           topics:
@@ -184,7 +181,11 @@ jobs:
           TOPICS_OUT=$($ADMIN_BIN topic list --namespace agentic-e2e --output json)
           echo "$TOPICS_OUT" | grep -q "/agentic-e2e/tasks"
           echo "$TOPICS_OUT" | grep -q "/agentic-e2e/events"
-          $ADMIN_BIN cluster export-config --format json | jq -e '.load_manager.assignment_strategy == "weighted_load" and .load_manager.rebalancing.aggressiveness == "conservative"'
+          $ADMIN_BIN cluster export-config --format json | jq -e '.load_manager == {"mode": "advise", "pace": "slow", "pinned_topics": [], "failover_delay_seconds": 60}'
+          printf 'load_manager:\n  assignment_strategy: fair\n' > temp/old_settings.yaml
+          if $ADMIN_BIN apply -f temp/old_settings.yaml; then
+            echo "FAIL: apply must refuse unknown load_manager fields"; exit 1
+          fi
           echo "✅ Declarative apply with cluster config & canonical intents verified"
 
       - name: Test a subscription far behind, reconnecting under the same name (#255)

@@ -25,6 +25,9 @@ impl tonic::service::Interceptor for BearerToken {
 type BrokerAdminClient = admin::broker_admin_client::BrokerAdminClient<
     tonic::service::interceptor::InterceptedService<Channel, BearerToken>,
 >;
+type ClusterAdminClient = admin::cluster_admin_client::ClusterAdminClient<
+    tonic::service::interceptor::InterceptedService<Channel, BearerToken>,
+>;
 type TopicAdminClient = admin::topic_admin_client::TopicAdminClient<
     tonic::service::interceptor::InterceptedService<Channel, BearerToken>,
 >;
@@ -150,6 +153,13 @@ impl AdminGrpcClient {
 
     fn topic_admin(&self) -> TopicAdminClient {
         admin::topic_admin_client::TopicAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        )
+    }
+
+    fn cluster_admin(&self) -> ClusterAdminClient {
+        admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
             self.channel.clone(),
             self.auth_interceptor(),
         )
@@ -293,36 +303,33 @@ impl AdminGrpcClient {
     }
 
     pub async fn add_node(&self, req: admin::AddNodeRequest) -> Result<admin::AddNodeResponse> {
-        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.add_node(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.cluster_admin();
+            async move { client.add_node(req).await }
+        })
+        .await
     }
 
     pub async fn promote_node(
         &self,
         req: admin::PromoteNodeRequest,
     ) -> Result<admin::PromoteNodeResponse> {
-        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.promote_node(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.cluster_admin();
+            async move { client.promote_node(req).await }
+        })
+        .await
     }
 
     pub async fn remove_node(
         &self,
         req: admin::RemoveNodeRequest,
     ) -> Result<admin::RemoveNodeResponse> {
-        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.remove_node(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.cluster_admin();
+            async move { client.remove_node(req).await }
+        })
+        .await
     }
 
     pub async fn join_cluster(
@@ -594,6 +601,17 @@ impl AdminGrpcClient {
         );
         let fut = async move { client.unload_topic(req).await };
         self.execute_with_timeout(fut).await
+    }
+
+    pub async fn move_topic(
+        &self,
+        req: admin::MoveTopicRequest,
+    ) -> Result<admin::MoveTopicResponse> {
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.topic_admin();
+            async move { client.move_topic(req).await }
+        })
+        .await
     }
 
     pub async fn update_topic_storage_mode(

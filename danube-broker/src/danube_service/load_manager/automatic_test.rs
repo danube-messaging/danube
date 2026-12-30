@@ -9,9 +9,9 @@ async fn uneven_cluster() -> TestCluster {
     c
 }
 
-fn enabled() -> RebalancingConfig {
-    RebalancingConfig {
-        enabled: true,
+fn auto() -> LoadManagerConfig {
+    LoadManagerConfig {
+        mode: Mode::Auto,
         ..Default::default()
     }
 }
@@ -20,7 +20,7 @@ async fn new_watch(c: &TestCluster) -> Watch {
     Watch::new(&c.lm.view().await.unwrap())
 }
 
-async fn due(c: &TestCluster, watch: &mut Watch, config: &RebalancingConfig) -> Option<usize> {
+async fn due(c: &TestCluster, watch: &mut Watch, config: &LoadManagerConfig) -> Option<usize> {
     let view = c.lm.view().await.unwrap();
     let balance = Balance::of(&view);
     let moves = c.lm.due_moves(watch, &view, &balance, config).await;
@@ -30,7 +30,7 @@ async fn due(c: &TestCluster, watch: &mut Watch, config: &RebalancingConfig) -> 
 /// Some time passes. The brokers `reporting` keep sending load reports.
 async fn wait_reports(c: &TestCluster, intervals: u32, reporting: &[u64]) {
     for _ in 0..intervals {
-        tokio::time::advance(c.lm.report_interval()).await;
+        tokio::time::advance(LOAD_REPORT_INTERVAL).await;
         c.report_idle(reporting);
     }
 }
@@ -39,21 +39,18 @@ async fn wait_reports(c: &TestCluster, intervals: u32, reporting: &[u64]) {
 async fn an_imbalance_must_last() {
     let c = uneven_cluster().await;
     let mut watch = new_watch(&c).await;
-    assert_eq!(due(&c, &mut watch, &enabled()).await, None);
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
     wait_reports(&c, 2, &[1, 2]).await;
-    assert_eq!(due(&c, &mut watch, &enabled()).await, None);
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
     wait_reports(&c, 1, &[1, 2]).await;
-    assert!(due(&c, &mut watch, &enabled()).await.unwrap() >= 8);
+    assert!(due(&c, &mut watch, &auto()).await.unwrap() >= 8);
 }
 
 #[tokio::test(start_paused = true)]
 async fn nothing_moves_when_automatic_rebalancing_is_off() {
     let c = uneven_cluster().await;
     let mut watch = new_watch(&c).await;
-    let off = RebalancingConfig {
-        enabled: false,
-        ..Default::default()
-    };
+    let off = LoadManagerConfig::default();
     for _ in 0..3 {
         assert_eq!(due(&c, &mut watch, &off).await, None);
         wait_reports(&c, 3, &[1, 2]).await;
@@ -66,13 +63,13 @@ async fn a_new_broker_is_used_as_soon_as_it_reports() {
     c.assign_many(1, "t", 20).await;
     c.report_idle(&[1]);
     let mut watch = new_watch(&c).await;
-    assert_eq!(due(&c, &mut watch, &enabled()).await, None);
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
 
     c.register(2).await;
-    assert_eq!(due(&c, &mut watch, &enabled()).await, None);
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
     // The new leader wait is over, and the broker sends its first report.
     wait_reports(&c, 1, &[1, 2]).await;
-    assert!(due(&c, &mut watch, &enabled()).await.is_some());
+    assert!(due(&c, &mut watch, &auto()).await.is_some());
 }
 
 /// Broker 3 is registered but never reports.
@@ -81,12 +78,12 @@ async fn one_silent_broker_does_not_block() {
     let c = uneven_cluster().await;
     c.register(3).await;
     let mut watch = new_watch(&c).await;
-    assert_eq!(due(&c, &mut watch, &enabled()).await, None);
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
     wait_reports(&c, 2, &[1, 2]).await;
-    assert_eq!(due(&c, &mut watch, &enabled()).await, None);
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
     wait_reports(&c, 3, &[1, 2]).await;
 
-    assert!(due(&c, &mut watch, &enabled()).await.is_some());
+    assert!(due(&c, &mut watch, &auto()).await.is_some());
     assert!(watch.reported.contains("silent brokers [3]"));
 }
 
@@ -98,9 +95,9 @@ async fn topics_that_should_stay_are_left_out() {
         c.put(&format!("/topics/default/t-{i}/delivery"), strategy)
             .await;
     }
-    let config = RebalancingConfig {
-        blacklist_topics: (3..6).map(|i| format!("/default/t-{i}")).collect(),
-        ..enabled()
+    let config = LoadManagerConfig {
+        pinned_topics: (3..6).map(|i| format!("/default/t-{i}")).collect(),
+        ..auto()
     };
     for i in 6..9 {
         let topic = format!("/default/t-{i}");

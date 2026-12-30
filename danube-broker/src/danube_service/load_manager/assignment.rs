@@ -61,7 +61,7 @@ fn target_of_marker(view: &ClusterView, topic: &str, marker: &Value) -> Target {
             if from.map_or(false, |f| view.is_registered(f)) {
                 return Target::NotYet;
             }
-            choose_broker(view, topic, from, None)
+            to.or_else(|| choose_broker(view, topic, from, None))
         }
         Some("rebalance") => to.or_else(|| choose_broker(view, topic, from, None)),
         // The source broker restarted during its unload: give it back.

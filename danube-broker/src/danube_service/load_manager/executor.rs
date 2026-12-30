@@ -200,7 +200,7 @@ impl LoadManager {
                 Some(_) => {}
                 None => {
                     while problems < MAX_PROBLEMS_IN_A_ROW
-                        && moving.len() < pace.parallel
+                        && moving.len() < pace.parallel()
                         && pace.allows_another(&mut starts)
                     {
                         let Some(mv) = run.moves.pop_front() else {
@@ -242,10 +242,7 @@ impl LoadManager {
         for (mv, started) in std::mem::take(moving) {
             if matches!(self.has_finished_moving(&mv.topic).await, Ok(true)) {
                 *problems = 0;
-                self.moved_at
-                    .lock()
-                    .expect("moved topics lock")
-                    .insert(mv.topic, Instant::now());
+                self.remember_move(&mv.topic);
                 run.update(|status| {
                     status.moved += 1;
                     let trigger = status.trigger.name();
@@ -260,6 +257,11 @@ impl LoadManager {
                 moving.push((mv, started));
             }
         }
+    }
+
+    pub(super) fn remember_move(&self, topic: &str) {
+        let mut moved = self.moved_at.lock().expect("moved topics lock");
+        moved.insert(topic.to_string(), Instant::now());
     }
 
     /// Topics that moved less than `time` ago. Forgets the older ones.

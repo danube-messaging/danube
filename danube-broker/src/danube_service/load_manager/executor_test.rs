@@ -35,7 +35,7 @@ async fn a_run_balances_the_cluster_and_loses_no_topic() {
     let moves = planned(&c).await;
     let count = moves.len();
 
-    let status = run(&c, moves, Pace::FAST, true).await;
+    let status = run(&c, moves, Pace::Fast, true).await;
 
     assert_eq!((status.moved, status.skipped), (count, 0));
     assert_eq!(status.message, "finished");
@@ -48,7 +48,7 @@ async fn a_run_balances_the_cluster_and_loses_no_topic() {
 /// The source never seals its topics, so no move finishes.
 #[tokio::test]
 async fn a_run_stays_within_its_pace() {
-    for (pace, expected) in [(Pace::SLOW, 1), (Pace::NORMAL, 4), (Pace::FAST, 16)] {
+    for (pace, expected) in [(Pace::Slow, 1), (Pace::Normal, 4), (Pace::Fast, 16)] {
         let c = uneven_cluster(60).await;
         let permit = c.lm.start_run(Trigger::Auto, planned(&c).await).unwrap();
         let _ = timeout(
@@ -72,7 +72,7 @@ async fn a_move_that_no_longer_makes_sense_is_skipped() {
         .await
         .unwrap();
 
-    let status = run(&c, moves, Pace::FAST, true).await;
+    let status = run(&c, moves, Pace::Fast, true).await;
 
     assert_eq!((status.moved, status.skipped), (count - 1, 1));
 }
@@ -85,7 +85,7 @@ async fn a_run_stops_after_repeated_problems() {
     let moves = planned(&c).await;
     c.drain(2).await;
 
-    let status = run(&c, moves, Pace::FAST, true).await;
+    let status = run(&c, moves, Pace::Fast, true).await;
 
     assert_eq!(status.moved, 0);
     assert_eq!(status.skipped, MAX_PROBLEMS_IN_A_ROW as usize);
@@ -99,14 +99,14 @@ async fn a_topic_that_is_already_moving_is_left_alone() {
     let moves = vec![planned(&c).await.remove(0)];
     let marker = json!({"reason": "unload", "from_broker": 1, "ready": false, "id": "x"});
     let key = c.queue(&moves[0].topic, marker.clone()).await;
-    assert_eq!(run(&c, moves, Pace::FAST, true).await.skipped, 1);
+    assert_eq!(run(&c, moves, Pace::Fast, true).await.skipped, 1);
     assert_eq!(c.get(&key).await, Some(marker));
 }
 
 #[tokio::test]
 async fn a_run_stops_when_leadership_is_lost() {
     let c = uneven_cluster(10).await;
-    let status = run(&c, planned(&c).await, Pace::FAST, false).await;
+    let status = run(&c, planned(&c).await, Pace::Fast, false).await;
     assert_eq!(status.moved, 0);
     assert!(status.message.contains("leader"));
     assert_eq!(c.topic_count(1).await, 10);
@@ -119,7 +119,7 @@ async fn cancel_stops_a_run() {
     assert!(!c.lm.cancel_run(), "nothing to cancel");
     let permit = c.lm.start_run(Trigger::Manual, planned(&c).await).unwrap();
     let lm = c.lm.clone();
-    let task = tokio::spawn(async move { lm.execute(permit, Pace::NORMAL, || true).await });
+    let task = tokio::spawn(async move { lm.execute(permit, Pace::Normal, || true).await });
     sleep(Duration::from_millis(250)).await;
     assert_eq!(c.lm.run_status().unwrap().in_progress, 4);
 

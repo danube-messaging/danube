@@ -81,6 +81,11 @@ impl DesiredStateManifest {
                 Status::invalid_argument(format!("invalid lakehouse section: {}", e))
             })?;
         }
+        if let Some(lm) = &manifest.load_manager {
+            lm.validate().map_err(|e| {
+                Status::invalid_argument(format!("invalid load_manager section: {}", e))
+            })?;
+        }
         Ok(manifest)
     }
 }
@@ -159,10 +164,7 @@ pub(crate) fn compute_plan(
         actions.push(PlannedAction {
             kind: "update_config".to_string(),
             resource: "cluster/load_manager".to_string(),
-            details: format!(
-                "strategy={:?} rebalancing_enabled={}",
-                lm.assignment_strategy, lm.rebalancing.enabled
-            ),
+            details: lm.summary(),
         });
     }
 
@@ -366,10 +368,9 @@ write_buffer:
   endpoints: ["redis://127.0.0.1:6379"]
   profile: ha
 load_manager:
-  assignment_strategy: weighted_load
-  rebalancing:
-    enabled: true
-    aggressiveness: aggressive
+  mode: auto
+  pace: fast
+  pinned_topics: ["/default/payments"]
 namespaces: []
 topics: []
 "#;
@@ -384,5 +385,17 @@ topics: []
         assert!(plan
             .iter()
             .any(|a| a.kind == "update_config" && a.resource == "cluster/load_manager"));
+    }
+
+    #[test]
+    fn a_load_manager_section_is_checked_before_anything_is_applied() {
+        for bad in [
+            "load_manager:\n  assignment_strategy: fair\n",
+            "load_manager:\n  mode: on\n",
+            "load_manager:\n  failover_delay_seconds: 10\n",
+            "load_manager:\n  pinned_topics: [payments]\n",
+        ] {
+            assert!(DesiredStateManifest::parse(bad).is_err(), "{bad}");
+        }
     }
 }

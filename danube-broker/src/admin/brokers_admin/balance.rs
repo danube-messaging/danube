@@ -4,22 +4,24 @@
 use danube_core::admin_proto::{
     BrokerLoadInfo, CancelRebalanceRequest, CancelRebalanceResponse, ClusterBalanceRequest,
     ClusterBalanceResponse, ProposedMove, RebalanceRequest, RebalanceResponse,
-    RebalanceStatusRequest, RebalanceStatusResponse,
+    RebalanceStatusRequest, RebalanceStatusResponse, TopicLoadInfo,
 };
 use tonic::{Request, Response, Status};
 use tracing::info;
 
+use super::advice::Analysis;
 use crate::admin::{ClusterAdmin, DanubeAdminImpl};
 use crate::danube_service::load_manager::{
     balance::Balance,
     executor::Trigger,
-    planner::{plan, Plan, PlannedMove},
+    planner::{Plan, PlannedMove},
+    view::{BrokerView, IDLE_TOPIC_COST},
 };
 use crate::security::authn::get_security_context;
 use crate::security::authz::{enforce_authorization, Permission, Resource};
 
-/// A message names at most this many topics.
-const MAX_NAMED_TOPICS: usize = 10;
+/// How many of its busy topics are shown per broker.
+const TOP_TOPICS: usize = 3;
 
 pub(super) async fn get_cluster_balance(
     admin: &DanubeAdminImpl,
@@ -28,31 +30,51 @@ pub(super) async fn get_cluster_balance(
     authorize(admin, &request).await?;
     let load_manager = &admin.ensure_leader("cluster balance").await?.load_manager;
 
+    let config = load_manager.current_config();
     let view = load_manager.view().await.map_err(cannot_read_cluster)?;
-    let balance = Balance::of(&view);
+    let analysis = Analysis::of(load_manager, &config, &view, usize::MAX, false).await;
     let mut brokers: Vec<BrokerLoadInfo> = view
         .brokers
         .iter()
-        .map(|(id, broker)| BrokerLoadInfo {
-            broker_id: *id,
-            load: broker.cost(),
-            topic_count: broker.topics.len() as u32,
-            is_overloaded: balance.overloaded.contains(id),
-            is_underloaded: balance.underloaded.contains(id),
-        })
+        .map(|(id, broker)| broker_load(*id, broker, &analysis.balance))
         .collect();
-    brokers.sort_by(|a, b| a.load.total_cmp(&b.load));
+    brokers.sort_by(|a, b| b.load.total_cmp(&a.load));
 
+    let active = view.active_brokers().len();
+    let run = load_manager.run_status();
     Ok(Response::new(ClusterBalanceResponse {
-        coefficient_of_variation: balance.coefficient_of_variation,
-        mean_load: balance.mean,
-        max_load: balance.max,
-        min_load: balance.min,
-        std_deviation: balance.std_deviation,
         broker_count: brokers.len() as u32,
         brokers,
-        assignment_strategy: format!("{:?}", load_manager.current_config().assignment_strategy),
+        advice: analysis.advice(config.mode, active, run.as_ref()),
+        mode: config.mode.name().to_string(),
+        pace: config.pace.name().to_string(),
+        ..analysis.statistics()
     }))
+}
+
+fn broker_load(broker_id: u64, broker: &BrokerView, balance: &Balance) -> BrokerLoadInfo {
+    let mut busy: Vec<_> = broker.topics.iter().collect();
+    busy.retain(|t| t.cost > IDLE_TOPIC_COST);
+    busy.sort_by(|a, b| b.cost.total_cmp(&a.cost));
+    BrokerLoadInfo {
+        broker_id,
+        load: broker.cost(),
+        topic_count: broker.topics.len() as u32,
+        is_overloaded: balance.overloaded.contains(&broker_id),
+        is_underloaded: balance.underloaded.contains(&broker_id),
+        status: broker.state.status(!broker.topics.is_empty()).to_string(),
+        reporting: broker.reporting,
+        cpu_percent: broker.resources.map(|r| r.cpu_percent),
+        memory_percent: broker.resources.map(|r| r.memory_percent),
+        top_topics: busy
+            .iter()
+            .take(TOP_TOPICS)
+            .map(|t| TopicLoadInfo {
+                topic_name: t.name.clone(),
+                load: t.cost,
+            })
+            .collect(),
+    }
 }
 
 /// Plan, then run the plan in the background unless this is a dry run.
@@ -65,38 +87,15 @@ pub(super) async fn trigger_rebalance(
     let cluster = admin.ensure_leader("cluster rebalance").await?;
     let load_manager = &cluster.load_manager;
 
-    // `enabled` is about automatic rebalancing only: a manual run ignores it.
-    let config = load_manager.rebalancing_config();
+    // The mode is about automatic rebalancing only: a manual run ignores it.
+    let config = load_manager.current_config();
     let view = load_manager.view().await.map_err(cannot_read_cluster)?;
-    let before = Balance::of(&view);
-    let node_bound = load_manager.node_bound_topics(&view).await;
     let max_moves = req.max_moves.map_or(usize::MAX, |max| max as usize);
-    let plan = plan(&view, max_moves, |topic| {
-        !config.is_pinned(topic) && (req.force || !node_bound.contains(topic))
-    });
-
-    let mut warnings: Vec<String> = plan.hotspots.iter().map(|h| h.to_string()).collect();
-    let silent = view.silent_brokers();
-    if !silent.is_empty() {
-        warnings.push(format!(
-            "brokers {silent:?} have not reported their load lately and are left out"
-        ));
-    }
-    if req.force {
-        let moving = plan.moves.iter().map(|mv| mv.topic.as_str());
-        let moving: Vec<&str> = moving.filter(|t| node_bound.contains(*t)).collect();
-        if !moving.is_empty() {
-            let topics = names(moving);
-            warnings.push(format!(
-                "stored messages of these reliable topics stay behind (local storage): {topics}"
-            ));
-        }
-    } else if !node_bound.is_empty() && !before.is_even() {
-        let topics = names(node_bound.iter().map(String::as_str).collect());
-        warnings.push(format!(
-            "these reliable topics are left out, because their stored messages would stay behind (local storage): {topics}. Use --force to move them anyway"
-        ));
-    }
+    let Analysis {
+        balance: before,
+        plan,
+        warnings,
+    } = Analysis::of(load_manager, &config, &view, max_moves, req.force).await;
 
     let message = match (plan.moves.is_empty(), before.is_even()) {
         (true, true) => "Cluster is balanced",
@@ -177,7 +176,7 @@ async fn start_manual_run(
     audit(admin, actor, "rebalance_started", details).await;
 
     let leadership = cluster.leadership.clone();
-    let pace = load_manager.rebalancing_config().pace();
+    let pace = load_manager.current_config().pace;
     tokio::spawn(async move {
         let status = load_manager
             .execute(run, pace, || leadership.is_leader())
@@ -212,17 +211,6 @@ fn proposed_move(mv: &PlannedMove) -> ProposedMove {
         to_broker: mv.to,
         estimated_load: mv.cost,
     }
-}
-
-fn names(mut topics: Vec<&str>) -> String {
-    topics.sort_unstable();
-    let more = topics.len().saturating_sub(MAX_NAMED_TOPICS);
-    topics.truncate(MAX_NAMED_TOPICS);
-    let mut names = topics.join(", ");
-    if more > 0 {
-        names.push_str(&format!(" and {more} more"));
-    }
-    names
 }
 
 fn cannot_read_cluster(error: anyhow::Error) -> Status {

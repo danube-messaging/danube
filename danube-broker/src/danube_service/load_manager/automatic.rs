@@ -11,7 +11,7 @@ use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
 use super::balance::Balance;
-use super::config::RebalancingConfig;
+use super::config::{LoadManagerConfig, Mode, LOAD_REPORT_INTERVAL};
 use super::executor::{RunStatus, Trigger};
 use super::planner::{plan, Plan, PlannedMove};
 use super::view::ClusterView;
@@ -83,7 +83,7 @@ impl LoadManager {
             gauge!(CLUSTER_IMBALANCE_CV.name).set(balance.coefficient_of_variation);
 
             let watch = watch.get_or_insert_with(|| Watch::new(&view));
-            let config = self.rebalancing_config();
+            let config = self.current_config();
             if let Some(moves) = self.due_moves(watch, &view, &balance, &config).await {
                 self.spawn_automatic_run(moves, &config, leader_election.clone());
             }
@@ -96,19 +96,20 @@ impl LoadManager {
         watch: &mut Watch,
         view: &ClusterView,
         balance: &Balance,
-        config: &RebalancingConfig,
+        config: &LoadManagerConfig,
     ) -> Option<Vec<PlannedMove>> {
         let active: BTreeSet<u64> = view.active_brokers().into_iter().collect();
         watch.grown |= !active.is_subset(&watch.active);
         watch.active = active;
 
         let running = self.run_status().map_or(false, |s| s.is_running());
-        if !config.enabled || running || balance.is_even() {
+        let auto = config.mode == Mode::Auto;
+        if !auto || running || balance.is_even() {
             watch.imbalanced_since = None;
-            watch.grown &= config.enabled && running;
+            watch.grown &= auto && running;
             return None;
         }
-        let interval = self.report_interval();
+        let interval = LOAD_REPORT_INTERVAL;
         let silent = view.silent_brokers();
         if !silent.is_empty() && watch.leading_since.elapsed() < interval * WAIT_FOR_REPORTS {
             return None;
@@ -138,7 +139,7 @@ impl LoadManager {
 
     /// Leaves out pinned topics, topics that moved lately, and reliable topics whose
     /// stored messages would stay behind.
-    async fn automatic_plan(&self, view: &ClusterView, config: &RebalancingConfig) -> Plan {
+    async fn automatic_plan(&self, view: &ClusterView, config: &LoadManagerConfig) -> Plan {
         let node_bound = self.node_bound_topics(view).await;
         let moved = self.moved_within(TOPIC_COOLDOWN);
         plan(view, usize::MAX, |topic| {
@@ -149,7 +150,7 @@ impl LoadManager {
     fn spawn_automatic_run(
         &self,
         moves: Vec<PlannedMove>,
-        config: &RebalancingConfig,
+        config: &LoadManagerConfig,
         leader_election: LeaderElection,
     ) {
         let planned = moves.len();
@@ -157,7 +158,7 @@ impl LoadManager {
             return;
         };
         info!(planned, "automatic rebalance started");
-        let (load_manager, pace) = (self.clone(), config.pace());
+        let (load_manager, pace) = (self.clone(), config.pace);
         tokio::spawn(async move {
             let details = serde_json::json!({ "planned": planned, "trigger": "auto" });
             load_manager.audit("rebalance_started", details).await;

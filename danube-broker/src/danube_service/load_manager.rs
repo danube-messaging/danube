@@ -28,7 +28,6 @@ mod test_support;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
 
 use anyhow::Result;
 use danube_core::metadata::{MetadataError, MetadataStore, WatchEvent, WatchStream};
@@ -41,7 +40,7 @@ use super::leader_election::{LeaderElection, LeaderElectionState};
 use super::load_report::LoadReport;
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::{BASE_BROKER_LOAD_PATH, BASE_REGISTER_PATH, BASE_UNASSIGNED_PATH};
-use config::{LoadManagerConfig, RebalancingConfig, REGISTRATION_TTL_SECONDS};
+use config::{LoadManagerConfig, REGISTRATION_TTL_SECONDS};
 use executor::RunState;
 use view::ReceivedReport;
 
@@ -92,17 +91,9 @@ impl LoadManager {
             .clone()
     }
 
-    pub(crate) fn rebalancing_config(&self) -> RebalancingConfig {
-        self.current_config().rebalancing
-    }
-
     /// Total time a broker may stay unresponsive before its topics move (seconds).
     pub(crate) fn failover_delay_seconds(&self) -> u64 {
         self.current_config().failover_delay_seconds
-    }
-
-    pub(crate) fn report_interval(&self) -> Duration {
-        Duration::from_secs(self.current_config().load_report_interval_seconds.max(1))
     }
 
     /// Give the load manager the broker's storage factory (cluster mode startup).

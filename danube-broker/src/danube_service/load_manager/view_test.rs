@@ -144,7 +144,7 @@ async fn a_broker_that_stops_reporting_is_silent() {
         c.lm.view().await.unwrap().silent_brokers(),
         Vec::<u64>::new()
     );
-    tokio::time::advance(c.lm.report_interval() * 4).await;
+    tokio::time::advance(LOAD_REPORT_INTERVAL * 4).await;
     c.report_idle(&[1]);
     assert_eq!(c.lm.view().await.unwrap().silent_brokers(), vec![2]);
 }

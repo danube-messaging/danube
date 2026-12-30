@@ -4,6 +4,7 @@
 //! in a submodule grouped by job. Shared helpers for reading a topic live here.
 //!
 //! - `lifecycle`: list, create, delete, describe, unload, storage mode
+//! - `move_topic`: move a topic to a chosen broker
 //! - `subscriptions`: unsubscribe, failure policy, dispatch config, seek
 //! - `inspect`: peek, time range, samples, schema inference, stall explanation
 //! - `branch`: topic branch
@@ -14,6 +15,7 @@ mod branch;
 mod dlq_replay;
 mod inspect;
 mod lifecycle;
+mod move_topic;
 mod subscriptions;
 mod topic_owner;
 
@@ -27,10 +29,10 @@ use danube_core::admin_proto::{
     ExplainConsumerStallResponse, GetSubscriptionDispatchConfigRequest,
     GetSubscriptionDispatchConfigResponse, GetSubscriptionFailurePolicyRequest,
     GetSubscriptionFailurePolicyResponse, GetTopicTimeRangeResponse, InferTopicSchemaRequest,
-    InferTopicSchemaResponse, NamespaceRequest, NewTopicRequest, PartitionedTopicRequest,
-    PeekMessagesRequest, PeekMessagesResponse, ReplayDlqRequest, ReplayDlqResponse,
-    SampleTopicJsonRequest, SampleTopicJsonResponse, SeekSubscriptionRequest,
-    SeekSubscriptionResponse, SetSubscriptionDispatchConfigRequest,
+    InferTopicSchemaResponse, MoveTopicRequest, MoveTopicResponse, NamespaceRequest,
+    NewTopicRequest, PartitionedTopicRequest, PeekMessagesRequest, PeekMessagesResponse,
+    ReplayDlqRequest, ReplayDlqResponse, SampleTopicJsonRequest, SampleTopicJsonResponse,
+    SeekSubscriptionRequest, SeekSubscriptionResponse, SetSubscriptionDispatchConfigRequest,
     SetSubscriptionFailurePolicyRequest, SubscriptionListResponse, SubscriptionRequest,
     SubscriptionResponse, TopicInfoListResponse, TopicRequest, TopicResponse,
     UpdateTopicStorageModeRequest,
@@ -132,6 +134,14 @@ impl TopicAdmin for DanubeAdminImpl {
         request: Request<TopicRequest>,
     ) -> std::result::Result<Response<TopicResponse>, tonic::Status> {
         lifecycle::unload_topic(self, request).await
+    }
+
+    #[tracing::instrument(level = Level::INFO, skip_all)]
+    async fn move_topic(
+        &self,
+        request: Request<MoveTopicRequest>,
+    ) -> std::result::Result<Response<MoveTopicResponse>, tonic::Status> {
+        move_topic::move_topic(self, request).await
     }
 
     #[tracing::instrument(level = Level::INFO, skip_all)]

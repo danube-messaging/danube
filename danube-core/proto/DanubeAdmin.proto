@@ -29,7 +29,7 @@ service BrokerAdmin {
   rpc UnloadBroker(UnloadBrokerRequest) returns (UnloadBrokerResponse);
   rpc ActivateBroker(ActivateBrokerRequest) returns (ActivateBrokerResponse);
   
-  // Load Balancing & Rebalancing RPCs (Phase 3)
+  // Load balance and rebalancing, answered by the leader
   rpc GetClusterBalance(ClusterBalanceRequest) returns (ClusterBalanceResponse);
   rpc TriggerRebalance(RebalanceRequest) returns (RebalanceResponse);
   rpc GetRebalanceStatus(RebalanceStatusRequest) returns (RebalanceStatusResponse);
@@ -41,7 +41,7 @@ service BrokerAdmin {
 }
 
 // Raft cluster membership management.
-// These RPCs are forwarded to the Raft leader internally.
+// Only the leader changes the membership. Another broker refuses and names the leader.
 service ClusterAdmin {
   // Show Raft cluster state: leader, term, log index, voter/learner sets.
   rpc ClusterStatus(Empty) returns (ClusterStatusResponse);
@@ -82,7 +82,7 @@ service ClusterAdmin {
   // Configure cluster-wide WAL and retention settings via Raft.
   rpc ConfigureWalRetention(ConfigureWalRetentionRequest) returns (ConfigureWalRetentionResponse);
 
-  // Configure LoadManager placement strategy and automated rebalancing via Raft.
+  // Change the load manager settings via Raft.
   rpc ConfigureLoadManager(ConfigureLoadManagerRequest) returns (ConfigureLoadManagerResponse);
 
   // Export live cluster (and optional node) configuration as a valid RecoveryConfig YAML/JSON.
@@ -114,6 +114,8 @@ service TopicAdmin {
   rpc CreatePartitionedTopic(PartitionedTopicRequest) returns (TopicResponse);
   rpc DeleteTopic(TopicRequest) returns (TopicResponse);
   rpc UnloadTopic(TopicRequest) returns (TopicResponse);
+  // Move a topic to a chosen broker. Answered by the leader.
+  rpc MoveTopic(MoveTopicRequest) returns (MoveTopicResponse);
   rpc ListSubscriptions(TopicRequest) returns (SubscriptionListResponse);
   rpc Unsubscribe(SubscriptionRequest) returns (SubscriptionResponse);
   rpc SetSubscriptionFailurePolicy(SetSubscriptionFailurePolicyRequest) returns (SubscriptionResponse);
@@ -421,19 +423,30 @@ message DescribeTopicResponse {
   optional bool payload_validation = 12;   // Deep payload validation on publish
 }
 
+message MoveTopicRequest {
+  string name = 1; // /namespace/topic
+  uint64 to_broker = 2;
+  // Move even if stored messages stay behind (reliable topic on local storage)
+  bool force = 3;
+  // Only run the checks
+  bool dry_run = 4;
+}
+
+message MoveTopicResponse {
+  // The target serves the topic. False for a dry run, or while the move still runs.
+  bool done = 1;
+  uint64 from_broker = 2;
+  string message = 3;
+  repeated string warnings = 4;
+}
+
 // Broker Unload
 message UnloadBrokerRequest {
   // Target broker to unload (string id as published under /cluster/brokers/{broker_id})
   string broker_id = 1;
-  // Unload concurrency (default: 1)
-  uint32 max_parallel = 2;
-  // Optional filters
-  repeated string namespaces_include = 3;
-  repeated string namespaces_exclude = 4;
+  reserved 2, 3, 4, 6;
   // Dry-run does not perform changes; returns the topics to be affected
   bool dry_run = 5;
-  // Per-topic timeout (seconds)
-  uint32 timeout_seconds = 6;
   // Proceed even if reliable topics move without their stored messages (local storage).
   bool force = 7;
 }
@@ -461,7 +474,7 @@ message ActivateBrokerResponse {
   bool success = 1;
 }
 
-// Load Balancing & Rebalancing (Phase 3)
+// Load balance and rebalancing
 
 // Request to get current cluster balance metrics
 message ClusterBalanceRequest {}
@@ -470,7 +483,7 @@ message ClusterBalanceRequest {}
 message ClusterBalanceResponse {
   // Coefficient of variation (0.0 = perfectly balanced, higher = more imbalanced)
   double coefficient_of_variation = 1;
-  // Mean load across all brokers (typically topic count)
+  // Mean load of the active brokers
   double mean_load = 2;
   // Maximum load in the cluster
   double max_load = 3;
@@ -482,8 +495,14 @@ message ClusterBalanceResponse {
   uint32 broker_count = 6;
   // Detailed broker load information
   repeated BrokerLoadInfo brokers = 7;
-  // Assignment strategy currently in use (fair, balanced, weighted_load)
-  string assignment_strategy = 8;
+  reserved 8;
+  // The load is even enough: nothing to do
+  bool balanced = 9;
+  // What to do, or why nothing can be done. The first line is a summary.
+  repeated string advice = 10;
+  // Load manager settings: "advise" or "auto", and "slow", "normal" or "fast"
+  string mode = 11;
+  string pace = 12;
 }
 
 // Load information for a single broker
@@ -493,6 +512,20 @@ message BrokerLoadInfo {
   uint32 topic_count = 3;
   bool is_overloaded = 4;
   bool is_underloaded = 5;
+  // "active", "draining" or "drained"
+  string status = 6;
+  // False when the broker did not report lately: its load is a guess
+  bool reporting = 7;
+  // From the last report, 0 to 100
+  optional double cpu_percent = 8;
+  optional double memory_percent = 9;
+  // The most expensive topics, the first one costs the most. Without idle topics.
+  repeated TopicLoadInfo top_topics = 10;
+}
+
+message TopicLoadInfo {
+  string topic_name = 1;
+  double load = 2;
 }
 
 // Request to plan a rebalance, and to run the plan unless it is a dry run
@@ -931,22 +964,17 @@ message ConfigureWalRetentionResponse {
   string message = 2;
 }
 
+// Only the fields that are set change.
 message ConfigureLoadManagerRequest {
-  // "fair", "balanced", or "weighted_load"
-  optional string assignment_strategy = 1;
-  optional uint64 load_report_interval_seconds = 2;
-  optional bool rebalancing_enabled = 3;
-  // Rebalancing preset: "conservative", "balanced", or "aggressive"
-  optional string rebalancing_profile = 4;
-  optional uint64 check_interval_seconds = 5;
-  optional uint32 max_moves_per_hour = 6;
-  optional uint64 cooldown_seconds = 7;
-  optional uint32 min_brokers_for_rebalance = 8;
-  optional uint64 min_topic_age_seconds = 9;
-  repeated string blacklist_topics = 10;
-  bool replace_blacklist = 11;
-  // Total seconds a broker may stay unresponsive before its topics move (default 32).
-  optional uint64 failover_delay_seconds = 12;
+  // "advise" (show what to move) or "auto" (also move it)
+  optional string mode = 1;
+  // "slow", "normal" or "fast"
+  optional string pace = 2;
+  // Topics (`/default/payments`) or namespaces (`/system/*`) that rebalancing never moves
+  repeated string pin = 3;
+  repeated string unpin = 4;
+  // Seconds a broker may stay unresponsive before its topics move. At least 32.
+  optional uint64 failover_delay_seconds = 5;
 }
 
 message ConfigureLoadManagerResponse {

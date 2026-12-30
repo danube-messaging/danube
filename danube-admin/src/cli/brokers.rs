@@ -1,8 +1,8 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use danube_core::admin_proto::{
-    ActivateBrokerRequest, ClusterBalanceRequest, RebalanceRequest, RebalanceResponse,
-    RebalanceStatusResponse, UnloadBrokerRequest,
+    ActivateBrokerRequest, ClusterBalanceRequest, ClusterBalanceResponse, RebalanceRequest,
+    RebalanceResponse, RebalanceStatusResponse, UnloadBrokerRequest,
 };
 
 use crate::core::AdminGrpcClient;
@@ -55,33 +55,25 @@ enum BrokersCommands {
         after_help = "Examples:
   danube broker unload --broker-id broker-123
   danube broker unload --broker-id broker-123 --dry-run
-  danube broker unload --broker-id broker-123 --max-parallel 5
-  danube broker unload --broker-id broker-123 --namespaces-include default --timeout-seconds 120
-  danube broker unload --broker-id broker-123 --namespaces-exclude test
   danube broker unload --broker-id broker-123 --force   # local storage: reliable topics' data stays behind
 
 Use Cases:
   - Graceful broker shutdown for maintenance
   - Rolling upgrades without downtime
-  - Decommissioning brokers from the cluster"
+  - Decommissioning brokers from the cluster
+
+The broker stays drained, also after a restart, until `danube broker activate`.
+To move one topic, use `danube topic move`."
     )]
     Unload {
         #[arg(long, required = true, help = "Target broker id")]
         broker_id: String,
-        #[arg(long, default_value_t = 1, help = "Max topics to unload in parallel")]
-        max_parallel: u32,
-        #[arg(long, help = "Namespaces to include (repeatable)")]
-        namespaces_include: Vec<String>,
-        #[arg(long, help = "Namespaces to exclude (repeatable)")]
-        namespaces_exclude: Vec<String>,
         #[arg(
             long,
             default_value_t = false,
             help = "Dry run: only list topics to be unloaded"
         )]
         dry_run: bool,
-        #[arg(long, default_value_t = 60, help = "Per-topic timeout seconds")]
-        timeout_seconds: u32,
         #[arg(
             long,
             help = "Unload even if reliable topics' stored messages stay behind (local storage)"
@@ -110,20 +102,13 @@ Use Cases:
         reason: String,
     },
     #[command(
-        about = "Show cluster balance metrics and broker loads",
+        about = "Show the load of each broker, the busiest topics, and what to do",
         after_help = "Examples:
   danube broker balance
   danube broker balance --output json
 
-Metrics Explained:
-  CV < 20%  = Well Balanced (optimal)
-  CV 20-30% = Balanced (acceptable)
-  CV 30-40% = Imbalanced (consider rebalancing)
-  CV > 40%  = Severely Imbalanced (rebalancing recommended)
-
-Coefficient of Variation (CV):
-  Measures load distribution uniformity across brokers.
-  Lower CV = more even distribution."
+LOAD is the traffic of the topics: 1.0 is about 1 MB/s. An idle topic counts 0.01.
+The load variation is the standard deviation divided by the mean: 0% is even."
     )]
     Balance {
         #[arg(long, value_parser = ["json"], help = "Output format: json (default: table)")]
@@ -237,20 +222,12 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
 
         BrokersCommands::Unload {
             broker_id,
-            max_parallel,
-            namespaces_include,
-            namespaces_exclude,
             dry_run,
-            timeout_seconds,
             force,
         } => {
             let request = UnloadBrokerRequest {
                 broker_id,
-                max_parallel,
-                namespaces_include,
-                namespaces_exclude,
                 dry_run,
-                timeout_seconds,
                 force,
             };
             let resp = client.unload_broker(request).await?;
@@ -279,87 +256,9 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
             let balance = client.get_cluster_balance(ClusterBalanceRequest {}).await?;
 
             if matches!(output.as_deref(), Some("json")) {
-                let serializable = serde_json::json!({
-                    "coefficient_of_variation": balance.coefficient_of_variation,
-                    "mean_load": balance.mean_load,
-                    "max_load": balance.max_load,
-                    "min_load": balance.min_load,
-                    "std_deviation": balance.std_deviation,
-                    "broker_count": balance.broker_count,
-                    "brokers": balance.brokers.iter().map(|b| serde_json::json!({
-                        "broker_id": b.broker_id,
-                        "load": b.load,
-                        "topic_count": b.topic_count,
-                        "is_overloaded": b.is_overloaded,
-                        "is_underloaded": b.is_underloaded,
-                    })).collect::<Vec<_>>(),
-                });
-                println!("{}", serde_json::to_string_pretty(&serializable)?);
+                println!("{}", balance_json(&balance)?);
             } else {
-                // Determine cluster status
-                let cv_percent = balance.coefficient_of_variation * 100.0;
-                let status = if cv_percent < 20.0 {
-                    "✅ Well Balanced"
-                } else if cv_percent < 30.0 {
-                    "✅ Balanced"
-                } else if cv_percent < 40.0 {
-                    "⚠️  Imbalanced"
-                } else {
-                    "❌ Severely Imbalanced"
-                };
-
-                println!("\n╔══════════════════════════════════════════════════════════╗");
-                println!("║           Cluster Balance Report                       ║");
-                println!("╚══════════════════════════════════════════════════════════╝");
-                println!();
-                println!("Status:                    {}", status);
-                println!("Coefficient of Variation:  {:.2}%", cv_percent);
-                println!("Assignment Strategy:       {}", balance.assignment_strategy);
-                println!();
-                println!("Interpretation Guide:");
-                println!("  < 20%  = ✅ Well Balanced");
-                println!("  20-30% = ✅ Balanced");
-                println!("  30-40% = ⚠️  Imbalanced");
-                println!("  > 40%  = ❌ Severely Imbalanced");
-                println!();
-                println!("Load Statistics:");
-                println!("  Mean Load:       {:.2}", balance.mean_load);
-                println!("  Max Load:        {:.2}", balance.max_load);
-                println!("  Min Load:        {:.2}", balance.min_load);
-                println!("  Std Deviation:   {:.2}", balance.std_deviation);
-                println!("  Broker Count:    {}", balance.broker_count);
-                println!();
-
-                if !balance.brokers.is_empty() {
-                    println!("Broker Details:");
-                    println!(
-                        "{:<15} {:<10} {:<10} {:<15}",
-                        "BROKER ID", "LOAD", "TOPICS", "STATUS"
-                    );
-                    println!("{}", "-".repeat(50));
-
-                    for broker in &balance.brokers {
-                        let status = if broker.is_overloaded {
-                            "Overloaded"
-                        } else if broker.is_underloaded {
-                            "Underloaded"
-                        } else {
-                            "Normal"
-                        };
-
-                        println!(
-                            "{:<15} {:<10.2} {:<10} {:<15}",
-                            broker.broker_id, broker.load, broker.topic_count, status
-                        );
-                    }
-                }
-
-                if cv_percent >= 30.0 {
-                    println!();
-                    println!(
-                        "💡 Recommendation: Run 'danube broker rebalance' to balance the cluster"
-                    );
-                }
+                print_balance(&balance);
             }
         }
 
@@ -402,6 +301,83 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_balance(balance: &ClusterBalanceResponse) {
+    for line in &balance.advice {
+        println!("{line}");
+    }
+    println!();
+    println!(
+        "Load variation: {:.1}%   Mode: {}   Pace: {}",
+        balance.coefficient_of_variation * 100.0,
+        balance.mode,
+        balance.pace
+    );
+    println!();
+    println!(
+        "{:<21} {:<10} {:>8} {:>8} {:>6} {:>6}  {}",
+        "BROKER ID", "STATUS", "TOPICS", "LOAD", "CPU", "MEMORY", ""
+    );
+    let percent = |value: Option<f64>| value.map_or("-".to_string(), |v| format!("{v:.0}%"));
+    for broker in &balance.brokers {
+        let note = match (
+            broker.reporting,
+            broker.is_overloaded,
+            broker.is_underloaded,
+        ) {
+            (false, _, _) => "not reporting",
+            (_, true, _) => "overloaded",
+            (_, _, true) => "underloaded",
+            _ => "",
+        };
+        println!(
+            "{:<21} {:<10} {:>8} {:>8.2} {:>6} {:>6}  {}",
+            broker.broker_id,
+            broker.status,
+            broker.topic_count,
+            broker.load,
+            percent(broker.cpu_percent),
+            percent(broker.memory_percent),
+            note
+        );
+        for topic in &broker.top_topics {
+            println!("  {}  (load {:.2})", topic.topic_name, topic.load);
+        }
+    }
+}
+
+fn balance_json(balance: &ClusterBalanceResponse) -> Result<String> {
+    let brokers = balance.brokers.iter().map(|b| {
+        serde_json::json!({
+            "broker_id": b.broker_id,
+            "status": b.status,
+            "reporting": b.reporting,
+            "load": b.load,
+            "topic_count": b.topic_count,
+            "cpu_percent": b.cpu_percent,
+            "memory_percent": b.memory_percent,
+            "is_overloaded": b.is_overloaded,
+            "is_underloaded": b.is_underloaded,
+            "top_topics": b.top_topics.iter().map(|t| serde_json::json!({
+                "topic_name": t.topic_name,
+                "load": t.load,
+            })).collect::<Vec<_>>(),
+        })
+    });
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "balanced": balance.balanced,
+        "advice": balance.advice,
+        "mode": balance.mode,
+        "pace": balance.pace,
+        "coefficient_of_variation": balance.coefficient_of_variation,
+        "mean_load": balance.mean_load,
+        "max_load": balance.max_load,
+        "min_load": balance.min_load,
+        "std_deviation": balance.std_deviation,
+        "broker_count": balance.broker_count,
+        "brokers": brokers.collect::<Vec<_>>(),
+    }))?)
 }
 
 fn print_rebalance(result: &RebalanceResponse) {

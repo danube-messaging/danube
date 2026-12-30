@@ -417,6 +417,34 @@ pub struct DescribeTopicResponse {
     #[prost(bool, optional, tag = "12")]
     pub payload_validation: ::core::option::Option<bool>,
 }
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MoveTopicRequest {
+    /// /namespace/topic
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub to_broker: u64,
+    /// Move even if stored messages stay behind (reliable topic on local storage)
+    #[prost(bool, tag = "3")]
+    pub force: bool,
+    /// Only run the checks
+    #[prost(bool, tag = "4")]
+    pub dry_run: bool,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct MoveTopicResponse {
+    /// The target serves the topic. False for a dry run, or while the move still runs.
+    #[prost(bool, tag = "1")]
+    pub done: bool,
+    #[prost(uint64, tag = "2")]
+    pub from_broker: u64,
+    #[prost(string, tag = "3")]
+    pub message: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// Broker Unload
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -424,20 +452,9 @@ pub struct UnloadBrokerRequest {
     /// Target broker to unload (string id as published under /cluster/brokers/{broker_id})
     #[prost(string, tag = "1")]
     pub broker_id: ::prost::alloc::string::String,
-    /// Unload concurrency (default: 1)
-    #[prost(uint32, tag = "2")]
-    pub max_parallel: u32,
-    /// Optional filters
-    #[prost(string, repeated, tag = "3")]
-    pub namespaces_include: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(string, repeated, tag = "4")]
-    pub namespaces_exclude: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     /// Dry-run does not perform changes; returns the topics to be affected
     #[prost(bool, tag = "5")]
     pub dry_run: bool,
-    /// Per-topic timeout (seconds)
-    #[prost(uint32, tag = "6")]
-    pub timeout_seconds: u32,
     /// Proceed even if reliable topics move without their stored messages (local storage).
     #[prost(bool, tag = "7")]
     pub force: bool,
@@ -490,7 +507,7 @@ pub struct ClusterBalanceResponse {
     /// Coefficient of variation (0.0 = perfectly balanced, higher = more imbalanced)
     #[prost(double, tag = "1")]
     pub coefficient_of_variation: f64,
-    /// Mean load across all brokers (typically topic count)
+    /// Mean load of the active brokers
     #[prost(double, tag = "2")]
     pub mean_load: f64,
     /// Maximum load in the cluster
@@ -508,13 +525,21 @@ pub struct ClusterBalanceResponse {
     /// Detailed broker load information
     #[prost(message, repeated, tag = "7")]
     pub brokers: ::prost::alloc::vec::Vec<BrokerLoadInfo>,
-    /// Assignment strategy currently in use (fair, balanced, weighted_load)
-    #[prost(string, tag = "8")]
-    pub assignment_strategy: ::prost::alloc::string::String,
+    /// The load is even enough: nothing to do
+    #[prost(bool, tag = "9")]
+    pub balanced: bool,
+    /// What to do, or why nothing can be done. The first line is a summary.
+    #[prost(string, repeated, tag = "10")]
+    pub advice: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Load manager settings: "advise" or "auto", and "slow", "normal" or "fast"
+    #[prost(string, tag = "11")]
+    pub mode: ::prost::alloc::string::String,
+    #[prost(string, tag = "12")]
+    pub pace: ::prost::alloc::string::String,
 }
 /// Load information for a single broker
 #[allow(clippy::all)]
-#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BrokerLoadInfo {
     #[prost(uint64, tag = "1")]
     pub broker_id: u64,
@@ -526,6 +551,28 @@ pub struct BrokerLoadInfo {
     pub is_overloaded: bool,
     #[prost(bool, tag = "5")]
     pub is_underloaded: bool,
+    /// "active", "draining" or "drained"
+    #[prost(string, tag = "6")]
+    pub status: ::prost::alloc::string::String,
+    /// False when the broker did not report lately: its load is a guess
+    #[prost(bool, tag = "7")]
+    pub reporting: bool,
+    /// From the last report, 0 to 100
+    #[prost(double, optional, tag = "8")]
+    pub cpu_percent: ::core::option::Option<f64>,
+    #[prost(double, optional, tag = "9")]
+    pub memory_percent: ::core::option::Option<f64>,
+    /// The most expensive topics, the first one costs the most. Without idle topics.
+    #[prost(message, repeated, tag = "10")]
+    pub top_topics: ::prost::alloc::vec::Vec<TopicLoadInfo>,
+}
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TopicLoadInfo {
+    #[prost(string, tag = "1")]
+    pub topic_name: ::prost::alloc::string::String,
+    #[prost(double, tag = "2")]
+    pub load: f64,
 }
 /// Request to plan a rebalance, and to run the plan unless it is a dry run
 #[allow(clippy::all)]
@@ -1246,35 +1293,23 @@ pub struct ConfigureWalRetentionResponse {
     #[prost(string, tag = "2")]
     pub message: ::prost::alloc::string::String,
 }
+/// Only the fields that are set change.
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConfigureLoadManagerRequest {
-    /// "fair", "balanced", or "weighted_load"
+    /// "advise" (show what to move) or "auto" (also move it)
     #[prost(string, optional, tag = "1")]
-    pub assignment_strategy: ::core::option::Option<::prost::alloc::string::String>,
-    #[prost(uint64, optional, tag = "2")]
-    pub load_report_interval_seconds: ::core::option::Option<u64>,
-    #[prost(bool, optional, tag = "3")]
-    pub rebalancing_enabled: ::core::option::Option<bool>,
-    /// Rebalancing preset: "conservative", "balanced", or "aggressive"
-    #[prost(string, optional, tag = "4")]
-    pub rebalancing_profile: ::core::option::Option<::prost::alloc::string::String>,
+    pub mode: ::core::option::Option<::prost::alloc::string::String>,
+    /// "slow", "normal" or "fast"
+    #[prost(string, optional, tag = "2")]
+    pub pace: ::core::option::Option<::prost::alloc::string::String>,
+    /// Topics (`/default/payments`) or namespaces (`/system/*`) that rebalancing never moves
+    #[prost(string, repeated, tag = "3")]
+    pub pin: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "4")]
+    pub unpin: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Seconds a broker may stay unresponsive before its topics move. At least 32.
     #[prost(uint64, optional, tag = "5")]
-    pub check_interval_seconds: ::core::option::Option<u64>,
-    #[prost(uint32, optional, tag = "6")]
-    pub max_moves_per_hour: ::core::option::Option<u32>,
-    #[prost(uint64, optional, tag = "7")]
-    pub cooldown_seconds: ::core::option::Option<u64>,
-    #[prost(uint32, optional, tag = "8")]
-    pub min_brokers_for_rebalance: ::core::option::Option<u32>,
-    #[prost(uint64, optional, tag = "9")]
-    pub min_topic_age_seconds: ::core::option::Option<u64>,
-    #[prost(string, repeated, tag = "10")]
-    pub blacklist_topics: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
-    #[prost(bool, tag = "11")]
-    pub replace_blacklist: bool,
-    /// Total seconds a broker may stay unresponsive before its topics move (default 32).
-    #[prost(uint64, optional, tag = "12")]
     pub failover_delay_seconds: ::core::option::Option<u64>,
 }
 #[allow(clippy::all)]
@@ -1771,7 +1806,7 @@ pub mod broker_admin_client {
                 .insert(GrpcMethod::new("danube_admin.BrokerAdmin", "ActivateBroker"));
             self.inner.unary(req, path, codec).await
         }
-        /// Load Balancing & Rebalancing RPCs (Phase 3)
+        /// Load balance and rebalancing, answered by the leader
         pub async fn get_cluster_balance(
             &mut self,
             request: impl tonic::IntoRequest<super::ClusterBalanceRequest>,
@@ -1971,7 +2006,7 @@ pub mod broker_admin_server {
             tonic::Response<super::ActivateBrokerResponse>,
             tonic::Status,
         >;
-        /// Load Balancing & Rebalancing RPCs (Phase 3)
+        /// Load balance and rebalancing, answered by the leader
         async fn get_cluster_balance(
             &self,
             request: tonic::Request<super::ClusterBalanceRequest>,
@@ -2636,7 +2671,7 @@ pub mod cluster_admin_client {
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
     /// Raft cluster membership management.
-    /// These RPCs are forwarded to the Raft leader internally.
+    /// Only the leader changes the membership. Another broker refuses and names the leader.
     #[derive(Debug, Clone)]
     pub struct ClusterAdminClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -3064,7 +3099,7 @@ pub mod cluster_admin_client {
                 );
             self.inner.unary(req, path, codec).await
         }
-        /// Configure LoadManager placement strategy and automated rebalancing via Raft.
+        /// Change the load manager settings via Raft.
         pub async fn configure_load_manager(
             &mut self,
             request: impl tonic::IntoRequest<super::ConfigureLoadManagerRequest>,
@@ -3315,7 +3350,7 @@ pub mod cluster_admin_server {
             tonic::Response<super::ConfigureWalRetentionResponse>,
             tonic::Status,
         >;
-        /// Configure LoadManager placement strategy and automated rebalancing via Raft.
+        /// Change the load manager settings via Raft.
         async fn configure_load_manager(
             &self,
             request: tonic::Request<super::ConfigureLoadManagerRequest>,
@@ -3357,7 +3392,7 @@ pub mod cluster_admin_server {
         >;
     }
     /// Raft cluster membership management.
-    /// These RPCs are forwarded to the Raft leader internally.
+    /// Only the leader changes the membership. Another broker refuses and names the leader.
     #[derive(Debug)]
     pub struct ClusterAdminServer<T> {
         inner: Arc<T>,
@@ -5075,6 +5110,31 @@ pub mod topic_admin_client {
                 .insert(GrpcMethod::new("danube_admin.TopicAdmin", "UnloadTopic"));
             self.inner.unary(req, path, codec).await
         }
+        /// Move a topic to a chosen broker. Answered by the leader.
+        pub async fn move_topic(
+            &mut self,
+            request: impl tonic::IntoRequest<super::MoveTopicRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::MoveTopicResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.TopicAdmin/MoveTopic",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("danube_admin.TopicAdmin", "MoveTopic"));
+            self.inner.unary(req, path, codec).await
+        }
         pub async fn list_subscriptions(
             &mut self,
             request: impl tonic::IntoRequest<super::TopicRequest>,
@@ -5527,6 +5587,14 @@ pub mod topic_admin_server {
             &self,
             request: tonic::Request<super::TopicRequest>,
         ) -> std::result::Result<tonic::Response<super::TopicResponse>, tonic::Status>;
+        /// Move a topic to a chosen broker. Answered by the leader.
+        async fn move_topic(
+            &self,
+            request: tonic::Request<super::MoveTopicRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::MoveTopicResponse>,
+            tonic::Status,
+        >;
         async fn list_subscriptions(
             &self,
             request: tonic::Request<super::TopicRequest>,
@@ -5965,6 +6033,51 @@ pub mod topic_admin_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = UnloadTopicSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.TopicAdmin/MoveTopic" => {
+                    #[allow(non_camel_case_types)]
+                    struct MoveTopicSvc<T: TopicAdmin>(pub Arc<T>);
+                    impl<
+                        T: TopicAdmin,
+                    > tonic::server::UnaryService<super::MoveTopicRequest>
+                    for MoveTopicSvc<T> {
+                        type Response = super::MoveTopicResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::MoveTopicRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as TopicAdmin>::move_topic(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = MoveTopicSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

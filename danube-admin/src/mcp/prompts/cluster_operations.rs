@@ -74,33 +74,27 @@ Use `health_check` to verify:
 **ABORT if health check shows critical issues.**
 
 ## Step 3: Check Current Balance
-Use `get_cluster_balance` to assess:
-- Coefficient of Variation (CV) — the primary imbalance metric
-- Per-broker topic counts and load scores
+Use `get_cluster_balance`. The first lines are the advice of the load manager.
 
-| CV Range | Status | Action |
-|----------|--------|--------|
-| < 20%    | Well balanced | Rebalancing not needed |
-| 20-30%   | Acceptable | Monitor, rebalance optional |
-| 30-40%   | Imbalanced | Rebalance recommended |
-| > 40%    | Severely imbalanced | Rebalance strongly recommended |
+- "The cluster is balanced": stop here, there is nothing to do.
+- A topic is too hot for any broker: moving it does not help. Recommend more partitions.
+- A broker is not reporting: find out why first (`get_broker_metrics`, `list_brokers`).
 
-**Only proceed if CV > 30%** or a specific broker is significantly overloaded.
+**Only proceed if the advice says that moving topics helps.**
 
 ## Step 4: Dry Run (CRITICAL — never skip)
 Use `trigger_rebalance` with:
 - dry_run: true{max_moves_param}
 
-This shows which topics will move WITHOUT making any changes.
+This shows exactly the moves that would run, and the load variation before and after.
 
 ## Step 5: Review Proposed Moves
 Analyze the dry run output:
-- How many topics will move?
-- Which brokers are source (overloaded) vs destination (underloaded)?
-- Is the redistribution reasonable?
+- How many topics will move? Their clients reconnect.
+- How much better is the load variation after?
+- What do the warnings leave out?
 
-Note: The load manager moves one topic per cycle to prevent overshooting.
-Topics younger than 5 minutes and blacklisted topics are excluded automatically.
+Pinned topics never move. To keep a topic where it is, use `cluster_configure_load_manager` with `pin`.
 
 **Present the plan and ask for explicit approval before proceeding.**
 
@@ -108,19 +102,18 @@ Topics younger than 5 minutes and blacklisted topics are excluded automatically.
 Use `trigger_rebalance` with:
 - dry_run: false{max_moves_param}
 
-Monitor the output for any errors.
+It runs in the background. Follow it with `rebalance_status`. `cancel_rebalance` stops it.
 
 ## Step 7: Post-Rebalance Verification
 After rebalance completes:
-1. `get_cluster_balance` — verify CV decreased
+1. `get_cluster_balance` — the advice says that the cluster is balanced
 2. `get_cluster_metrics` — confirm message rates are stable
 3. `health_check` — ensure no new issues
 
 ## Safety Notes
-- **Graceful**: topic moves use seal → drain → unload, no message loss or downtime
+- **Clients reconnect**: each move is a short interruption for the clients of that topic
+- **Pace**: the setting `pace` (slow, normal, fast) limits how many topics move at once
 - **Gradual**: use max_moves to limit scope (e.g., max_moves=5 for a cautious first run)
-- **Cooldown**: topics that were just moved cannot be moved again for 60 seconds
-- **New topics**: rebalancing only redistributes existing topics; new topics are automatically assigned to the least-loaded broker
-- **Timing**: best during low-traffic periods; monitor for 15-30 minutes post-rebalance"#,
+- **One topic**: use `move_topic` to send one topic to a chosen broker"#,
     )
 }

@@ -10,6 +10,7 @@ use std::time::Duration;
 use danube_core::metadata::{KeyValueVersion, MetadataStore};
 use tokio::time::Instant;
 
+use super::config::LOAD_REPORT_INTERVAL;
 use super::LoadManager;
 use crate::danube_service::{load_report::LoadReport, resource_monitor::ResourceUsage};
 use crate::resources::cluster::{broker_and_topic_of_assignment, broker_of_state_key, BrokerState};
@@ -225,7 +226,7 @@ impl LoadManager {
         let registered = self.registered_brokers().await?;
         let broker_entries = self.meta_store.get_bulk(BASE_BROKER_PATH).await?;
         // Three missed reports, plus some time for the last one to arrive.
-        let max_age = self.report_interval() * 3 + Duration::from_secs(5);
+        let max_age = LOAD_REPORT_INTERVAL * 3 + Duration::from_secs(5);
         let reports = self.reports.read().expect("load reports lock");
         Ok(ClusterView::build(
             &registered,

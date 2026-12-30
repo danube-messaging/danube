@@ -70,7 +70,8 @@ pub(super) async fn unload_broker(
     ensure_known_broker(admin, &req.broker_id).await?;
     ensure_another_active_broker(admin, &req.broker_id).await?;
 
-    let topics = topics_to_unload(admin, &req).await;
+    let cluster = &admin.resources.cluster;
+    let topics = cluster.get_topics_for_broker(&req.broker_id).await;
     let total = topics.len() as u32;
 
     // Reliable topics on local cluster storage leave their stored messages behind when
@@ -105,16 +106,10 @@ pub(super) async fn unload_broker(
         )));
     }
 
-    // Only a full unload takes the broker out of service. Moving some namespaces away
-    // must not leave it drained with the other topics still on it.
-    if req.namespaces_include.is_empty() && req.namespaces_exclude.is_empty() {
-        admin
-            .resources
-            .cluster
-            .set_desired_state(&req.broker_id, DesiredState::Drained, "admin_unload")
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-    }
+    cluster
+        .set_desired_state(&req.broker_id, DesiredState::Drained, "admin_unload")
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?;
 
     let failed_topics = unload_topics(admin, &topics).await;
     let failed = failed_topics.len() as u32;
@@ -165,24 +160,6 @@ async fn ensure_another_active_broker(
     Err(Status::failed_precondition(
         "Cannot unload broker: no other active brokers available for reassignment.",
     ))
-}
-
-async fn topics_to_unload(admin: &DanubeAdminImpl, req: &UnloadBrokerRequest) -> Vec<String> {
-    let in_any = |topic: &str, namespaces: &[String]| {
-        namespaces
-            .iter()
-            .any(|ns| topic.starts_with(&format!("/{ns}/")))
-    };
-    let mut topics = admin
-        .resources
-        .cluster
-        .get_topics_for_broker(&req.broker_id)
-        .await;
-    topics.retain(|t| {
-        (req.namespaces_include.is_empty() || in_any(t, &req.namespaces_include))
-            && !in_any(t, &req.namespaces_exclude)
-    });
-    topics
 }
 
 /// Request the unload of each topic. Returns the ones that could not be requested.
