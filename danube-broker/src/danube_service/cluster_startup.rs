@@ -1,25 +1,23 @@
-//! Cluster-only startup steps: join the Raft group through the seed nodes, pick
-//! the broker's initial state (active or drained) and load the topics already
-//! assigned to this broker.
+//! Cluster-only startup steps: join the Raft group through the seed nodes, record
+//! that the broker has started and load the topics already assigned to it.
 
-use danube_core::metadata::{MetaOptions, MetadataStore};
+use anyhow::Result;
+use danube_core::metadata::MetadataStore;
 use danube_raft::Raft;
 use tokio::time::Duration;
 use tracing::{debug, info, warn};
 
-use super::{ClusterServices, DanubeService};
-use crate::{cli::up::NodeRole, utils::join_path};
+use super::DanubeService;
+use crate::{cli::up::NodeRole, resources::cluster::DesiredState, utils::join_path};
 
 impl DanubeService {
     /// Attempts `JoinCluster` against seed admin endpoints (when `seed_nodes` are configured)
     /// and waits until this node detects a Raft leader.
-    ///
-    /// Returns `true` if `JoinCluster` succeeded or seed discovery auto-joined the node.
     pub(super) async fn wait_for_cluster_membership(
         &self,
         raft: &Raft<danube_raft::typ::TypeConfig>,
         raft_addr: &str,
-    ) -> bool {
+    ) {
         info!(
             broker_id = %self.broker_id,
             seeds = ?self.service_config.meta_store.seed_nodes,
@@ -36,7 +34,7 @@ impl DanubeService {
                     auto_joined,
                     "cluster membership detected — node has joined the cluster"
                 );
-                return auto_joined;
+                return;
             }
 
             if !auto_joined
@@ -150,94 +148,26 @@ impl DanubeService {
         false
     }
 
-    /// Determines the initial broker state based on how it was started:
+    /// Record that this broker has started, before it registers and can get topics.
     ///
-    /// - `--join` mode       → **active** (reason `"joined"`) once Raft membership is established
-    /// - `--role lakehouse` → **drained** (does not serve client topics)
-    /// - restart < TTL       → **active** (fast restart, still registered)
-    /// - full cluster restart → **active** (all registrations expired, safe)
-    /// - restart > TTL       → **drained** (registration expired, admin must investigate)
-    /// - first boot          → **active**
-    pub(super) async fn determine_initial_state(
-        &self,
-        cluster: &ClusterServices,
-        _auto_joined: bool,
-    ) {
-        let (initial_state, state_reason) = if self.service_config.node_role == NodeRole::Lakehouse
-        {
-            ("drained", "lakehouse_only")
-        } else if cluster.join_cluster {
-            ("active", "joined")
-        } else if cluster.was_restart {
-            let my_reg_path = join_path(&[
-                crate::resources::BASE_REGISTER_PATH,
-                &self.broker_id.to_string(),
-            ]);
-            let my_reg_exists = self
-                .meta_store
-                .get(&my_reg_path, MetaOptions::None)
-                .await
-                .ok()
-                .flatten()
-                .is_some();
-
-            if my_reg_exists {
-                info!(
-                    broker_id = %self.broker_id,
-                    "restart detected: registration still valid (within TTL)"
-                );
-                ("active", "fast_restart")
-            } else {
-                let all_regs = self
-                    .meta_store
-                    .get_childrens(crate::resources::BASE_REGISTER_PATH)
-                    .await
-                    .unwrap_or_default();
-
-                if all_regs.is_empty() {
-                    info!(
-                        broker_id = %self.broker_id,
-                        "full cluster restart detected (no brokers registered). Registering as active."
-                    );
-                    ("active", "full_cluster_restart")
-                } else {
-                    warn!(
-                        broker_id = %self.broker_id,
-                        registered_brokers = all_regs.len(),
-                        "broker registration expired (unavailable > TTL). \
-                         Registering as drained. Use `danube broker activate --broker-id <id>` to resume."
-                    );
-                    ("drained", "stale_restart")
-                }
-            }
-        } else {
-            ("active", "boot")
-        };
-
-        if let Err(e) = self
+    /// What the operator wants is kept: a broker drained with `danube broker unload` stays
+    /// drained until `danube broker activate`. A `--role lakehouse` node never serves topics.
+    pub(super) async fn mark_started(&self) -> Result<()> {
+        let lakehouse = self.service_config.node_role == NodeRole::Lakehouse;
+        let state = self
             .resources
             .cluster
-            .set_broker_state(
-                &self.broker_id.to_string(),
-                initial_state,
-                Some(state_reason),
-            )
-            .await
-        {
+            .mark_broker_started(&self.broker_id.to_string(), lakehouse)
+            .await?;
+        if state.desired == DesiredState::Drained {
             warn!(
-                state = initial_state,
-                reason = state_reason,
-                error = %e,
-                "failed to set initial broker state"
-            );
-        }
-        if initial_state == "drained" {
-            info!(
                 broker_id = %self.broker_id,
-                reason = state_reason,
-                "broker registered as drained (use `danube broker activate --broker-id <id>` to enable topic assignment)"
+                reason = %state.reason,
+                "broker is drained by an operator and gets no topics. \
+                 Use `danube broker activate --broker-id <id>` to resume."
             );
         }
+        Ok(())
     }
 
     /// On restart, the in-memory TopicManager is empty but metadata may still

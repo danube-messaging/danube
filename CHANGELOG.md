@@ -1,3 +1,30 @@
+<!-- Unreleased START -->
+## Unreleased
+
+**The load manager works from the real state of the cluster: balance is the same whichever broker you ask, and a drained broker stays drained.**
+
+### ⚖️ Balance you can trust
+
+* `danube broker balance` and `danube broker rebalance` are always answered by the Raft leader. Ask any broker, the CLI finds the leader.
+* Broker and topic counts come from the assignments in Raft. A dead broker no longer shows up after a leader change.
+* A manual rebalance tries each topic once and stops when nothing more can move. A second one is refused while the first is running.
+
+### 🔧 Broker state that lasts
+
+* A broker drained with `danube broker unload` stays drained after a restart, until `danube broker activate`.
+* A broker stopped with SIGTERM comes back active, and hands over its last topic before it exits.
+* `unload` with a namespace filter moves those topics and leaves the broker active, instead of stuck in `draining`.
+* `unload` and `activate` refuse an unknown broker id. `activate` refuses a `--role lakehouse` node.
+
+### 🩹 Missed events repaired
+
+* Each broker checks its assignments every 30 seconds, so a missed event no longer leaves a topic without a serving broker.
+
+### ⚠️ Upgrade notes
+
+* The stored broker state has a new format and the old one is not read. Drain brokers again after the upgrade if they must stay drained.
+<!-- Unreleased END -->
+
 <!-- v0.22.1 START -->
 ## v0.22.1 - 2026-12-19
 

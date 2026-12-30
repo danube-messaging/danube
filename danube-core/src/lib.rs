@@ -25,10 +25,10 @@ pub mod proto {
 pub mod admin_proto {
     include!("proto/danube_admin.rs");
 
-    /// gRPC response metadata naming the admin endpoint of the broker that owns a
-    /// topic. A broker that does not own the topic refuses a request that reads its
-    /// messages (`FailedPrecondition`) and sets this key; admin clients send the
-    /// request again to that endpoint.
+    /// gRPC response metadata naming the admin endpoint of the only broker that can answer
+    /// a request: the owner of a topic, or the cluster leader. Another broker refuses
+    /// (`FailedPrecondition`) and sets this key; admin clients send the request again to
+    /// that endpoint.
     pub const OWNER_ADMIN_ADDR_METADATA: &str = "x-danube-owner-admin-addr";
 }
 

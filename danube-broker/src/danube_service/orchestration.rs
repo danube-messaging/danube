@@ -11,7 +11,7 @@ use danube_raft::Raft;
 use tokio::time::{self, Duration};
 use tracing::{debug, info, warn};
 
-use super::{load_report, storage_apply, ClusterServices, DanubeService, LoadReport};
+use super::{load_report, storage_apply, ClusterServices, DanubeService, LoadManager, LoadReport};
 use crate::{
     broker_service::BrokerService, metadata_storage::MetadataStorage,
     resources::BASE_BROKER_LOAD_PATH, utils::join_path, watchers,
@@ -33,40 +33,30 @@ impl DanubeService {
         info!("leader election service started");
 
         // Load manager
-        let rx_event = cluster.load_manager.bootstrap(self.broker_id).await?;
-        let mut load_manager_cloned = cluster.load_manager.clone();
-        let broker_id = self.broker_id;
+        let rx_event = cluster.load_manager.bootstrap().await?;
+        let load_manager_cloned = cluster.load_manager.clone();
         let leader_election_cloned = cluster.leader_election.clone();
         tokio::spawn(async move {
             load_manager_cloned
-                .start(rx_event, broker_id, leader_election_cloned)
+                .start(rx_event, leader_election_cloned)
                 .await
         });
         info!("load manager service started");
 
-        // Automated rebalancing loop (always spawned so live LoadManager config updates via Raft activate immediately)
-        let lm_config = cluster.load_manager.current_config();
-        info!(
-            enabled = lm_config.rebalancing.enabled,
-            check_interval_seconds = lm_config.rebalancing.check_interval_seconds,
-            aggressiveness = ?lm_config.rebalancing.aggressiveness,
-            max_moves_per_hour = lm_config.rebalancing.max_moves_per_hour,
-            "starting automated rebalancing monitor"
+        // Automatic rebalancing. Always spawned, so turning it on applies at once.
+        tokio::spawn(
+            cluster
+                .load_manager
+                .clone()
+                .run_automatic(cluster.leader_election.clone()),
         );
-        let load_manager = cluster.load_manager.clone();
-        let rebalancing_config = lm_config.rebalancing;
-        let leader_election = cluster.leader_election.clone();
-        tokio::spawn(async move {
-            let _handle = load_manager.start_rebalancing_loop(rebalancing_config, leader_election);
-        });
 
-        // Periodic load reports (dynamically tracks LoadManager's interval handle)
-        let load_report_interval = cluster.load_manager.load_report_interval_handle();
-        let broker_service = Arc::clone(&self.broker);
-        let meta_store = self.meta_store.clone();
-        tokio::spawn(async move {
-            post_broker_load_report(broker_service, meta_store, load_report_interval).await
-        });
+        // Periodic load reports
+        tokio::spawn(post_broker_load_report(
+            Arc::clone(&self.broker),
+            self.meta_store.clone(),
+            cluster.load_manager.clone(),
+        ));
 
         // Broker watcher (watches for topic assignment/unload events)
         let broker_service = Arc::clone(&self.broker);
@@ -84,17 +74,13 @@ impl DanubeService {
 async fn post_broker_load_report(
     broker_service: Arc<BrokerService>,
     meta_store: MetadataStorage,
-    interval_seconds: Arc<std::sync::atomic::AtomicU64>,
+    load_manager: LoadManager,
 ) {
     let mut first_tick = true;
     loop {
         if !first_tick {
             let mut elapsed = 0u64;
-            while elapsed
-                < interval_seconds
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .max(1)
-            {
+            while elapsed < load_manager.load_report_interval_seconds() {
                 time::sleep(Duration::from_secs(1)).await;
                 elapsed += 1;
             }

@@ -35,26 +35,6 @@ pub(crate) struct LoadReport {
     pub(crate) broker_id: u64,
 }
 
-impl LoadReport {
-    /// Creates an empty load report for a newly registered broker.
-    /// This allows the broker to participate in topic assignment immediately,
-    /// even before its first real load report is published.
-    pub(crate) fn empty(broker_id: u64) -> Self {
-        Self {
-            resources_usage: vec![],
-            topics: vec![],
-            total_throughput_mbps: 0.0,
-            total_message_rate: 0,
-            total_lag_messages: 0,
-            timestamp: SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_secs(),
-            broker_id,
-        }
-    }
-}
-
 /// Per-topic load information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TopicLoad {
@@ -75,6 +55,20 @@ pub(crate) struct TopicLoad {
 }
 
 impl TopicLoad {
+    /// A topic nobody has reported yet.
+    pub(crate) fn unknown(topic_name: &str) -> Self {
+        Self {
+            topic_name: topic_name.to_string(),
+            message_rate: 0,
+            byte_rate: 0,
+            byte_rate_mbps: 0.0,
+            producer_count: 0,
+            consumer_count: 0,
+            subscription_count: 0,
+            backlog_messages: 0,
+        }
+    }
+
     /// Calculate an estimated load score for this topic
     /// Higher score = more loaded
     /// Used in rebalancing candidate selection to prioritize light topics

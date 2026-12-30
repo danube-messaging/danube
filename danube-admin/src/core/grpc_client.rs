@@ -22,12 +22,16 @@ impl tonic::service::Interceptor for BearerToken {
     }
 }
 
+type BrokerAdminClient = admin::broker_admin_client::BrokerAdminClient<
+    tonic::service::interceptor::InterceptedService<Channel, BearerToken>,
+>;
 type TopicAdminClient = admin::topic_admin_client::TopicAdminClient<
     tonic::service::interceptor::InterceptedService<Channel, BearerToken>,
 >;
 
-/// The owner's admin endpoint, from a broker's refusal to serve a topic it does not own.
-fn owner_admin_endpoint(status: &Status) -> Option<String> {
+/// The admin endpoint to ask instead, from a broker's refusal to answer for the owner of
+/// a topic or for the cluster leader.
+fn serving_admin_endpoint(status: &Status) -> Option<String> {
     if status.code() != tonic::Code::FailedPrecondition {
         return None;
     }
@@ -151,10 +155,17 @@ impl AdminGrpcClient {
         )
     }
 
-    /// Run a request that reads a topic's messages. Only the broker that owns the
-    /// topic serves it: another broker refuses and names the owner's admin endpoint,
-    /// and the request is sent once more, to that endpoint.
-    async fn on_topic_owner<Req, T, F, Fut>(&self, req: Req, call: F) -> Result<T>
+    fn broker_admin(&self) -> BrokerAdminClient {
+        admin::broker_admin_client::BrokerAdminClient::with_interceptor(
+            self.channel.clone(),
+            self.auth_interceptor(),
+        )
+    }
+
+    /// Run a request that only one broker can answer: the owner of a topic, or the
+    /// cluster leader. Another broker refuses and names the right admin endpoint, and
+    /// the request is sent once more, to that endpoint.
+    async fn on_serving_broker<Req, T, F, Fut>(&self, req: Req, call: F) -> Result<T>
     where
         Req: Clone,
         F: Fn(&AdminGrpcClient, Req) -> Fut,
@@ -165,19 +176,14 @@ impl AdminGrpcClient {
             Ok(Ok(resp)) => return Ok(resp.into_inner()),
             Ok(Err(status)) => status,
         };
-        let Some(owner) = owner_admin_endpoint(&status) else {
+        let Some(endpoint) = serving_admin_endpoint(&status) else {
             return Err(anyhow!("gRPC error: {}", status));
         };
-        let owner_client = AdminGrpcClient::connect(self.config_for_endpoint(owner.clone()))
+        let serving_client = AdminGrpcClient::connect(self.config_for_endpoint(endpoint.clone()))
             .await
-            .map_err(|e| {
-                anyhow!(
-                    "{} (connecting to the owner at {owner}: {e})",
-                    status.message()
-                )
-            })?;
-        owner_client
-            .execute_with_timeout(call(&owner_client, req))
+            .map_err(|e| anyhow!("{} (connecting to {endpoint}: {e})", status.message()))?;
+        serving_client
+            .execute_with_timeout(call(&serving_client, req))
             .await
     }
 
@@ -241,24 +247,22 @@ impl AdminGrpcClient {
         &self,
         req: admin::ClusterBalanceRequest,
     ) -> Result<admin::ClusterBalanceResponse> {
-        let mut client = admin::broker_admin_client::BrokerAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.get_cluster_balance(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.broker_admin();
+            async move { client.get_cluster_balance(req).await }
+        })
+        .await
     }
 
     pub async fn trigger_rebalance(
         &self,
         req: admin::RebalanceRequest,
     ) -> Result<admin::RebalanceResponse> {
-        let mut client = admin::broker_admin_client::BrokerAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.trigger_rebalance(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.broker_admin();
+            async move { client.trigger_rebalance(req).await }
+        })
+        .await
     }
 
     // ===== CLUSTER ADMIN METHODS =====
@@ -652,7 +656,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::PeekMessagesRequest,
     ) -> Result<admin::PeekMessagesResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.peek_messages(req).await }
         })
@@ -663,7 +667,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::TopicRequest,
     ) -> Result<admin::GetTopicTimeRangeResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.get_topic_time_range(req).await }
         })
@@ -674,7 +678,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::SampleTopicJsonRequest,
     ) -> Result<admin::SampleTopicJsonResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.sample_topic_json(req).await }
         })
@@ -685,7 +689,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::ExplainConsumerStallRequest,
     ) -> Result<admin::ExplainConsumerStallResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.explain_consumer_stall(req).await }
         })
@@ -696,7 +700,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::InferTopicSchemaRequest,
     ) -> Result<admin::InferTopicSchemaResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.infer_topic_schema(req).await }
         })
@@ -707,7 +711,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::BranchTopicRequest,
     ) -> Result<admin::BranchTopicResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.branch_topic(req).await }
         })
@@ -718,7 +722,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::SeekSubscriptionRequest,
     ) -> Result<admin::SeekSubscriptionResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.seek_subscription(req).await }
         })
@@ -729,7 +733,7 @@ impl AdminGrpcClient {
         &self,
         req: admin::ReplayDlqRequest,
     ) -> Result<admin::ReplayDlqResponse> {
-        self.on_topic_owner(req, |admin, req| {
+        self.on_serving_broker(req, |admin, req| {
             let mut client = admin.topic_admin();
             async move { client.replay_dlq(req).await }
         })
@@ -1048,7 +1052,7 @@ impl AdminGrpcClient {
 
 #[cfg(test)]
 mod tests {
-    use super::owner_admin_endpoint;
+    use super::serving_admin_endpoint;
     use danube_core::admin_proto::OWNER_ADMIN_ADDR_METADATA;
     use tonic::Status;
 
@@ -1066,7 +1070,7 @@ mod tests {
             "http://10.0.0.7:6650",
         );
         assert_eq!(
-            owner_admin_endpoint(&refused).as_deref(),
+            serving_admin_endpoint(&refused).as_deref(),
             Some("http://10.0.0.7:6650")
         );
     }
@@ -1074,10 +1078,10 @@ mod tests {
     #[test]
     fn other_errors_are_not_retried_on_another_broker() {
         assert_eq!(
-            owner_admin_endpoint(&Status::failed_precondition("no owner key")),
+            serving_admin_endpoint(&Status::failed_precondition("no owner key")),
             None
         );
         let not_found = with_owner(Status::not_found("x"), "http://10.0.0.7:6650");
-        assert_eq!(owner_admin_endpoint(&not_found), None);
+        assert_eq!(serving_admin_endpoint(&not_found), None);
     }
 }

@@ -40,7 +40,11 @@ async fn change_written_before_the_watcher_runs_is_applied() {
     .await
     .unwrap();
 
-    let load_manager = LoadManager::new(1, MetadataStorage::InMemory(mem.clone()));
+    let load_manager = LoadManager::new(
+        1,
+        MetadataStorage::InMemory(mem.clone()),
+        Default::default(),
+    );
     let applier = storage_apply::StorageConfigApplier::spawn(
         factory.clone(),
         storage_apply::StatusReporter::new(MetadataStorage::InMemory(mem.clone()), 1),

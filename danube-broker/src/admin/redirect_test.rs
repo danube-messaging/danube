@@ -1,4 +1,4 @@
-use super::{owner_admin_endpoint, served_elsewhere};
+use super::{reachable_admin_endpoint, refusal};
 use danube_core::admin_proto::OWNER_ADMIN_ADDR_METADATA;
 use serde_json::{json, Map, Value};
 
@@ -13,7 +13,7 @@ fn admin_endpoint_is_the_registered_address() {
         "admin_addr": "http://10.0.0.5:50051",
     }));
     assert_eq!(
-        owner_admin_endpoint(&info).as_deref(),
+        reachable_admin_endpoint(&info).as_deref(),
         Some("http://10.0.0.5:50051")
     );
 }
@@ -25,7 +25,7 @@ fn admin_endpoint_bound_on_all_interfaces_uses_the_advertised_host() {
         "admin_addr": "https://0.0.0.0:50051",
     }));
     assert_eq!(
-        owner_admin_endpoint(&info).as_deref(),
+        reachable_admin_endpoint(&info).as_deref(),
         Some("https://broker-1.danube.svc:50051")
     );
 
@@ -34,7 +34,7 @@ fn admin_endpoint_bound_on_all_interfaces_uses_the_advertised_host() {
         "admin_addr": "http://[::]:6650",
     }));
     assert_eq!(
-        owner_admin_endpoint(&ipv6).as_deref(),
+        reachable_admin_endpoint(&ipv6).as_deref(),
         Some("http://broker-2:6650")
     );
 }
@@ -42,13 +42,13 @@ fn admin_endpoint_bound_on_all_interfaces_uses_the_advertised_host() {
 #[test]
 fn admin_endpoint_missing_from_registration() {
     let info = registration(json!({ "broker_url": "http://10.0.0.5:6650" }));
-    assert_eq!(owner_admin_endpoint(&info), None);
+    assert_eq!(reachable_admin_endpoint(&info), None);
 }
 
 #[test]
 fn refusal_names_the_owner_and_carries_its_endpoint() {
-    let status = served_elsewhere(
-        "/default/orders",
+    let status = refusal(
+        "topic /default/orders",
         "42",
         Some("http://10.0.0.5:6650".to_string()),
     );
@@ -62,6 +62,6 @@ fn refusal_names_the_owner_and_carries_its_endpoint() {
         Some("http://10.0.0.5:6650")
     );
 
-    let unknown = served_elsewhere("/default/orders", "42", None);
+    let unknown = refusal("topic /default/orders", "42", None);
     assert!(unknown.metadata().get(OWNER_ADMIN_ADDR_METADATA).is_none());
 }

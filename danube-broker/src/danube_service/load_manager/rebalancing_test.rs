@@ -1,84 +1,146 @@
-//! Unit Tests for Rebalancing Data Structures
-//!
-//! Tests complex behavior of rebalancing history tracking (ring buffer, time-based filtering).
-//! These tests validate the rate limiting infrastructure that prevents rebalancing storms.
+use super::super::test_support::TestCluster;
+use super::*;
+use serde_json::json;
+use tokio::time::timeout;
 
-use super::rebalancing::*;
-use std::time::SystemTime;
-
-/// **Test:** Ring Buffer Behavior - FIFO with Capacity Limit
-///
-/// **Reason:** RebalancingHistory uses a ring buffer to track recent moves. This is complex
-/// data structure logic (overwrites oldest when full, maintains insertion order).
-///
-/// **Expectation:** With capacity=3, adding 5 items should keep only the last 3 in FIFO order.
-/// Validates the ring buffer correctly discards old entries and retrieves in reverse order.
-#[test]
-fn test_rebalancing_history_record() {
-    let mut history = RebalancingHistory::new(3);
-
-    // Add moves
-    for i in 0..5 {
-        let mv = RebalancingMove::new(
-            format!("/default/topic-{}", i),
-            1,
-            2,
-            RebalancingReason::LoadImbalance,
-            10.0,
-        );
-        history.record_move(mv);
+fn no_cooldown() -> RebalancingConfig {
+    RebalancingConfig {
+        cooldown_seconds: 0,
+        ..Default::default()
     }
-
-    // Should only keep last 3 (ring buffer)
-    assert_eq!(history.total_moves(), 3);
-
-    let recent = history.get_recent_moves(10);
-    assert_eq!(recent.len(), 3);
-    // Most recent first
-    assert_eq!(recent[0].topic_name, "/default/topic-4");
-    assert_eq!(recent[1].topic_name, "/default/topic-3");
-    assert_eq!(recent[2].topic_name, "/default/topic-2");
 }
 
-/// **Test:** Time-Based Filtering for Rate Limiting
-///
-/// **Reason:** The hourly rate limit is a critical safety feature that prevents rebalancing storms.
-/// This test validates the time-based filtering logic that counts only recent moves.
-///
-/// **Expectation:** Moves older than 1 hour (7200 seconds) should NOT be counted in the
-/// hourly limit. This ensures rate limiting works correctly across time boundaries.
-#[test]
-fn test_rebalancing_history_hourly_count() {
-    let mut history = RebalancingHistory::new(100);
+/// Run a manual rebalance to its end. Fails instead of hanging when it spins.
+async fn run(
+    c: &TestCluster,
+    config: RebalancingConfig,
+    max_moves: Option<usize>,
+    is_leader: bool,
+) -> usize {
+    let permit = c.lm.start_manual_run().expect("no other run");
+    let run = c.lm.run_manual(permit, config, max_moves, || is_leader);
+    timeout(Duration::from_secs(20), run)
+        .await
+        .expect("the run must end")
+}
 
-    // Add a move with current timestamp (should be counted)
-    let mv1 = RebalancingMove::new(
-        "/default/topic-1".to_string(),
-        1,
-        2,
-        RebalancingReason::LoadImbalance,
-        10.0,
-    );
-    history.record_move(mv1);
+#[tokio::test]
+async fn a_manual_run_ends_with_a_balanced_cluster() {
+    let c = TestCluster::new(&[1, 2, 3]).await;
+    c.assign_many(1, "t", 30).await;
+    c.spawn_handovers();
 
-    // Add a move with old timestamp (should not be counted)
-    let old_timestamp = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        .saturating_sub(7200); // 2 hours ago
+    let moved = run(&c, no_cooldown(), None, true).await;
 
-    let mut mv2 = RebalancingMove::new(
-        "/default/topic-2".to_string(),
-        1,
-        2,
-        RebalancingReason::LoadImbalance,
-        10.0,
-    );
-    mv2.timestamp = old_timestamp;
-    history.record_move(mv2);
+    assert!(moved >= 10, "{moved} moves");
+    let metrics = c.lm.imbalance(&c.lm.view().await.unwrap());
+    assert!(!metrics.needs_rebalancing(0.30));
+    let total = c.topic_count(1).await + c.topic_count(2).await + c.topic_count(3).await;
+    assert_eq!(total, 30, "no topic lost");
+}
 
-    // Only the recent move should be counted
-    assert_eq!(history.count_moves_in_last_hour(), 1);
-    assert_eq!(history.total_moves(), 2);
+/// Seen live before: a topic that could not move was picked again and again, 1,402 times
+/// in 10 seconds. Now it is tried once and the others move.
+#[tokio::test]
+async fn a_topic_that_cannot_move_is_tried_once() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(1, "t", 10).await;
+    // A leftover marker on a topic that has an owner: every move of it is refused.
+    let stuck = json!({"reason": "done", "id": "x"});
+    for i in 0..4 {
+        c.queue(&format!("/default/t-{i}"), stuck.clone()).await;
+    }
+    c.spawn_handovers();
+
+    let moved = run(&c, no_cooldown(), None, true).await;
+
+    assert!(moved >= 2, "{moved} moves");
+    for i in 0..4 {
+        let owner = c.lm.topic_owner(&format!("/default/t-{i}")).await;
+        assert_eq!(owner, Some(1));
+    }
+}
+
+#[tokio::test]
+async fn a_manual_run_ends_when_nothing_can_move() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(1, "t", 6).await;
+    for i in 0..6 {
+        c.queue(&format!("/default/t-{i}"), json!({"reason": "done"}))
+            .await;
+    }
+    assert_eq!(run(&c, no_cooldown(), None, true).await, 0);
+}
+
+#[tokio::test]
+async fn a_manual_run_respects_max_moves_and_the_blacklist() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(1, "t", 10).await;
+    c.assign_many(1, "keep", 10).await;
+    c.spawn_handovers();
+    let mut config = no_cooldown();
+    config.blacklist_topics = (0..10).map(|i| format!("/default/keep-{i}")).collect();
+
+    assert_eq!(run(&c, config, Some(3), true).await, 3);
+
+    let view = c.lm.view().await.unwrap();
+    let moved: Vec<_> = view.brokers[&2]
+        .topics
+        .iter()
+        .map(|t| &t.topic_name)
+        .collect();
+    assert_eq!(moved.len(), 3);
+    assert!(moved.iter().all(|t| t.starts_with("/default/t-")));
+}
+
+#[tokio::test]
+async fn a_manual_run_stops_when_leadership_is_lost() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(1, "t", 10).await;
+    assert_eq!(run(&c, no_cooldown(), None, false).await, 0);
+    assert_eq!(c.topic_count(1).await, 10);
+}
+
+#[tokio::test]
+async fn only_one_manual_run_at_a_time() {
+    let c = TestCluster::new(&[1, 2]).await;
+    let permit = c.lm.start_manual_run();
+    assert!(permit.is_some());
+    assert!(c.lm.start_manual_run().is_none());
+    drop(permit);
+    assert!(c.lm.start_manual_run().is_some());
+}
+
+#[tokio::test]
+async fn an_automatic_cycle_leaves_reliable_topics_on_local_storage() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(1, "t", 10).await;
+    for i in 0..9 {
+        let strategy = serde_json::to_value(ConfigDispatchStrategy::Reliable).unwrap();
+        c.put(&format!("/topics/default/t-{i}/delivery"), strategy)
+            .await;
+    }
+    let mut history = RebalancingHistory::new(10);
+
+    c.lm.automatic_cycle(&no_cooldown(), &mut history)
+        .await
+        .unwrap();
+
+    assert_eq!(c.lm.topic_owner("/default/t-9").await, None, "moving");
+    assert_eq!(c.topic_count(1).await, 9);
+}
+
+#[tokio::test]
+async fn an_automatic_cycle_stops_at_the_hourly_limit() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(1, "t", 10).await;
+    let config = RebalancingConfig {
+        max_moves_per_hour: 1,
+        ..no_cooldown()
+    };
+    let mut history = RebalancingHistory::new(10);
+    for _ in 0..3 {
+        c.lm.automatic_cycle(&config, &mut history).await.unwrap();
+    }
+    assert_eq!(c.topic_count(1).await, 9);
 }

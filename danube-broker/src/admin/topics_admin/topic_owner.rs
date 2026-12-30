@@ -3,16 +3,13 @@
 //! A topic has exactly one owning broker (ADR 0002), and with local storage only that
 //! broker holds the messages. Another broker must not open its own, empty, copy of the
 //! storage: it refuses with `FailedPrecondition` and names the owner's admin endpoint
-//! in the [`OWNER_ADMIN_ADDR_METADATA`] response metadata, so admin clients can send
+//! in the response metadata (see `admin::redirect`), so admin clients can send
 //! the request again to the owner.
 
 use crate::admin::DanubeAdminImpl;
 use crate::cli::up::BrokerMode;
 use crate::topic::TopicStore;
-use danube_core::admin_proto::OWNER_ADMIN_ADDR_METADATA;
 use danube_core::message::StreamMessage;
-use serde_json::{Map, Value};
-use tonic::metadata::MetadataValue;
 use tonic::Status;
 
 impl DanubeAdminImpl {
@@ -35,13 +32,9 @@ impl DanubeAdminImpl {
         if owner == self.broker_service.broker_id.to_string() {
             return Ok(());
         }
-        let endpoint = self
-            .resources
-            .cluster
-            .get_broker_register_info(&owner)
-            .await
-            .and_then(|info| owner_admin_endpoint(&info));
-        Err(served_elsewhere(&normalized, &owner, endpoint))
+        Err(self
+            .served_elsewhere(&format!("topic {normalized}"), &owner)
+            .await)
     }
 
     /// The message store of a topic this broker serves.
@@ -112,44 +105,3 @@ impl DanubeAdminImpl {
         }
     }
 }
-
-/// The refusal sent by a broker that does not own `topic`.
-fn served_elsewhere(topic: &str, owner: &str, endpoint: Option<String>) -> Status {
-    let message = match &endpoint {
-        Some(endpoint) => format!(
-            "topic {topic} is served by broker {owner}: send the request to its admin endpoint {endpoint}"
-        ),
-        None => format!(
-            "topic {topic} is served by broker {owner}, which has no registered admin endpoint"
-        ),
-    };
-    let mut status = Status::failed_precondition(message);
-    if let Some(value) = endpoint.and_then(|e| MetadataValue::try_from(e.as_str()).ok()) {
-        status
-            .metadata_mut()
-            .insert(OWNER_ADMIN_ADDR_METADATA, value);
-    }
-    status
-}
-
-/// The admin endpoint a client can reach, from a broker's registration. A broker that
-/// binds its admin port on all interfaces (`0.0.0.0`, `::`) registers that address:
-/// use the host of its advertised `broker_url` instead.
-fn owner_admin_endpoint(info: &Map<String, Value>) -> Option<String> {
-    let admin = info.get("admin_addr")?.as_str()?;
-    let (scheme, address) = admin.split_once("://").unwrap_or(("http", admin));
-    let (host, port) = address.rsplit_once(':')?;
-    if !matches!(host, "0.0.0.0" | "[::]" | "::") {
-        return Some(format!("{scheme}://{host}:{port}"));
-    }
-    let broker_url = info.get("broker_url")?.as_str()?;
-    let broker_address = broker_url
-        .split_once("://")
-        .map_or(broker_url, |(_, rest)| rest);
-    let (broker_host, _) = broker_address.rsplit_once(':')?;
-    Some(format!("{scheme}://{broker_host}:{port}"))
-}
-
-#[cfg(test)]
-#[path = "topic_owner_test.rs"]
-mod tests;

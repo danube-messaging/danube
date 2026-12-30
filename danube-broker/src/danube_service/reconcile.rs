@@ -10,7 +10,7 @@
 //!   finished.
 //! - [`Reconciler`] runs on the leader. Once on gaining leadership (after a linearizable
 //!   read) and then every [`SCAN_INTERVAL`], it completes unassigned markers nobody acted
-//!   on, applies the failover delay, gives topics with neither owner nor marker a marker,
+//!   on, applies the failover delay, removes the load reports of dead brokers, gives topics with neither owner nor marker a marker,
 //!   and cleans up deletions whose broker never came back. It never waits inside the
 //!   load manager event loop: a "second look" is the next scan.
 
@@ -25,11 +25,13 @@ use tracing::{debug, info, warn};
 
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::cluster::{marker_from_broker, marker_is_pending_move, new_marker_id};
-use crate::resources::{Resources, BASE_BROKER_PATH, BASE_DELETING_PATH, BASE_UNASSIGNED_PATH};
+use crate::resources::{
+    Resources, BASE_BROKER_LOAD_PATH, BASE_BROKER_PATH, BASE_DELETING_PATH, BASE_UNASSIGNED_PATH,
+};
 use crate::topic_control::TopicManager;
 use crate::utils::join_path;
 
-use super::load_manager::{config::REGISTRATION_TTL_SECONDS, LoadManager};
+use super::load_manager::{broker_id_under, config::REGISTRATION_TTL_SECONDS, LoadManager};
 
 /// Leader scan interval. Matches the registration renewal and leader check rhythm.
 pub(crate) const SCAN_INTERVAL: Duration = Duration::from_secs(10);
@@ -213,12 +215,15 @@ impl Reconciler {
 
     /// One reconciliation pass. Public in the crate for tests.
     pub(crate) async fn scan(&mut self) {
-        let registered: HashSet<u64> = self
-            .load_manager
-            .registered_brokers()
-            .await
-            .into_iter()
-            .collect();
+        // Without the registrations every broker would look dead: do nothing this time.
+        let registered: HashSet<u64> = match self.load_manager.registered_brokers().await {
+            Ok(brokers) => brokers.into_iter().collect(),
+            Err(e) => {
+                warn!(error = %e, "cannot read the registered brokers, scan skipped");
+                return;
+            }
+        };
+        remove_old_load_reports(&self.meta_store, &registered).await;
         self.failovers(&registered).await;
         self.markers(&registered).await;
         self.orphans().await;
@@ -471,6 +476,26 @@ impl Reconciler {
     }
 }
 
+/// Remove the load reports of brokers that are gone. A broker that comes back posts a new
+/// one.
+async fn remove_old_load_reports(meta_store: &MetadataStorage, registered: &HashSet<u64>) {
+    let keys = meta_store
+        .get_childrens(BASE_BROKER_LOAD_PATH)
+        .await
+        .unwrap_or_default();
+    for key in keys {
+        let gone = broker_id_under(BASE_BROKER_LOAD_PATH, &key)
+            .map_or(false, |id| !registered.contains(&id));
+        if !gone {
+            continue;
+        }
+        match meta_store.delete(&key).await {
+            Ok(()) => info!(key = %key, "removed the load report of a broker that is gone"),
+            Err(e) => warn!(key = %key, error = %e, "removing an old load report failed"),
+        }
+    }
+}
+
 /// Whether the leader should finish a deletion itself now.
 ///
 /// - No owner (the topic had no broker when it was deleted): nobody to wait for.
@@ -531,6 +556,21 @@ mod tests {
             .unwrap();
         assert!(marker_still_current(&store, &key, &old).await);
         assert_eq!(store.get(&key, MetaOptions::None).await.unwrap(), Some(old));
+    }
+
+    #[tokio::test]
+    async fn only_reports_of_missing_brokers_are_removed() {
+        let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
+        for id in [1, 2] {
+            let key = format!("{BASE_BROKER_LOAD_PATH}/{id}");
+            store
+                .put(&key, Value::Null, MetaOptions::None)
+                .await
+                .unwrap();
+        }
+        remove_old_load_reports(&store, &HashSet::from([1])).await;
+        let left = store.get_childrens(BASE_BROKER_LOAD_PATH).await.unwrap();
+        assert_eq!(left, vec!["/cluster/load/1".to_string()]);
     }
 
     /// Deleting a topic that had no owner (stranded) must not block recreating it for the

@@ -4,7 +4,7 @@ use danube_core::metadata::{MetaOptions, MetadataStore};
 use tokio::time::{sleep, Duration, Instant};
 use tracing::{error, info, warn};
 
-use crate::resources::{BASE_BROKER_PATH, BASE_REGISTER_PATH};
+use crate::resources::BASE_REGISTER_PATH;
 use crate::utils::join_path;
 
 pub(crate) async fn register_broker(
@@ -96,7 +96,6 @@ pub(crate) async fn register_broker(
 
     // Background task renews the registration periodically via put_with_ttl.
     // Resilient: retries with backoff on failure instead of breaking.
-    // If failures exceed TTL duration, marks the broker as drained on recovery.
     let broker_id_owned = broker_id.to_string();
     let renew_interval = Duration::from_secs((ttl as u64) / 3);
     let ttl_ms = (ttl as u64) * 1000;
@@ -115,31 +114,13 @@ pub(crate) async fn register_broker(
             {
                 Ok(_) => {
                     if registration_lost {
-                        // Recovered after being presumed dead.
-                        // Registration renewed, but set state to drained for safety.
+                        // The leader may have moved the topics meanwhile. The broker
+                        // returns to service, and gets new topics like any other.
                         warn!(
                             broker_id = %broker_id_owned,
                             consecutive_failure_ms,
-                            "registration recovered after expiry — setting broker to drained"
+                            "registration recovered after expiry, broker is back in service"
                         );
-                        let state_path = join_path(&[BASE_BROKER_PATH, &broker_id_owned, "state"]);
-                        let drained = serde_json::json!({
-                            "mode": "drained",
-                            "reason": "registration_expired"
-                        });
-                        if let Err(e) = store.put(&state_path, drained, MetaOptions::None).await {
-                            error!(
-                                broker_id = %broker_id_owned,
-                                error = %e,
-                                "failed to set broker state to drained after recovery"
-                            );
-                        } else {
-                            info!(
-                                broker_id = %broker_id_owned,
-                                "broker set to drained after registration recovery. \
-                                 Use `danube broker activate --broker-id <id>` to resume."
-                            );
-                        }
                         registration_lost = false;
                     }
                     // Reset failure tracking on success
@@ -160,8 +141,7 @@ pub(crate) async fn register_broker(
                             broker_id = %broker_id_owned,
                             ttl_ms,
                             consecutive_failure_ms,
-                            "registration likely expired (failures > TTL). \
-                             Will register as drained on recovery."
+                            "registration likely expired (failures > TTL), still retrying"
                         );
                         registration_lost = true;
                     }
