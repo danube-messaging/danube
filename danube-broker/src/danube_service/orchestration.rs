@@ -44,20 +44,12 @@ impl DanubeService {
         });
         info!("load manager service started");
 
-        // Automatic rebalancing. Always spawned, so turning it on applies at once.
+        // The balance metric, and automatic rebalancing while it is on
         tokio::spawn(
             cluster
                 .load_manager
                 .clone()
-                .run_automatic(cluster.leader_election.clone()),
-        );
-
-        // The balance metric, also while automatic rebalancing is off
-        tokio::spawn(
-            cluster
-                .load_manager
-                .clone()
-                .publish_balance(cluster.leader_election.clone()),
+                .watch_balance(cluster.leader_election.clone()),
         );
 
         // Periodic load reports
@@ -96,10 +88,10 @@ async fn post_load_reports(
             warn!(broker_id, error = %e, "unable to post the load report");
         }
         // Read the interval every second, so a new setting applies at once.
-        let mut waited = 0;
-        while waited < load_manager.load_report_interval_seconds() {
+        let mut waited = Duration::ZERO;
+        while waited < load_manager.report_interval() {
             time::sleep(Duration::from_secs(1)).await;
-            waited += 1;
+            waited += Duration::from_secs(1);
         }
     }
 }

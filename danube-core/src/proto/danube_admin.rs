@@ -527,41 +527,40 @@ pub struct BrokerLoadInfo {
     #[prost(bool, tag = "5")]
     pub is_underloaded: bool,
 }
-/// Request to trigger manual rebalancing
+/// Request to plan a rebalance, and to run the plan unless it is a dry run
 #[allow(clippy::all)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct RebalanceRequest {
-    /// If true, only calculate and return proposed moves without executing
+    /// Only return the plan
     #[prost(bool, tag = "1")]
     pub dry_run: bool,
-    /// Maximum number of topic moves to execute (default: from config)
+    /// Move at most this many topics (default: no limit)
     #[prost(uint32, optional, tag = "2")]
     pub max_moves: ::core::option::Option<u32>,
-    /// Proceed even if reliable topics move without their stored messages (local storage).
+    /// Also move reliable topics that leave their stored messages behind (local storage)
     #[prost(bool, tag = "3")]
     pub force: bool,
 }
-/// Response from rebalancing operation
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RebalanceResponse {
-    /// True if rebalancing was successful or dry-run completed
+    /// The plan runs in the background: see GetRebalanceStatus
     #[prost(bool, tag = "1")]
-    pub success: bool,
-    /// Number of moves actually executed (0 for dry-run)
-    #[prost(uint32, tag = "2")]
-    pub moves_executed: u32,
-    /// Proposed or executed moves
-    #[prost(message, repeated, tag = "3")]
+    pub started: bool,
+    /// The whole plan, in the order it runs
+    #[prost(message, repeated, tag = "2")]
     pub proposed_moves: ::prost::alloc::vec::Vec<ProposedMove>,
-    /// Error message if success = false
-    #[prost(string, tag = "4")]
-    pub error_message: ::prost::alloc::string::String,
-    /// Reliable topics whose stored messages stay behind when they move (local storage).
-    #[prost(string, repeated, tag = "5")]
+    #[prost(string, tag = "3")]
+    pub message: ::prost::alloc::string::String,
+    /// What the plan cannot solve or leaves out
+    #[prost(string, repeated, tag = "4")]
     pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Coefficient of variation of the load now, and expected after the plan
+    #[prost(double, tag = "5")]
+    pub variation_before: f64,
+    #[prost(double, tag = "6")]
+    pub variation_after: f64,
 }
-/// A proposed or executed topic move
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProposedMove {
@@ -573,8 +572,48 @@ pub struct ProposedMove {
     pub to_broker: u64,
     #[prost(double, tag = "4")]
     pub estimated_load: f64,
-    #[prost(string, tag = "5")]
-    pub reason: ::prost::alloc::string::String,
+}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RebalanceStatusRequest {}
+/// The current rebalance or the last one. The leader keeps it in memory: after a leader
+/// change there is none.
+#[allow(clippy::all)]
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct RebalanceStatusResponse {
+    #[prost(bool, tag = "1")]
+    pub running: bool,
+    /// "manual" or "auto". Empty when there was no rebalance.
+    #[prost(string, tag = "2")]
+    pub trigger: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "3")]
+    pub planned: u32,
+    #[prost(uint32, tag = "4")]
+    pub in_progress: u32,
+    #[prost(uint32, tag = "5")]
+    pub moved: u32,
+    /// Moves that failed, or no longer made sense when their turn came
+    #[prost(uint32, tag = "6")]
+    pub skipped: u32,
+    /// Unix time in seconds
+    #[prost(uint64, tag = "7")]
+    pub started_at: u64,
+    #[prost(uint64, optional, tag = "8")]
+    pub finished_at: ::core::option::Option<u64>,
+    /// How it is going, or how it ended
+    #[prost(string, tag = "9")]
+    pub message: ::prost::alloc::string::String,
+}
+/// Stop the current rebalance. Moves that have started still finish.
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CancelRebalanceRequest {}
+#[allow(clippy::all)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CancelRebalanceResponse {
+    /// False when nothing was running
+    #[prost(bool, tag = "1")]
+    pub cancelled: bool,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
@@ -1783,6 +1822,56 @@ pub mod broker_admin_client {
                 .insert(GrpcMethod::new("danube_admin.BrokerAdmin", "TriggerRebalance"));
             self.inner.unary(req, path, codec).await
         }
+        pub async fn get_rebalance_status(
+            &mut self,
+            request: impl tonic::IntoRequest<super::RebalanceStatusRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RebalanceStatusResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.BrokerAdmin/GetRebalanceStatus",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new("danube_admin.BrokerAdmin", "GetRebalanceStatus"),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        pub async fn cancel_rebalance(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CancelRebalanceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CancelRebalanceResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/danube_admin.BrokerAdmin/CancelRebalance",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("danube_admin.BrokerAdmin", "CancelRebalance"));
+            self.inner.unary(req, path, codec).await
+        }
         /// In-memory diagnostics (logs and metrics ring buffers)
         pub async fn get_broker_logs(
             &mut self,
@@ -1895,6 +1984,20 @@ pub mod broker_admin_server {
             request: tonic::Request<super::RebalanceRequest>,
         ) -> std::result::Result<
             tonic::Response<super::RebalanceResponse>,
+            tonic::Status,
+        >;
+        async fn get_rebalance_status(
+            &self,
+            request: tonic::Request<super::RebalanceStatusRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::RebalanceStatusResponse>,
+            tonic::Status,
+        >;
+        async fn cancel_rebalance(
+            &self,
+            request: tonic::Request<super::CancelRebalanceRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CancelRebalanceResponse>,
             tonic::Status,
         >;
         /// In-memory diagnostics (logs and metrics ring buffers)
@@ -2284,6 +2387,97 @@ pub mod broker_admin_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = TriggerRebalanceSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.BrokerAdmin/GetRebalanceStatus" => {
+                    #[allow(non_camel_case_types)]
+                    struct GetRebalanceStatusSvc<T: BrokerAdmin>(pub Arc<T>);
+                    impl<
+                        T: BrokerAdmin,
+                    > tonic::server::UnaryService<super::RebalanceStatusRequest>
+                    for GetRebalanceStatusSvc<T> {
+                        type Response = super::RebalanceStatusResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::RebalanceStatusRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as BrokerAdmin>::get_rebalance_status(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = GetRebalanceStatusSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/danube_admin.BrokerAdmin/CancelRebalance" => {
+                    #[allow(non_camel_case_types)]
+                    struct CancelRebalanceSvc<T: BrokerAdmin>(pub Arc<T>);
+                    impl<
+                        T: BrokerAdmin,
+                    > tonic::server::UnaryService<super::CancelRebalanceRequest>
+                    for CancelRebalanceSvc<T> {
+                        type Response = super::CancelRebalanceResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CancelRebalanceRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as BrokerAdmin>::cancel_rebalance(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CancelRebalanceSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

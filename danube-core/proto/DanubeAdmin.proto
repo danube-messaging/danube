@@ -32,6 +32,8 @@ service BrokerAdmin {
   // Load Balancing & Rebalancing RPCs (Phase 3)
   rpc GetClusterBalance(ClusterBalanceRequest) returns (ClusterBalanceResponse);
   rpc TriggerRebalance(RebalanceRequest) returns (RebalanceResponse);
+  rpc GetRebalanceStatus(RebalanceStatusRequest) returns (RebalanceStatusResponse);
+  rpc CancelRebalance(CancelRebalanceRequest) returns (CancelRebalanceResponse);
 
   // In-memory diagnostics (logs and metrics ring buffers)
   rpc GetBrokerLogs(GetBrokerLogsRequest) returns (GetBrokerLogsResponse);
@@ -493,37 +495,62 @@ message BrokerLoadInfo {
   bool is_underloaded = 5;
 }
 
-// Request to trigger manual rebalancing
+// Request to plan a rebalance, and to run the plan unless it is a dry run
 message RebalanceRequest {
-  // If true, only calculate and return proposed moves without executing
+  // Only return the plan
   bool dry_run = 1;
-  // Maximum number of topic moves to execute (default: from config)
+  // Move at most this many topics (default: no limit)
   optional uint32 max_moves = 2;
-  // Proceed even if reliable topics move without their stored messages (local storage).
+  // Also move reliable topics that leave their stored messages behind (local storage)
   bool force = 3;
 }
 
-// Response from rebalancing operation
 message RebalanceResponse {
-  // True if rebalancing was successful or dry-run completed
-  bool success = 1;
-  // Number of moves actually executed (0 for dry-run)
-  uint32 moves_executed = 2;
-  // Proposed or executed moves
-  repeated ProposedMove proposed_moves = 3;
-  // Error message if success = false
-  string error_message = 4;
-  // Reliable topics whose stored messages stay behind when they move (local storage).
-  repeated string warnings = 5;
+  // The plan runs in the background: see GetRebalanceStatus
+  bool started = 1;
+  // The whole plan, in the order it runs
+  repeated ProposedMove proposed_moves = 2;
+  string message = 3;
+  // What the plan cannot solve or leaves out
+  repeated string warnings = 4;
+  // Coefficient of variation of the load now, and expected after the plan
+  double variation_before = 5;
+  double variation_after = 6;
 }
 
-// A proposed or executed topic move
 message ProposedMove {
   string topic_name = 1;
   uint64 from_broker = 2;
   uint64 to_broker = 3;
   double estimated_load = 4;
-  string reason = 5;
+}
+
+message RebalanceStatusRequest {}
+
+// The current rebalance or the last one. The leader keeps it in memory: after a leader
+// change there is none.
+message RebalanceStatusResponse {
+  bool running = 1;
+  // "manual" or "auto". Empty when there was no rebalance.
+  string trigger = 2;
+  uint32 planned = 3;
+  uint32 in_progress = 4;
+  uint32 moved = 5;
+  // Moves that failed, or no longer made sense when their turn came
+  uint32 skipped = 6;
+  // Unix time in seconds
+  uint64 started_at = 7;
+  optional uint64 finished_at = 8;
+  // How it is going, or how it ended
+  string message = 9;
+}
+
+// Stop the current rebalance. Moves that have started still finish.
+message CancelRebalanceRequest {}
+
+message CancelRebalanceResponse {
+  // False when nothing was running
+  bool cancelled = 1;
 }
 
 // ─── Cluster Admin messages ─────────────────────────────────────────────────

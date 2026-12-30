@@ -68,7 +68,7 @@ impl DanubeMcpServer {
     ///
     /// Side effects: Moves topics between brokers gracefully. With shared cluster storage no
     /// messages are lost. With local storage, reliable topics would leave their stored
-    /// messages behind: the request is refused and the dry run lists them in its warnings.
+    /// messages behind, so they stay where they are and the warnings name them.
     /// Topics are reassigned to balance load automatically based on current broker utilization.
     ///
     /// Always use dry_run=true first to preview which topics will move without applying changes.
@@ -85,6 +85,33 @@ impl DanubeMcpServer {
         Parameters(params): Parameters<tools::cluster::RebalanceParams>,
     ) -> Result<CallToolResult, McpError> {
         let output = tools::cluster::trigger_rebalance(&self.client, params).await;
+        Ok(Self::tool_result(output))
+    }
+
+    /// Show the progress of the current rebalance, or the result of the last one.
+    ///
+    /// Use it after trigger_rebalance. The leader keeps this in memory: after a leader
+    /// change there is nothing to show, and the rest of the plan does not run.
+    #[tool(annotations(
+        read_only_hint = true,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn rebalance_status(&self) -> Result<CallToolResult, McpError> {
+        let output = tools::cluster::rebalance_status(&self.client).await;
+        Ok(Self::tool_result(output))
+    }
+
+    /// Stop the current rebalance, manual or automatic. Moves that have started still finish.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = false,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn cancel_rebalance(&self) -> Result<CallToolResult, McpError> {
+        let output = tools::cluster::cancel_rebalance(&self.client).await;
         Ok(Self::tool_result(output))
     }
 

@@ -11,11 +11,12 @@ use crate::security::authn::get_security_context;
 use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::admin_proto::{
     broker_admin_server::BrokerAdmin, ActivateBrokerRequest, ActivateBrokerResponse,
-    BrokerListResponse, BrokerLogEntry, BrokerResponse, ClusterBalanceRequest,
-    ClusterBalanceResponse, Empty, GetBrokerLogsRequest, GetBrokerLogsResponse,
-    GetMetricsSnapshotRequest, GetMetricsSnapshotResponse, MetricSample, MetricSeries,
-    NamespaceListResponse, RebalanceRequest, RebalanceResponse, UnloadBrokerRequest,
-    UnloadBrokerResponse,
+    BrokerListResponse, BrokerLogEntry, BrokerResponse, CancelRebalanceRequest,
+    CancelRebalanceResponse, ClusterBalanceRequest, ClusterBalanceResponse, Empty,
+    GetBrokerLogsRequest, GetBrokerLogsResponse, GetMetricsSnapshotRequest,
+    GetMetricsSnapshotResponse, MetricSample, MetricSeries, NamespaceListResponse,
+    RebalanceRequest, RebalanceResponse, RebalanceStatusRequest, RebalanceStatusResponse,
+    UnloadBrokerRequest, UnloadBrokerResponse,
 };
 
 use tonic::{Request, Response};
@@ -139,6 +140,22 @@ impl BrokerAdmin for DanubeAdminImpl {
         request: Request<RebalanceRequest>,
     ) -> std::result::Result<Response<RebalanceResponse>, tonic::Status> {
         balance::trigger_rebalance(self, request).await
+    }
+
+    #[tracing::instrument(level = Level::INFO, skip_all)]
+    async fn get_rebalance_status(
+        &self,
+        request: Request<RebalanceStatusRequest>,
+    ) -> std::result::Result<Response<RebalanceStatusResponse>, tonic::Status> {
+        balance::get_rebalance_status(self, request).await
+    }
+
+    #[tracing::instrument(level = Level::INFO, skip_all)]
+    async fn cancel_rebalance(
+        &self,
+        request: Request<CancelRebalanceRequest>,
+    ) -> std::result::Result<Response<CancelRebalanceResponse>, tonic::Status> {
+        balance::cancel_rebalance(self, request).await
     }
 
     #[tracing::instrument(level = Level::INFO, skip_all)]

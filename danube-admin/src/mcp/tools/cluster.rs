@@ -81,53 +81,58 @@ pub async fn trigger_rebalance(client: &Arc<AdminGrpcClient>, params: RebalanceP
 
     match client.trigger_rebalance(req).await {
         Ok(response) => {
-            if !response.success {
-                return format!("Rebalancing failed: {}", response.error_message);
+            let mut output = format!("{}\n", response.message);
+            for warning in &response.warnings {
+                output.push_str(&format!("Warning: {warning}\n"));
             }
-
-            let mut output = String::new();
-            for w in &response.warnings {
-                output.push_str(&format!("Warning: {}\n", w));
+            if response.proposed_moves.is_empty() {
+                return output;
             }
-
-            if params.dry_run {
-                output.push_str("DRY RUN - No changes were made\n\n");
-            } else if response.proposed_moves.len() > 1 {
-                output.push_str("Rebalancing started in background!\n");
-                output.push_str(
-                    "First move initiated, remaining moves will execute automatically.\n\n",
-                );
-            } else if response.moves_executed > 0 {
-                output.push_str("Rebalancing completed!\n\n");
-            } else {
-                output.push_str("Cluster is already balanced.\n\n");
-            }
-
             output.push_str(&format!(
-                "Moves initiated: {}\n\
-                 Total proposed: {}\n\n",
-                response.moves_executed,
+                "Load variation (CV): {:.3} now, {:.3} after\n\nTopics to move ({}):\n",
+                response.variation_before,
+                response.variation_after,
                 response.proposed_moves.len()
             ));
-
-            if !response.proposed_moves.is_empty() {
-                output.push_str("Topic movements:\n");
-                for (i, mv) in response.proposed_moves.iter().enumerate() {
-                    output.push_str(&format!(
-                        "  {}. {} (broker {} -> broker {})\n     Reason: {}\n     Est. load: {:.2}\n",
-                        i + 1,
-                        mv.topic_name,
-                        mv.from_broker,
-                        mv.to_broker,
-                        mv.reason,
-                        mv.estimated_load
-                    ));
-                }
+            for mv in &response.proposed_moves {
+                output.push_str(&format!(
+                    "  {} (broker {} -> broker {}), load {:.2}\n",
+                    mv.topic_name, mv.from_broker, mv.to_broker, mv.estimated_load
+                ));
             }
-
+            if response.started {
+                output
+                    .push_str("\nIt runs in the background. Use rebalance_status to follow it.\n");
+            }
             output
         }
         Err(e) => format!("Error triggering rebalance: {}", e),
+    }
+}
+
+pub async fn rebalance_status(client: &Arc<AdminGrpcClient>) -> String {
+    match client.rebalance_status().await {
+        Ok(status) if status.trigger.is_empty() => status.message,
+        Ok(status) => format!(
+            "Rebalance ({}): {}\nMoved: {} of {}\nIn progress: {}\nSkipped: {}\n",
+            status.trigger,
+            status.message,
+            status.moved,
+            status.planned,
+            status.in_progress,
+            status.skipped
+        ),
+        Err(e) => format!("Error getting the rebalance status: {}", e),
+    }
+}
+
+pub async fn cancel_rebalance(client: &Arc<AdminGrpcClient>) -> String {
+    match client.cancel_rebalance().await {
+        Ok(response) if response.cancelled => {
+            "Cancelled. Moves that have started still finish.".to_string()
+        }
+        Ok(_) => "No rebalance is running.".to_string(),
+        Err(e) => format!("Error cancelling the rebalance: {}", e),
     }
 }
 

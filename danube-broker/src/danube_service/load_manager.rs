@@ -3,34 +3,38 @@
 //! load reports, so any of them can take over.
 //!
 //! - `view`: the cluster, built from Raft for each decision
-//! - `assignment`: placement of new and moved topics, failover
-//! - `rankings`: load score per broker
-//! - `imbalance`: how uneven the cluster is, and which topic to move next
-//! - `moves`: one topic move, and the memory of recent moves
-//! - `rebalancing`: automatic and manual runs
+//! - `placement`: which broker gets a topic without an owner
+//! - `assignment`: gives the topic to that broker, failover
+//! - `balance`: how even the load is
+//! - `planner`: which topics to move where
+//! - `executor` and `moves`: run a plan, one topic move
+//! - `automatic`: when the leader rebalances on its own
 //! - `config`: cluster-wide settings, stored in Raft
 //!
 //! Interrupted moves and failovers are finished by the reconciler (`reconcile.rs`).
 
 pub(crate) mod assignment;
+mod automatic;
+pub(crate) mod balance;
 pub(crate) mod config;
-pub(crate) mod imbalance;
+pub(crate) mod executor;
 mod moves;
-mod rankings;
-mod rebalancing;
+mod placement;
+pub(crate) mod planner;
 pub(crate) mod view;
 
 #[cfg(test)]
 mod test_support;
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use anyhow::Result;
 use danube_core::metadata::{MetadataError, MetadataStore, WatchEvent, WatchStream};
 use danube_persistent_storage::StorageFactory;
 use futures::stream::StreamExt;
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use super::leader_election::{LeaderElection, LeaderElectionState};
@@ -38,7 +42,8 @@ use super::load_report::LoadReport;
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::{BASE_BROKER_LOAD_PATH, BASE_REGISTER_PATH, BASE_UNASSIGNED_PATH};
 use config::{LoadManagerConfig, RebalancingConfig, REGISTRATION_TTL_SECONDS};
-use view::ClusterView;
+use executor::RunState;
+use view::ReceivedReport;
 
 /// Cheap to clone: every clone shares the same state.
 #[derive(Debug, Clone)]
@@ -46,12 +51,14 @@ pub(crate) struct LoadManager {
     broker_id: u64,
     meta_store: MetadataStorage,
     /// The last load report of each broker.
-    reports: Arc<RwLock<HashMap<u64, LoadReport>>>,
+    reports: Arc<RwLock<HashMap<u64, ReceivedReport>>>,
     config: Arc<RwLock<LoadManagerConfig>>,
     /// The broker's storage factory, to tell whether cluster storage is shared.
     storage_factory: Arc<RwLock<Option<StorageFactory>>>,
-    /// True while a manual rebalance runs.
-    manual_run: Arc<AtomicBool>,
+    /// The current rebalance or the last one.
+    run: Arc<RunState>,
+    /// When rebalancing last moved a topic.
+    moved_at: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
 impl LoadManager {
@@ -66,7 +73,8 @@ impl LoadManager {
             reports: Arc::default(),
             config: Arc::new(RwLock::new(config)),
             storage_factory: Arc::default(),
-            manual_run: Arc::default(),
+            run: Arc::default(),
+            moved_at: Arc::default(),
         }
     }
 
@@ -93,8 +101,8 @@ impl LoadManager {
         self.current_config().failover_delay_seconds
     }
 
-    pub(crate) fn load_report_interval_seconds(&self) -> u64 {
-        self.current_config().load_report_interval_seconds.max(1)
+    pub(crate) fn report_interval(&self) -> Duration {
+        Duration::from_secs(self.current_config().load_report_interval_seconds.max(1))
     }
 
     /// Give the load manager the broker's storage factory (cluster mode startup).
@@ -110,11 +118,6 @@ impl LoadManager {
             .expect("storage factory lock")
             .as_ref()
             .map_or(false, |f| f.has_shared_storage())
-    }
-
-    /// Load score of every registered broker, lowest first.
-    pub(crate) fn rankings(&self, view: &ClusterView) -> Vec<(u64, usize)> {
-        rankings::rank(&self.current_config().assignment_strategy, view)
     }
 
     // ----- Cluster events -----
@@ -213,34 +216,41 @@ impl LoadManager {
 
     // ----- Load reports -----
 
-    /// Replace the stored reports with the current ones.
+    /// Replace the reports here with the stored ones.
     async fn read_load_reports(&self) -> Result<()> {
-        let mut current = HashMap::new();
-        for entry in self.meta_store.get_bulk(BASE_BROKER_LOAD_PATH).await? {
+        let stored = self.meta_store.get_bulk(BASE_BROKER_LOAD_PATH).await?;
+        let mut reports = self.reports.write().expect("load reports lock");
+        let mut previous = std::mem::take(&mut *reports);
+        for entry in stored {
             let Some(broker_id) = broker_id_under(BASE_BROKER_LOAD_PATH, &entry.key) else {
                 continue;
             };
-            if let Some(report) = parse_load_report(broker_id, &entry.value) {
-                current.insert(broker_id, report);
-            }
+            let Some(report) = parse_load_report(broker_id, &entry.value) else {
+                continue;
+            };
+            // A report that changed while this broker was not looking is recent.
+            let at = previous.remove(&broker_id).and_then(|before| {
+                if before.report.timestamp == report.timestamp {
+                    before.at
+                } else {
+                    Some(Instant::now())
+                }
+            });
+            reports.insert(broker_id, ReceivedReport { report, at });
         }
-        *self.reports.write().expect("load reports lock") = current;
         Ok(())
     }
 
     fn store_load_report(&self, broker_id: u64, value: Option<&[u8]>) {
-        let report = match value {
-            None => None,
-            Some(value) => match parse_load_report(broker_id, value) {
-                Some(report) => Some(report),
-                None => return,
-            },
-        };
         let mut reports = self.reports.write().expect("load reports lock");
-        match report {
-            Some(report) => reports.insert(broker_id, report),
-            None => reports.remove(&broker_id),
+        let Some(value) = value else {
+            reports.remove(&broker_id);
+            return;
         };
+        if let Some(report) = parse_load_report(broker_id, value) {
+            let at = Some(Instant::now());
+            reports.insert(broker_id, ReceivedReport { report, at });
+        }
     }
 }
 

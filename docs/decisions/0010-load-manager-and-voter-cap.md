@@ -6,13 +6,19 @@
 
 - The Raft leader runs the load manager. Brokers publish small periodic load reports (about every 30s) into metadata.
 - **What a report says.** CPU and memory against the container's limits (without the page cache), disk and network rates, and the traffic of the topics: bytes in, bytes out and messages, smoothed over about a minute. It names the 50 most expensive topics and sums up the rest, so its size does not grow with the number of topics.
-- **Placement** of new topics uses an assignment strategy: `fair` (topic count), `balanced` (topic count and traffic, CPU and memory; the default) or `weighted_load` (adaptive bottleneck weighting).
-- **Rebalancing** is **off by default**. When enabled (`danube cluster load-manager ...`), it uses profiles (conservative, balanced, aggressive) that bound the CV threshold, check interval, moves per hour and cooldowns. Topics younger than `min_topic_age_seconds` or blacklisted (exact topic or `/ns/*`) never move.
-- **Automatic rebalancing skips reliable topics on local cluster storage**: moving them would leave their stored messages behind (0002).
-- Manual tools: `danube broker balance` (report), `danube broker rebalance [--dry-run] [--max-moves] [--force]`, `danube broker unload [--force]`, `danube topic unload [--force]`. With local cluster storage they refuse to move reliable topics unless `--force` is given; `rebalance` refuses only when it plans a move and such a topic could be picked (blacklisted topics do not count). `--dry-run` lists them as warnings.
+- **Cost.** A topic costs its traffic plus a small fixed amount, so the number of topics evens out when they are idle. A new topic counts as an average one until its broker reports it.
+- **Placement** gives a topic to the active broker with the lowest cost. Brokers near their CPU or memory limit come last. Partitions of one topic go to different brokers when costs are similar.
+- **One planner.** `plan(view) -> moves` is a pure function. The dry run, manual and automatic rebalancing all use it, so the dry run shows what runs. It relieves brokers over 80% CPU or 85% memory first, then evens out the cost. It picks the topic that fits the gap best, not the lightest, and moves a topic at most once per plan.
+- **Hot topics.** A topic too expensive for any broker is reported, not moved around.
+- **One run at a time**, in memory on the leader, with several moves in parallel. The profile is the pace: `conservative` 1 at a time and 2 per minute, `balanced` 4 and 20, `aggressive` 16 without a limit. It stops after repeated failures. The plan is not stored in Raft: after a leader change the reconciler finishes the moves in progress and the rest is dropped.
+- **Automatic rebalancing** is **off by default**. It acts when an imbalance lasts three load reports, or when a broker joins or is activated. A topic it moved stays for 10 minutes.
+- **A silent broker** (no report for three intervals) neither gives nor gets topics, and does not block the others. A new leader waits up to two report intervals for reports.
+- **Reliable topics on local cluster storage stay.** Moving them would leave their stored messages behind (0002). Automatic rebalancing never moves them. `broker rebalance` leaves them out and names them, unless `--force` is given. `broker unload` and `topic unload` refuse without `--force`.
+- **Pinned topics** (`--blacklist-topics`, exact topic or `/ns/*`) never move.
+- Manual tools: `danube broker balance`, `danube broker rebalance [--dry-run] [--max-moves] [--force]`, `danube broker rebalance status`, `danube broker rebalance cancel`.
+- **Clients follow a move.** The old broker ends the streams of the consumers and answers `Unavailable` to their producers, so every SDK looks up the new owner and goes on. `NotFound` is only for a producer whose topic was deleted.
 - **One view, built from Raft.** Every decision starts from a fresh view of the metadata: registrations say which brokers exist, assignments say who owns which topic. Load reports only add numbers, so an old report or a dead broker never changes who owns what. The leader deletes the reports of brokers that are gone.
-- **Only the leader answers** `broker balance` and `broker rebalance`. Another broker refuses and names the leader's admin endpoint; the CLI follows it, so the admin can ask any broker.
-- **One manual rebalance at a time.** A run waits for each move to finish, tries a topic at most once, and stops when the leader changes.
+- **Only the leader answers** `broker balance` and `broker rebalance`, also `status` and `cancel`. Another broker refuses and names the leader's admin endpoint; the CLI follows it, so the admin can ask any broker.
 
 ## Broker state
 
@@ -30,7 +36,7 @@
 
 ## Assignment and recovery
 
-- **Claim, then assign.** Before writing an assignment, the leader swaps the topic's marker to `{"reason": "assigning", ...}` with compare-and-swap and checks ownership again, so two leaders or two events never assign the same topic twice. Among brokers with similar scores, and when no broker has reported yet, it picks the one with the fewest topics.
+- **Claim, then assign.** Before writing an assignment, the leader swaps the topic's marker to `{"reason": "assigning", ...}` with compare-and-swap and checks ownership again, so two leaders or two events never assign the same topic twice. When no broker has reported yet, the number of topics decides.
 - **Failover delay.** A broker whose registration has expired keeps its topics until `failover_delay_seconds` (default 32, the registration TTL) has passed, then the leader moves them. The leader never fails over its own topics.
 - **Reconciler.** The leader runs a reconciler on gaining leadership (after a linearizable read) and then every 10s. It completes unassigned markers nobody acted on, applies the failover delay, gives a marker to topics with neither owner nor marker, removes `done` markers, and finishes deletions whose broker never came back (after 10 minutes, at once when the topic had no owner).
 - **Assignment resync.** Each broker compares its loaded topics with its assignments every 30s and after a lost watch, so a missed event never leaves a topic unloaded, or loaded in two places.
@@ -53,5 +59,6 @@ Rebalancing is only safe because topic moves are metadata operations (0002). Kee
 
 - Ownership and broker state come from Raft, never from load reports or a copy kept in memory.
 - New placement inputs must come from load reports, not from per-message hooks.
-- Any automatic action must respect the cooldowns and support `--dry-run`.
+- Every move comes from the planner, so that `--dry-run` stays exact.
+- When a topic leaves a broker, its clients must get `Unavailable` or the end of their stream, never an error they give up on.
 

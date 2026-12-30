@@ -2,66 +2,194 @@
 //! other brokers send the client to it.
 
 use danube_core::admin_proto::{
-    BrokerLoadInfo, ClusterBalanceRequest, ClusterBalanceResponse, ProposedMove, RebalanceRequest,
-    RebalanceResponse,
+    BrokerLoadInfo, CancelRebalanceRequest, CancelRebalanceResponse, ClusterBalanceRequest,
+    ClusterBalanceResponse, ProposedMove, RebalanceRequest, RebalanceResponse,
+    RebalanceStatusRequest, RebalanceStatusResponse,
 };
 use tonic::{Request, Response, Status};
 use tracing::info;
 
 use crate::admin::{ClusterAdmin, DanubeAdminImpl};
-use crate::broker_service::NODE_BOUND_WARNING;
 use crate::danube_service::load_manager::{
-    config::RebalancingConfig, imbalance::is_topic_blacklisted, view::ClusterView,
+    balance::Balance,
+    executor::Trigger,
+    planner::{plan, Plan, PlannedMove},
 };
 use crate::security::authn::get_security_context;
 use crate::security::authz::{enforce_authorization, Permission, Resource};
+
+/// A message names at most this many topics.
+const MAX_NAMED_TOPICS: usize = 10;
 
 pub(super) async fn get_cluster_balance(
     admin: &DanubeAdminImpl,
     request: Request<ClusterBalanceRequest>,
 ) -> Result<Response<ClusterBalanceResponse>, Status> {
-    let security_context = get_security_context(&request)?;
-    enforce_authorization(
-        &security_context,
-        &Resource::Cluster,
-        Permission::ManageCluster,
-        &admin.resources.security,
-    )
-    .await?;
+    authorize(admin, &request).await?;
     let load_manager = &admin.ensure_leader("cluster balance").await?.load_manager;
 
     let view = load_manager.view().await.map_err(cannot_read_cluster)?;
-    let metrics = load_manager.imbalance(&view);
-    let brokers: Vec<BrokerLoadInfo> = load_manager
-        .rankings(&view)
-        .into_iter()
-        .map(|(broker_id, load)| BrokerLoadInfo {
-            broker_id,
-            load: load as f64,
-            topic_count: view.topic_count(broker_id) as u32,
-            is_overloaded: metrics.overloaded_brokers.contains(&broker_id),
-            is_underloaded: metrics.underloaded_brokers.contains(&broker_id),
+    let balance = Balance::of(&view);
+    let mut brokers: Vec<BrokerLoadInfo> = view
+        .brokers
+        .iter()
+        .map(|(id, broker)| BrokerLoadInfo {
+            broker_id: *id,
+            load: broker.cost(),
+            topic_count: broker.topics.len() as u32,
+            is_overloaded: balance.overloaded.contains(id),
+            is_underloaded: balance.underloaded.contains(id),
         })
         .collect();
+    brokers.sort_by(|a, b| a.load.total_cmp(&b.load));
 
     Ok(Response::new(ClusterBalanceResponse {
-        coefficient_of_variation: metrics.coefficient_of_variation,
-        mean_load: metrics.mean_load,
-        max_load: metrics.max_load,
-        min_load: metrics.min_load,
-        std_deviation: metrics.std_deviation,
+        coefficient_of_variation: balance.coefficient_of_variation,
+        mean_load: balance.mean,
+        max_load: balance.max,
+        min_load: balance.min,
+        std_deviation: balance.std_deviation,
         broker_count: brokers.len() as u32,
         brokers,
         assignment_strategy: format!("{:?}", load_manager.current_config().assignment_strategy),
     }))
 }
 
+/// Plan, then run the plan in the background unless this is a dry run.
 pub(super) async fn trigger_rebalance(
     admin: &DanubeAdminImpl,
     request: Request<RebalanceRequest>,
 ) -> Result<Response<RebalanceResponse>, Status> {
-    let security_context = get_security_context(&request)?;
+    let actor = authorize(admin, &request).await?;
     let req = request.into_inner();
+    let cluster = admin.ensure_leader("cluster rebalance").await?;
+    let load_manager = &cluster.load_manager;
+
+    // `enabled` is about automatic rebalancing only: a manual run ignores it.
+    let config = load_manager.rebalancing_config();
+    let view = load_manager.view().await.map_err(cannot_read_cluster)?;
+    let before = Balance::of(&view);
+    let node_bound = load_manager.node_bound_topics(&view).await;
+    let max_moves = req.max_moves.map_or(usize::MAX, |max| max as usize);
+    let plan = plan(&view, max_moves, |topic| {
+        !config.is_pinned(topic) && (req.force || !node_bound.contains(topic))
+    });
+
+    let mut warnings: Vec<String> = plan.hotspots.iter().map(|h| h.to_string()).collect();
+    let silent = view.silent_brokers();
+    if !silent.is_empty() {
+        warnings.push(format!(
+            "brokers {silent:?} have not reported their load lately and are left out"
+        ));
+    }
+    if req.force {
+        let moving = plan.moves.iter().map(|mv| mv.topic.as_str());
+        let moving: Vec<&str> = moving.filter(|t| node_bound.contains(*t)).collect();
+        if !moving.is_empty() {
+            let topics = names(moving);
+            warnings.push(format!(
+                "stored messages of these reliable topics stay behind (local storage): {topics}"
+            ));
+        }
+    } else if !node_bound.is_empty() && !before.is_even() {
+        let topics = names(node_bound.iter().map(String::as_str).collect());
+        warnings.push(format!(
+            "these reliable topics are left out, because their stored messages would stay behind (local storage): {topics}. Use --force to move them anyway"
+        ));
+    }
+
+    let message = match (plan.moves.is_empty(), before.is_even()) {
+        (true, true) => "Cluster is balanced",
+        (true, false) => "The cluster is not balanced, but no topic can move",
+        (false, _) if req.dry_run => "Dry run, nothing has moved",
+        (false, _) => "Rebalance started",
+    };
+    let started = !req.dry_run && !plan.moves.is_empty();
+    let response = RebalanceResponse {
+        started,
+        proposed_moves: plan.moves.iter().map(proposed_move).collect(),
+        message: message.to_string(),
+        warnings,
+        variation_before: before.coefficient_of_variation,
+        variation_after: plan.variation_after,
+    };
+    if started {
+        start_manual_run(admin, cluster, plan, &actor).await?;
+    }
+    Ok(Response::new(response))
+}
+
+pub(super) async fn get_rebalance_status(
+    admin: &DanubeAdminImpl,
+    request: Request<RebalanceStatusRequest>,
+) -> Result<Response<RebalanceStatusResponse>, Status> {
+    authorize(admin, &request).await?;
+    let cluster = admin.ensure_leader("rebalance status").await?;
+    let Some(status) = cluster.load_manager.run_status() else {
+        return Ok(Response::new(RebalanceStatusResponse {
+            message: "No rebalance has run since this broker became the leader".to_string(),
+            ..Default::default()
+        }));
+    };
+    Ok(Response::new(RebalanceStatusResponse {
+        running: status.is_running(),
+        trigger: status.trigger.name().to_string(),
+        planned: status.planned as u32,
+        in_progress: status.in_progress as u32,
+        moved: status.moved as u32,
+        skipped: status.skipped as u32,
+        started_at: status.started_at,
+        finished_at: status.finished_at,
+        message: status.message,
+    }))
+}
+
+pub(super) async fn cancel_rebalance(
+    admin: &DanubeAdminImpl,
+    request: Request<CancelRebalanceRequest>,
+) -> Result<Response<CancelRebalanceResponse>, Status> {
+    let actor = authorize(admin, &request).await?;
+    let cluster = admin.ensure_leader("rebalance cancel").await?;
+    let cancelled = cluster.load_manager.cancel_run();
+    if cancelled {
+        audit(admin, &actor, "rebalance_cancelled", serde_json::json!({})).await;
+    }
+    Ok(Response::new(CancelRebalanceResponse { cancelled }))
+}
+
+async fn start_manual_run(
+    admin: &DanubeAdminImpl,
+    cluster: &ClusterAdmin,
+    plan: Plan,
+    actor: &str,
+) -> Result<(), Status> {
+    let planned = plan.moves.len();
+    let load_manager = cluster.load_manager.clone();
+    let run = load_manager
+        .start_run(Trigger::Manual, plan.moves)
+        .ok_or_else(|| {
+            Status::failed_precondition(
+                "a rebalance is already running, see `danube broker rebalance status`",
+            )
+        })?;
+    info!(planned, "manual rebalance started");
+    let details = serde_json::json!({ "planned": planned, "trigger": "manual" });
+    audit(admin, actor, "rebalance_started", details).await;
+
+    let leadership = cluster.leadership.clone();
+    let pace = load_manager.rebalancing_config().pace();
+    tokio::spawn(async move {
+        let status = load_manager
+            .execute(run, pace, || leadership.is_leader())
+            .await;
+        load_manager.audit_run_end(status).await;
+    });
+    Ok(())
+}
+
+/// Returns the name of the caller.
+async fn authorize<T>(admin: &DanubeAdminImpl, request: &Request<T>) -> Result<String, Status> {
+    let security_context = get_security_context(request)?;
     enforce_authorization(
         &security_context,
         &Resource::Cluster,
@@ -69,104 +197,32 @@ pub(super) async fn trigger_rebalance(
         &admin.resources.security,
     )
     .await?;
-    let cluster = admin.ensure_leader("cluster rebalance").await?;
-    let load_manager = &cluster.load_manager;
-
-    // `enabled` is about automatic rebalancing only: a manual run ignores it.
-    let config = load_manager.rebalancing_config();
-    let view = load_manager.view().await.map_err(cannot_read_cluster)?;
-    let metrics = load_manager.imbalance(&view);
-    let node_bound = movable_node_bound_topics(admin, &view, &config).await;
-    let warnings: Vec<String> = node_bound
-        .iter()
-        .map(|t| format!("{t}: stored messages stay on its broker if it moves (local storage)"))
-        .collect();
-    let respond = |moves_executed: u32, proposed_moves: Vec<ProposedMove>, message: String| {
-        Ok(Response::new(RebalanceResponse {
-            success: true,
-            moves_executed,
-            proposed_moves,
-            error_message: message,
-            warnings: warnings.clone(),
-        }))
-    };
-
-    let threshold = config.aggressiveness.threshold();
-    if !metrics.needs_rebalancing(threshold) {
-        let cv = metrics.coefficient_of_variation;
-        let message = format!("Cluster is balanced (CV: {cv:.3}, threshold: {threshold:.3})");
-        return respond(0, vec![], message);
-    }
-    let Some(first_move) = load_manager.first_move(&view, &metrics, &config) else {
-        let message = "No suitable topics found for rebalancing".to_string();
-        return respond(0, vec![], message);
-    };
-    let proposed_moves = vec![ProposedMove {
-        topic_name: first_move.topic_name,
-        from_broker: first_move.from_broker,
-        to_broker: first_move.to_broker,
-        estimated_load: first_move.estimated_load,
-        reason: format!("{:?}", first_move.reason),
-    }];
-    if req.dry_run {
-        let message = "Dry run: rebalancing will continue until balanced".to_string();
-        return respond(0, proposed_moves, message);
-    }
-    if !node_bound.is_empty() && !req.force {
-        return Err(Status::failed_precondition(format!(
-            "{} reliable topic(s) could move without their stored messages: {}. {} Run again with --force to rebalance anyway.",
-            node_bound.len(),
-            node_bound.join(", "),
-            NODE_BOUND_WARNING
-        )));
-    }
-
-    spawn_manual_run(cluster, config, req.max_moves)?;
-    let _ = crate::audit::record_audit_event(
-        &admin.resources.store,
-        security_context.principal.principal_name(),
-        "trigger_rebalance",
-        "cluster",
-        serde_json::json!({ "max_moves": req.max_moves }),
-    )
-    .await;
-    let message = "Rebalancing started in background, will continue until balanced".to_string();
-    respond(1, proposed_moves, message)
+    Ok(security_context.principal.principal_name().to_string())
 }
 
-fn spawn_manual_run(
-    cluster: &ClusterAdmin,
-    config: RebalancingConfig,
-    max_moves: Option<u32>,
-) -> Result<(), Status> {
-    let run = cluster.load_manager.start_manual_run().ok_or_else(|| {
-        Status::failed_precondition("a rebalance is already running, wait until it finishes")
-    })?;
-    info!(?max_moves, "manual rebalance started");
-    let load_manager = cluster.load_manager.clone();
-    let leadership = cluster.leadership.clone();
-    tokio::spawn(async move {
-        let max_moves = max_moves.map(|m| m as usize);
-        load_manager
-            .run_manual(run, config, max_moves, || leadership.is_leader())
-            .await
-    });
-    Ok(())
+async fn audit(admin: &DanubeAdminImpl, actor: &str, action: &str, details: serde_json::Value) {
+    let store = &admin.resources.store;
+    let _ = crate::audit::record_audit_event(store, actor, action, "cluster", details).await;
 }
 
-/// Reliable topics on local cluster storage that a rebalance could pick. They would leave
-/// their stored messages behind.
-async fn movable_node_bound_topics(
-    admin: &DanubeAdminImpl,
-    view: &ClusterView,
-    config: &RebalancingConfig,
-) -> Vec<String> {
-    let movable: Vec<String> = view
-        .topic_names()
-        .filter(|t| !is_topic_blacklisted(t, &config.blacklist_topics))
-        .map(str::to_string)
-        .collect();
-    admin.broker_service.node_bound_topics(&movable).await
+fn proposed_move(mv: &PlannedMove) -> ProposedMove {
+    ProposedMove {
+        topic_name: mv.topic.clone(),
+        from_broker: mv.from,
+        to_broker: mv.to,
+        estimated_load: mv.cost,
+    }
+}
+
+fn names(mut topics: Vec<&str>) -> String {
+    topics.sort_unstable();
+    let more = topics.len().saturating_sub(MAX_NAMED_TOPICS);
+    topics.truncate(MAX_NAMED_TOPICS);
+    let mut names = topics.join(", ");
+    if more > 0 {
+        names.push_str(&format!(" and {more} more"));
+    }
+    names
 }
 
 fn cannot_read_cluster(error: anyhow::Error) -> Status {

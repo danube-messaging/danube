@@ -551,6 +551,9 @@ impl Subscription {
         if let Some(dispatcher) = self.dispatcher.as_mut() {
             dispatcher.disconnect_all_consumers(persist).await?;
         }
+        for consumer in self.consumers.values() {
+            consumer.close_stream().await;
+        }
 
         Ok(consumers_id)
     }

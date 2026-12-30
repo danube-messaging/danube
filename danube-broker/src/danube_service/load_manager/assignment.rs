@@ -7,6 +7,7 @@ use metrics::counter;
 use serde_json::Value;
 use tracing::{error, info, warn};
 
+use super::placement::choose_broker;
 use super::view::ClusterView;
 use super::LoadManager;
 use crate::broker_metrics::BROKER_ASSIGNMENTS_TOTAL;
@@ -43,6 +44,35 @@ enum Target {
     Nowhere,
 }
 
+fn target_of_marker(view: &ClusterView, topic: &str, marker: &Value) -> Target {
+    let from = marker_from_broker(marker);
+    let to = marker
+        .get("to_broker")
+        .and_then(|v| v.as_u64())
+        .filter(|t| view.is_active(*t));
+    let ready = marker.get("ready").and_then(|v| v.as_bool()) == Some(true);
+
+    let broker = match marker_reason(marker) {
+        // Finish a claim with the same target, or claim again if that broker is gone.
+        Some("assigning") => to.or_else(|| choose_broker(view, topic, None, from)),
+        // Still sealing on its source broker: wait. If the source is no longer
+        // registered, the move was interrupted.
+        Some("unload") | Some("rebalance") if !ready => {
+            if from.map_or(false, |f| view.is_registered(f)) {
+                return Target::NotYet;
+            }
+            choose_broker(view, topic, from, None)
+        }
+        Some("rebalance") => to.or_else(|| choose_broker(view, topic, from, None)),
+        // The source broker restarted during its unload: give it back.
+        Some("reclaim") => choose_broker(view, topic, None, from),
+        // `unload` ready, `drain_redirect`, `null` (new topic, failover): any active
+        // broker but the source, or the source if it is the only one.
+        _ => choose_broker(view, topic, from, None),
+    };
+    broker.map_or(Target::Nowhere, Target::Broker)
+}
+
 impl LoadManager {
     /// Assign the topic of one `/cluster/unassigned/{topic}` marker, if it has no owner
     /// and the marker allows it.
@@ -70,7 +100,7 @@ impl LoadManager {
             return Ok(AssignOutcome::NoMarker);
         }
 
-        let target = match self.target_of_marker(&self.view().await?, &marker) {
+        let target = match target_of_marker(&self.view().await?, topic_name, &marker) {
             Target::Broker(id) => id,
             Target::NotYet => return Ok(AssignOutcome::Waiting),
             Target::Nowhere => {
@@ -90,35 +120,6 @@ impl LoadManager {
         }
         self.write_assignment(key, topic_name, target).await?;
         Ok(AssignOutcome::Assigned(target))
-    }
-
-    fn target_of_marker(&self, view: &ClusterView, marker: &Value) -> Target {
-        let from = marker_from_broker(marker);
-        let to = marker
-            .get("to_broker")
-            .and_then(|v| v.as_u64())
-            .filter(|t| view.is_active(*t));
-        let ready = marker.get("ready").and_then(|v| v.as_bool()) == Some(true);
-
-        let broker = match marker_reason(marker) {
-            // Finish a claim with the same target, or claim again if that broker is gone.
-            Some("assigning") => to.or_else(|| self.pick_broker(view, None, from)),
-            // Still sealing on its source broker: wait. If the source is no longer
-            // registered, the move was interrupted.
-            Some("unload") | Some("rebalance") if !ready => {
-                if from.map_or(false, |f| view.is_registered(f)) {
-                    return Target::NotYet;
-                }
-                self.pick_broker(view, from, None)
-            }
-            Some("rebalance") => to.or_else(|| self.pick_broker(view, from, None)),
-            // The source broker restarted during its unload: give it back.
-            Some("reclaim") => self.pick_broker(view, None, from),
-            // `unload` ready, `drain_redirect`, `null` (new topic, failover): any active
-            // broker but the source, or the source if it is the only one.
-            _ => self.pick_broker(view, from, None),
-        };
-        broker.map_or(Target::Nowhere, Target::Broker)
     }
 
     /// Swap the marker to a claim for `target`. `None` when another claim won.
@@ -162,25 +163,6 @@ impl LoadManager {
             warn!(key = %key, error = %err, "failed to delete unassigned entry after assignment");
         }
         Ok(())
-    }
-
-    /// Choose an active broker: `prefer` if it is active, otherwise the best one but
-    /// `exclude`, otherwise `exclude` itself when it is the only active broker.
-    pub(super) fn pick_broker(
-        &self,
-        view: &ClusterView,
-        exclude: Option<u64>,
-        prefer: Option<u64>,
-    ) -> Option<u64> {
-        if let Some(preferred) = prefer.filter(|p| view.is_active(*p)) {
-            return Some(preferred);
-        }
-        let ranked: Vec<(u64, usize)> = self
-            .rankings(view)
-            .into_iter()
-            .filter(|(id, _)| view.is_active(*id) && Some(*id) != exclude)
-            .collect();
-        least_loaded(view, &ranked).or_else(|| exclude.filter(|e| view.is_active(*e)))
     }
 
     /// Broker ids with a registration under `/cluster/register`.
@@ -237,24 +219,6 @@ impl LoadManager {
         }
         Ok(())
     }
-}
-
-/// Among the brokers with about the lowest score, the one with the fewest topics.
-///
-/// Scores are coarse and change slowly, so always taking the first would send a burst of
-/// new topics to one broker. `ranked` is sorted by score, lowest first.
-fn least_loaded(view: &ClusterView, ranked: &[(u64, usize)]) -> Option<u64> {
-    let lowest = ranked.first()?.1;
-    let similar = if lowest < 10 {
-        lowest
-    } else {
-        lowest + (lowest / 10).max(1)
-    };
-    ranked
-        .iter()
-        .take_while(|(_, score)| *score <= similar)
-        .min_by_key(|(id, _)| view.topic_count(*id))
-        .map(|(id, _)| *id)
 }
 
 #[cfg(test)]

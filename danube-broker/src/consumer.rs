@@ -296,6 +296,13 @@ impl Consumer {
         session.cancel_stream();
     }
 
+    /// End the stream to the client, because its topic leaves this broker. Without this
+    /// the client waits on a stream that never delivers anything again.
+    pub(crate) async fn close_stream(&self) {
+        self.cancel_stream().await;
+        *self.stream_sender.write().unwrap() = None;
+    }
+
     /// Blocking send path used by reliable dispatchers.
     ///
     /// Directly streams message into the gRPC response channel.

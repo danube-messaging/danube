@@ -1,6 +1,5 @@
-use super::super::test_support::{load_report, TestCluster};
+use super::super::test_support::{load_report, topic_load, TestCluster};
 use super::*;
-use crate::danube_service::load_manager::config::AssignmentStrategy;
 use serde_json::json;
 
 /// Queue the topic, process its marker once and return the outcome.
@@ -42,19 +41,22 @@ async fn new_topics_spread_over_equal_brokers() {
     }
 }
 
-/// With `balanced`, an extra topic hardly changes the score. Brokers with similar scores
-/// still share a burst, because the topic count decides between them.
+/// Every new topic counts as an average one at once. Without that, a burst goes to the
+/// broker that had the least traffic in the last report.
 #[tokio::test]
-async fn a_burst_spreads_over_brokers_with_similar_scores() {
-    let c = TestCluster::with_strategy(&[1, 2, 3], AssignmentStrategy::Balanced).await;
-    for (id, cpu) in [(1, 30.0), (2, 31.0), (3, 32.0)] {
-        c.report(load_report(id, cpu, 30.0, vec![]));
+async fn a_burst_of_new_topics_does_not_land_on_one_broker() {
+    let c = TestCluster::new(&[1, 2, 3]).await;
+    for (id, traffic) in [(1, 5.0), (2, 4.0), (3, 3.0)] {
+        c.assign(id, &format!("/default/old-{id}")).await;
+        let topics = vec![topic_load(&format!("/default/old-{id}"), traffic)];
+        c.report(load_report(id, 0.0, 0.0, topics));
     }
     for i in 0..30 {
         assign(&c, &format!("/default/t{i}"), Value::Null).await;
     }
     for id in [1, 2, 3] {
-        assert_eq!(c.topic_count(id).await, 10);
+        let count = c.topic_count(id).await;
+        assert!((10..=12).contains(&count), "broker {id} has {count}");
     }
 }
 
@@ -62,7 +64,7 @@ async fn a_burst_spreads_over_brokers_with_similar_scores() {
 /// everything itself.
 #[tokio::test]
 async fn placement_without_reports_uses_topic_counts() {
-    let c = TestCluster::with_strategy(&[1, 2], AssignmentStrategy::Balanced).await;
+    let c = TestCluster::new(&[1, 2]).await;
     c.assign(1, "/default/existing").await;
     assert_eq!(
         assign(&c, "/default/n", Value::Null).await,

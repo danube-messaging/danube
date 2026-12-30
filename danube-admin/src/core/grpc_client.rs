@@ -265,6 +265,22 @@ impl AdminGrpcClient {
         .await
     }
 
+    pub async fn rebalance_status(&self) -> Result<admin::RebalanceStatusResponse> {
+        self.on_serving_broker(admin::RebalanceStatusRequest {}, |admin, req| {
+            let mut client = admin.broker_admin();
+            async move { client.get_rebalance_status(req).await }
+        })
+        .await
+    }
+
+    pub async fn cancel_rebalance(&self) -> Result<admin::CancelRebalanceResponse> {
+        self.on_serving_broker(admin::CancelRebalanceRequest {}, |admin, req| {
+            let mut client = admin.broker_admin();
+            async move { client.cancel_rebalance(req).await }
+        })
+        .await
+    }
+
     // ===== CLUSTER ADMIN METHODS =====
 
     pub async fn cluster_status(&self) -> Result<admin::ClusterStatusResponse> {

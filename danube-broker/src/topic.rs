@@ -42,6 +42,22 @@ pub(crate) enum TopicState {
     Closed,
 }
 
+/// The topic moved, or is moving, to another broker. Clients look up the new owner.
+#[derive(Debug)]
+pub(crate) struct NotServedHere(pub(crate) String);
+
+impl std::error::Error for NotServedHere {}
+
+impl std::fmt::Display for NotServedHere {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let topic = &self.0;
+        write!(
+            f,
+            "topic {topic} is not served by this broker any more, look it up again"
+        )
+    }
+}
+
 // Topic
 //
 // Manage its own producers and subscriptions. This includes maintaining the state of producers
@@ -312,10 +328,7 @@ impl Topic {
         {
             let state = self.state.lock().await;
             if *state == TopicState::Draining || *state == TopicState::Closed {
-                return Err(anyhow!(
-                    "Topic {} is draining or closed; retry lookup/moved",
-                    self.topic_name
-                ));
+                return Err(NotServedHere(self.topic_name.clone()).into());
             }
         }
         //Publish rate limiting (if configured)
@@ -344,11 +357,8 @@ impl Topic {
 
         let producer_id = stream_message.msg_id.producer_id;
         if !self.producers.contains_key(&producer_id) {
-            return Err(anyhow!(
-                "the producer with id {} is not attached to topic name: {}",
-                producer_id,
-                self.topic_name
-            ));
+            // Its producers were disconnected: the topic is leaving this broker.
+            return Err(NotServedHere(self.topic_name.clone()).into());
         }
 
         // Update ingress counters (topic only) - zero allocation fast path

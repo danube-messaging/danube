@@ -5,16 +5,31 @@
 //! change who owns what.
 
 use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
 
 use danube_core::metadata::{KeyValueVersion, MetadataStore};
+use tokio::time::Instant;
 
 use super::LoadManager;
-use crate::danube_service::{
-    load_report::{LoadReport, TopicLoad, Traffic},
-    resource_monitor::ResourceUsage,
-};
+use crate::danube_service::{load_report::LoadReport, resource_monitor::ResourceUsage};
 use crate::resources::cluster::{broker_and_topic_of_assignment, broker_of_state_key, BrokerState};
 use crate::resources::BASE_BROKER_PATH;
+
+/// What a topic costs without any traffic, in the unit of `Traffic::cost`. Small next to
+/// real traffic, but it evens out the number of topics when they are idle.
+pub(crate) const IDLE_TOPIC_COST: f64 = 0.01;
+
+/// Above these, a broker should give load away.
+const MAX_CPU_PERCENT: f64 = 80.0;
+const MAX_MEMORY_PERCENT: f64 = 85.0;
+
+/// A load report and when it arrived here.
+#[derive(Debug, Clone)]
+pub(super) struct ReceivedReport {
+    pub(super) report: LoadReport,
+    /// `None` when it was already stored before this broker started: its age is unknown.
+    pub(super) at: Option<Instant>,
+}
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClusterView {
@@ -25,37 +40,59 @@ pub(crate) struct ClusterView {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BrokerView {
     pub(crate) state: BrokerState,
-    /// The topics assigned to this broker. Without a report yet, their traffic is zero.
-    pub(crate) topics: Vec<TopicLoad>,
-    /// CPU, memory, disk and network from the last load report. `None` without one.
+    /// The topics assigned to this broker.
+    pub(crate) topics: Vec<TopicView>,
+    /// From the last load report. `None` without one.
     pub(crate) resources: Option<ResourceUsage>,
+    /// The broker reported lately. The load of a silent broker is a guess.
+    pub(crate) reporting: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct TopicView {
+    pub(crate) name: String,
+    /// Traffic plus [`IDLE_TOPIC_COST`].
+    pub(crate) cost: f64,
 }
 
 impl BrokerView {
-    /// The cost of the traffic of all its topics.
-    pub(crate) fn traffic_cost(&self) -> f64 {
-        self.topics.iter().map(|t| t.traffic.cost()).sum()
+    /// The cost of all its topics.
+    pub(crate) fn cost(&self) -> f64 {
+        self.topics.iter().map(|t| t.cost).sum()
+    }
+
+    /// CPU or memory compared with the safety limit. Above 1.0 the broker is overloaded.
+    pub(crate) fn pressure(&self) -> f64 {
+        self.resources.map_or(0.0, |usage| {
+            (usage.cpu_percent / MAX_CPU_PERCENT).max(usage.memory_percent / MAX_MEMORY_PERCENT)
+        })
     }
 }
 
 impl ClusterView {
+    /// `max_age` is how old the report of a broker may be before the broker is silent.
     pub(super) fn build(
         registered: &[u64],
         broker_entries: &[KeyValueVersion],
-        reports: &HashMap<u64, LoadReport>,
+        reports: &HashMap<u64, ReceivedReport>,
+        max_age: Duration,
     ) -> Self {
         let mut brokers: BTreeMap<u64, BrokerView> = registered
             .iter()
             .map(|id| {
+                let received = reports.get(id);
                 let broker = BrokerView {
-                    resources: reports.get(id).map(|r| r.resources),
+                    resources: received.map(|r| r.report.resources),
+                    reporting: received
+                        .and_then(|r| r.at)
+                        .map_or(false, |at| at.elapsed() < max_age),
                     ..Default::default()
                 };
                 (*id, broker)
             })
             .collect();
-        let topic_loads = TopicLoads::new(reports);
 
+        let mut assigned: HashMap<u64, Vec<&str>> = HashMap::new();
         for entry in broker_entries {
             if let Some(id) = broker_of_state_key(&entry.key) {
                 let id = id.parse::<u64>().ok();
@@ -63,11 +100,16 @@ impl ClusterView {
                     broker.state = serde_json::from_slice(&entry.value).unwrap_or_default();
                 }
             } else if let Some((id, topic)) = broker_and_topic_of_assignment(&entry.key) {
-                let Ok(id) = id.parse::<u64>() else { continue };
-                if let Some(broker) = brokers.get_mut(&id) {
-                    broker.topics.push(topic_loads.of(topic, id));
+                if let Ok(id) = id.parse::<u64>() {
+                    assigned.entry(id).or_default().push(topic);
                 }
             }
+        }
+
+        let costs = TopicCosts::new(reports);
+        for (id, broker) in &mut brokers {
+            let topics = assigned.remove(id).unwrap_or_default();
+            broker.topics = costs.of_broker(*id, &topics);
         }
         Self { brokers }
     }
@@ -77,6 +119,15 @@ impl ClusterView {
         self.brokers
             .iter()
             .filter(|(_, b)| b.state.accepts_topics())
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Active brokers that have not reported lately.
+    pub(crate) fn silent_brokers(&self) -> Vec<u64> {
+        self.brokers
+            .iter()
+            .filter(|(_, b)| b.state.accepts_topics() && !b.reporting)
             .map(|(id, _)| *id)
             .collect()
     }
@@ -91,53 +142,80 @@ impl ClusterView {
         self.brokers.contains_key(&broker_id)
     }
 
-    pub(crate) fn topic_count(&self, broker_id: u64) -> usize {
-        self.brokers.get(&broker_id).map_or(0, |b| b.topics.len())
-    }
-
     pub(crate) fn topic_names(&self) -> impl Iterator<Item = &str> {
         self.brokers
             .values()
-            .flat_map(|b| b.topics.iter().map(|t| t.topic_name.as_str()))
+            .flat_map(|b| b.topics.iter().map(|t| t.name.as_str()))
     }
 }
 
-/// The traffic of each topic, from all reports.
-struct TopicLoads<'a> {
-    reports: &'a HashMap<u64, LoadReport>,
+/// What each topic costs, from all reports.
+struct TopicCosts<'a> {
+    reports: &'a HashMap<u64, ReceivedReport>,
     /// The topics that reports name, with the broker that named them.
-    named: HashMap<&'a str, Vec<(u64, Traffic)>>,
+    named: HashMap<&'a str, Vec<(u64, f64)>>,
+    /// The average of all reported topics.
+    average: f64,
 }
 
-impl<'a> TopicLoads<'a> {
-    fn new(reports: &'a HashMap<u64, LoadReport>) -> Self {
-        let mut named: HashMap<&str, Vec<(u64, Traffic)>> = HashMap::new();
-        for (broker_id, report) in reports {
+impl<'a> TopicCosts<'a> {
+    fn new(reports: &'a HashMap<u64, ReceivedReport>) -> Self {
+        let mut named: HashMap<&str, Vec<(u64, f64)>> = HashMap::new();
+        let (mut cost, mut count) = (0.0, 0);
+        for (broker_id, received) in reports {
+            let report = &received.report;
             for topic in &report.top_topics {
                 let brokers = named.entry(topic.topic_name.as_str()).or_default();
-                brokers.push((*broker_id, topic.traffic));
+                brokers.push((*broker_id, topic.traffic.cost()));
+                cost += topic.traffic.cost();
             }
+            cost += report.other_topics.traffic.cost();
+            count += report.top_topics.len() + report.other_topics.count;
         }
-        Self { reports, named }
+        Self {
+            reports,
+            named,
+            average: cost / count.max(1) as f64,
+        }
     }
 
-    /// The first of these that is known:
-    /// 1. what the owner says about the topic,
-    /// 2. what another broker says: the topic just moved and the owner has not reported yet,
-    /// 3. the average of the topics the owner does not name.
-    fn of(&self, topic: &str, owner: u64) -> TopicLoad {
-        let named = self.named.get(topic).map(Vec::as_slice).unwrap_or_default();
-        let traffic = named
+    fn of_broker(&self, broker_id: u64, topics: &[&str]) -> Vec<TopicView> {
+        let named: Vec<Option<f64>> = topics.iter().map(|t| self.named(t, broker_id)).collect();
+        let unnamed = named.iter().filter(|cost| cost.is_none()).count();
+        let unnamed_cost = self.unnamed(broker_id, unnamed);
+        topics
+            .iter()
+            .zip(named)
+            .map(|(name, cost)| TopicView {
+                name: name.to_string(),
+                cost: cost.unwrap_or(unnamed_cost) + IDLE_TOPIC_COST,
+            })
+            .collect()
+    }
+
+    /// What the owner says about the topic. Right after a move the owner has not reported
+    /// it yet, so the number of the previous owner is used until then.
+    fn named(&self, topic: &str, owner: u64) -> Option<f64> {
+        let named = self.named.get(topic)?;
+        named
             .iter()
             .find(|(broker_id, _)| *broker_id == owner)
             .or_else(|| named.first())
-            .map(|(_, traffic)| *traffic)
-            .or_else(|| Some(self.reports.get(&owner)?.other_topics.average()))
-            .unwrap_or_default();
-        TopicLoad {
-            topic_name: topic.to_string(),
-            traffic,
-        }
+            .map(|(_, cost)| *cost)
+    }
+
+    /// The average cost of the `count` topics of this broker that no report names. The
+    /// report sums up most of them. The others are new: each one counts as an average
+    /// topic of the cluster, so a burst of new topics does not land on one broker.
+    fn unnamed(&self, broker_id: u64, count: usize) -> f64 {
+        let (reported, reported_cost) = self.reports.get(&broker_id).map_or((0, 0.0), |r| {
+            let others = &r.report.other_topics;
+            (others.count, others.traffic.cost())
+        });
+        let known = count.min(reported);
+        let known_cost = known as f64 * reported_cost / reported.max(1) as f64;
+        let new_cost = (count - known) as f64 * self.average;
+        (known_cost + new_cost) / count.max(1) as f64
     }
 }
 
@@ -146,8 +224,15 @@ impl LoadManager {
     pub(crate) async fn view(&self) -> anyhow::Result<ClusterView> {
         let registered = self.registered_brokers().await?;
         let broker_entries = self.meta_store.get_bulk(BASE_BROKER_PATH).await?;
+        // Three missed reports, plus some time for the last one to arrive.
+        let max_age = self.report_interval() * 3 + Duration::from_secs(5);
         let reports = self.reports.read().expect("load reports lock");
-        Ok(ClusterView::build(&registered, &broker_entries, &reports))
+        Ok(ClusterView::build(
+            &registered,
+            &broker_entries,
+            &reports,
+            max_age,
+        ))
     }
 }
 

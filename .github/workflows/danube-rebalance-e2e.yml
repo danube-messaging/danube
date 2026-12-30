@@ -445,9 +445,12 @@ jobs:
           BROKER="--endpoint http://127.0.0.1:6650"
           BROKER_3=$(cat broker-3-id.txt)
 
-          # Rebalance asks for --force only when it plans a move. Drain broker 3 (it holds
-          # only non-reliable topics so far), create the reliable topics on the others,
-          # then activate it: broker 3 is empty, so the cluster is imbalanced.
+          # Automatic rebalancing would do the work before the manual run.
+          ./target/release/danube cluster load-manager --rebalance false
+
+          # Rebalance names the reliable topics it leaves out only when the cluster is not
+          # balanced. Drain broker 3 (it holds only non-reliable topics so far), create the
+          # reliable topics on the others, then activate it: broker 3 is empty.
           ./target/release/danube broker unload --broker-id $BROKER_3
           DRAINED=""
           for attempt in $(seq 1 30); do
@@ -481,16 +484,30 @@ jobs:
           done
           ./target/release/danube broker balance
           [ -n "$PLANNED" ] || { echo "✗ no rebalancing move planned after activating broker 3"; exit 1; }
-          if ./target/release/danube broker rebalance > rebalance-local.out 2>&1; then
-            cat rebalance-local.out
-            echo "✗ rebalance with reliable topics on local storage must ask for --force"
-            exit 1
-          fi
-          grep -q -- "--force" rebalance-local.out || { cat rebalance-local.out; exit 1; }
-          echo "✓ rebalance refused without --force"
-          ./target/release/danube broker rebalance --dry-run 2>&1 | grep -q "warning" \
+          owners() {
+            for i in 1 2 3; do
+              ./target/release/danube topic describe /default/reliable-$i | grep -oE 'Broker ID: *[0-9]+'
+            done
+          }
+          OWNERS_BEFORE=$(owners)
+          ./target/release/danube broker rebalance --dry-run 2>&1 | grep -q "warning.*--force" \
             || { echo "✗ rebalance --dry-run should list the reliable topics"; exit 1; }
           echo "✓ rebalance --dry-run lists the reliable topics"
+          ./target/release/danube broker rebalance
+          DONE=""
+          for attempt in $(seq 1 30); do
+            if [ "$(./target/release/danube broker rebalance status --output json | jq -r .running)" = "false" ]; then
+              DONE=1; break
+            fi
+            sleep 1
+          done
+          ./target/release/danube broker rebalance status
+          [ -n "$DONE" ] || { echo "✗ the rebalance did not finish"; exit 1; }
+          if [ "$(owners)" != "$OWNERS_BEFORE" ]; then
+            echo "✗ reliable topics on local storage moved without --force"
+            exit 1
+          fi
+          echo "✓ reliable topics stay without --force"
           if ./target/release/danube topic unload /default/reliable-1 > unload-local.out 2>&1; then
             cat unload-local.out
             echo "✗ topic unload of a reliable topic on local storage must ask for --force"

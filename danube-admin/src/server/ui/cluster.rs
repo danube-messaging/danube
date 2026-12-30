@@ -270,10 +270,12 @@ pub struct RebalanceRequestDto {
 
 #[derive(Serialize)]
 pub struct RebalanceResponseDto {
-    pub success: bool,
-    pub moves_executed: u32,
+    pub started: bool,
     pub proposed_moves: Vec<ProposedMoveDto>,
-    pub error_message: String,
+    pub message: String,
+    pub warnings: Vec<String>,
+    pub variation_before: f64,
+    pub variation_after: f64,
 }
 
 #[derive(Serialize)]
@@ -282,7 +284,6 @@ pub struct ProposedMoveDto {
     pub from_broker: String,
     pub to_broker: String,
     pub estimated_load: f64,
-    pub reason: String,
 }
 
 pub async fn cluster_rebalance(
@@ -298,7 +299,7 @@ pub async fn cluster_rebalance(
     };
     match leader_client.trigger_rebalance(request).await {
         Ok(res) => {
-            if !dry_run && res.success {
+            if res.started {
                 invalidate_all_caches(&state).await;
             }
             let proposed_moves = res
@@ -309,25 +310,21 @@ pub async fn cluster_rebalance(
                     from_broker: m.from_broker.to_string(),
                     to_broker: m.to_broker.to_string(),
                     estimated_load: m.estimated_load,
-                    reason: m.reason,
                 })
                 .collect();
             Json(RebalanceResponseDto {
-                success: res.success,
-                moves_executed: res.moves_executed,
+                started: res.started,
                 proposed_moves,
-                error_message: res.error_message,
+                message: res.message,
+                warnings: res.warnings,
+                variation_before: res.variation_before,
+                variation_after: res.variation_after,
             })
             .into_response()
         }
         Err(e) => (
             axum::http::StatusCode::BAD_GATEWAY,
-            Json(RebalanceResponseDto {
-                success: false,
-                moves_executed: 0,
-                proposed_moves: Vec::new(),
-                error_message: e.to_string(),
-            }),
+            Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
     }

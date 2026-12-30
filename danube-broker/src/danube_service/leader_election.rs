@@ -60,6 +60,11 @@ impl LeaderElection {
         }
     }
 
+    /// What Raft says now. `get_state` is up to 10 seconds old.
+    pub fn is_leader(&self) -> bool {
+        self.handle.as_ref().map_or(false, |h| h.is_leader())
+    }
+
     pub async fn get_state(&self) -> LeaderElectionState {
         let state = self.state.lock().await;
         state.clone()

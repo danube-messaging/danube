@@ -1,7 +1,8 @@
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use danube_core::admin_proto::{
-    ActivateBrokerRequest, ClusterBalanceRequest, RebalanceRequest, UnloadBrokerRequest,
+    ActivateBrokerRequest, ClusterBalanceRequest, RebalanceRequest, RebalanceResponse,
+    RebalanceStatusResponse, UnloadBrokerRequest,
 };
 
 use crate::core::AdminGrpcClient;
@@ -129,41 +130,40 @@ Coefficient of Variation (CV):
         output: Option<String>,
     },
     #[command(
-        about = "Trigger manual cluster rebalancing",
+        about = "Even out the load of the brokers, or follow a running rebalance",
         after_help = "Examples:
-  danube broker rebalance --dry-run
-  danube broker rebalance
+  danube broker rebalance --dry-run        # show the plan, move nothing
+  danube broker rebalance                  # run it in the background
   danube broker rebalance --max-moves 10
-  danube broker rebalance --max-moves 5 --dry-run
-  danube broker rebalance --force   # local storage: reliable topics' data stays behind
-
-Workflow:
-  1. Check current balance: danube broker balance
-  2. Preview moves:         danube broker rebalance --dry-run
-  3. Execute rebalancing:   danube broker rebalance
-  4. Verify results:        danube broker balance
-
-When to Use:
-  - After adding/removing brokers
-  - When CV > 30% (imbalanced cluster)
-  - Before maintenance windows
-  - To optimize resource utilization"
+  danube broker rebalance --force          # local storage: also move reliable topics
+  danube broker rebalance status
+  danube broker rebalance cancel",
+        args_conflicts_with_subcommands = true
     )]
     Rebalance {
-        #[arg(
-            long,
-            default_value_t = false,
-            help = "Dry run: show proposed moves without executing"
-        )]
+        #[command(subcommand)]
+        action: Option<RebalanceAction>,
+        #[arg(long, help = "Show the plan without moving anything")]
         dry_run: bool,
-        #[arg(long, help = "Maximum number of topic moves to execute")]
+        #[arg(long, help = "Move at most this many topics")]
         max_moves: Option<u32>,
         #[arg(
             long,
-            help = "Rebalance even if reliable topics' stored messages stay behind (local storage)"
+            help = "Also move reliable topics whose stored messages stay behind (local storage)"
         )]
         force: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum RebalanceAction {
+    #[command(about = "Show the current rebalance, or the last one")]
+    Status {
+        #[arg(long, value_parser = ["json"], help = "Output format: json (default: text)")]
+        output: Option<String>,
+    },
+    #[command(about = "Stop the current rebalance (moves that have started still finish)")]
+    Cancel,
 }
 
 pub async fn handle(cmd: Brokers) -> Result<()> {
@@ -348,7 +348,7 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
                         };
 
                         println!(
-                            "{:<15} {:<10.1} {:<10} {:<15}",
+                            "{:<15} {:<10.2} {:<10} {:<15}",
                             broker.broker_id, broker.load, broker.topic_count, status
                         );
                     }
@@ -364,6 +364,30 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
         }
 
         BrokersCommands::Rebalance {
+            action: Some(RebalanceAction::Status { output }),
+            ..
+        } => {
+            let status = client.rebalance_status().await?;
+            if matches!(output.as_deref(), Some("json")) {
+                println!("{}", status_json(&status)?);
+            } else {
+                print_status(&status);
+            }
+        }
+
+        BrokersCommands::Rebalance {
+            action: Some(RebalanceAction::Cancel),
+            ..
+        } => {
+            if client.cancel_rebalance().await?.cancelled {
+                println!("Cancelled. Moves that have started still finish.");
+            } else {
+                println!("No rebalance is running.");
+            }
+        }
+
+        BrokersCommands::Rebalance {
+            action: None,
             dry_run,
             max_moves,
             force,
@@ -373,87 +397,64 @@ pub async fn handle(cmd: Brokers) -> Result<()> {
                 max_moves,
                 force,
             };
-            let result = client.trigger_rebalance(request).await?;
-            for w in &result.warnings {
-                eprintln!("warning: {}", w);
-            }
-
-            if !result.success {
-                eprintln!("❌ Rebalancing failed: {}", result.error_message);
-                return Ok(());
-            }
-
-            if dry_run {
-                println!("\n╔══════════════════════════════════════════════════════════╗");
-                println!("║         Dry Run - Proposed Rebalancing Moves            ║");
-                println!("╚══════════════════════════════════════════════════════════╝");
-                println!();
-
-                if result.proposed_moves.is_empty() {
-                    if result.error_message.is_empty() {
-                        println!("✅ Cluster is balanced - no moves needed");
-                    } else {
-                        println!("ℹ️  {}", result.error_message);
-                    }
-                } else {
-                    println!("Would move {} topic(s):", result.proposed_moves.len());
-                    println!();
-
-                    for (i, mv) in result.proposed_moves.iter().enumerate() {
-                        println!("  {}. {}", i + 1, mv.topic_name);
-                        println!(
-                            "     From: Broker {} → To: Broker {}",
-                            mv.from_broker, mv.to_broker
-                        );
-                        println!("     Estimated load: {:.2}", mv.estimated_load);
-                        println!("     Reason: {}", mv.reason);
-                        println!();
-                    }
-
-                    println!("💡 Run without --dry-run to execute these moves");
-                }
-            } else {
-                println!("\n╔══════════════════════════════════════════════════════════╗");
-                println!("║         Cluster Rebalancing Triggered                   ║");
-                println!("╚══════════════════════════════════════════════════════════╝");
-                println!();
-
-                if result.moves_executed == 0 {
-                    if result.error_message.is_empty() {
-                        println!("✅ Cluster is already balanced - no action needed");
-                    } else {
-                        println!("ℹ️  {}", result.error_message);
-                    }
-                } else {
-                    // Check if rebalancing is running in background
-                    let is_background = result.error_message.contains("background");
-
-                    if is_background {
-                        println!("🔄 Rebalancing Started in Background!");
-                        println!();
-                        println!("  The cluster will be rebalanced automatically.");
-                        println!("  Check broker logs for progress.");
-                    } else {
-                        println!("✅ Rebalancing Complete!");
-                    }
-                    println!();
-
-                    if !result.proposed_moves.is_empty() {
-                        println!("First move initiated:");
-                        for mv in &result.proposed_moves {
-                            println!(
-                                "  → {} (Broker {} → Broker {})",
-                                mv.topic_name, mv.from_broker, mv.to_broker
-                            );
-                        }
-                    }
-
-                    println!();
-                    println!("💡 Run 'danube broker balance' to verify cluster state");
-                }
-            }
+            print_rebalance(&client.trigger_rebalance(request).await?);
         }
     }
 
     Ok(())
+}
+
+fn print_rebalance(result: &RebalanceResponse) {
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
+    println!("{}", result.message);
+    if result.proposed_moves.is_empty() {
+        return;
+    }
+
+    println!();
+    println!("{} topic(s) to move:", result.proposed_moves.len());
+    for mv in &result.proposed_moves {
+        println!(
+            "  {}  {} -> {}  (load {:.2})",
+            mv.topic_name, mv.from_broker, mv.to_broker, mv.estimated_load
+        );
+    }
+    println!();
+    println!(
+        "Load variation (CV): {:.1}% now, {:.1}% after",
+        result.variation_before * 100.0,
+        result.variation_after * 100.0
+    );
+    if result.started {
+        println!("Follow it with: danube broker rebalance status");
+    } else {
+        println!("Run without --dry-run to move them");
+    }
+}
+
+fn print_status(status: &RebalanceStatusResponse) {
+    if status.trigger.is_empty() {
+        println!("{}", status.message);
+        return;
+    }
+    println!("Rebalance ({}): {}", status.trigger, status.message);
+    println!("  Moved:        {} of {}", status.moved, status.planned);
+    println!("  In progress:  {}", status.in_progress);
+    println!("  Skipped:      {}", status.skipped);
+}
+
+fn status_json(status: &RebalanceStatusResponse) -> Result<String> {
+    Ok(serde_json::to_string_pretty(&serde_json::json!({
+        "running": status.running,
+        "trigger": status.trigger,
+        "planned": status.planned,
+        "in_progress": status.in_progress,
+        "moved": status.moved,
+        "skipped": status.skipped,
+        "started_at": status.started_at,
+        "finished_at": status.finished_at,
+        "message": status.message,
+    }))?)
 }

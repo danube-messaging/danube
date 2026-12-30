@@ -45,18 +45,6 @@ pub(crate) struct OtherTopics {
     pub(crate) traffic: Traffic,
 }
 
-impl OtherTopics {
-    /// What one of these topics carries on average.
-    pub(crate) fn average(&self) -> Traffic {
-        let count = self.count.max(1) as f64;
-        Traffic {
-            bytes_in: self.traffic.bytes_in / count,
-            bytes_out: self.traffic.bytes_out / count,
-            messages: self.traffic.messages / count,
-        }
-    }
-}
-
 /// Traffic per second, smoothed over about a minute.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Traffic {

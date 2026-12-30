@@ -163,7 +163,7 @@ mod tests {
     fn combined_router_registers_all_tools_with_annotations() {
         let router = combined_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 73, "expected all 73 Danube MCP tools");
+        assert_eq!(tools.len(), 75, "expected all 75 Danube MCP tools");
 
         let mut names = HashSet::new();
         for tool in &tools {

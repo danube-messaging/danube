@@ -1,13 +1,28 @@
 <!-- Unreleased START -->
 ## Unreleased
 
-**The load manager works from the real state of the cluster: balance is the same whichever broker you ask, and a drained broker stays drained.**
+**A new load manager: add brokers and the topics spread out in minutes, with a dry run that shows exactly what will move. Producers and consumers now follow a topic that moves.**
+
+### 🚚 Rebalancing that finishes
+
+* `danube broker rebalance --dry-run` shows the whole plan, with the load variation before and after. The same planner runs manual and automatic rebalances.
+* Several topics move at once. In a local test, going from 3 to 5 brokers moved 388 idle topics in about 6 seconds.
+* `danube broker rebalance status` and `danube broker rebalance cancel` follow and stop a run. The MCP tools are `rebalance_status` and `cancel_rebalance`.
+* The topic that fits the gap moves, not the lightest one. A topic too hot for any broker is reported, with the advice to add partitions.
+* Partitions of one topic spread over the brokers.
+* One broker that stops reporting no longer blocks automatic rebalancing.
+* With local storage, `rebalance` moves what it can and leaves reliable topics where they are, instead of refusing everything. `--force` still moves them.
+
+### 🔌 Clients follow their topics
+
+* A producer whose topic moved to another broker failed every send with `NotFound` until it was created again. The broker now answers `Unavailable`, so the client looks up the new owner and goes on.
+* A consumer whose topic moved could wait forever on a silent stream. The broker now ends the stream, and the client subscribes again on the new owner.
 
 ### ⚖️ Balance you can trust
 
 * `danube broker balance` and `danube broker rebalance` are always answered by the Raft leader. Ask any broker, the CLI finds the leader.
 * Broker and topic counts come from the assignments in Raft. A dead broker no longer shows up after a leader change.
-* A manual rebalance tries each topic once and stops when nothing more can move. A second one is refused while the first is running.
+* Only one rebalance runs at a time.
 
 ### 🔧 Broker state that lasts
 
@@ -31,7 +46,8 @@
 
 * The stored broker state has a new format and the old one is not read. Drain brokers again after the upgrade if they must stay drained.
 * Load reports have a new format too. Keep automatic rebalancing off until every broker is upgraded.
-* The `balanced` and `weighted_load` scores no longer use connection counts and backlog.
+* These `cluster load-manager` settings have no effect any more: assignment strategy, check interval, moves per hour, cooldown, minimum brokers and minimum topic age. The profile is now the pace of a rebalance.
+* The rebalance response of the admin API and the console gateway has new fields. Upgrade the CLI and the console together with the brokers.
 <!-- Unreleased END -->
 
 <!-- v0.22.1 START -->

@@ -39,7 +39,6 @@ fn the_most_expensive_topics_are_named_and_the_rest_is_summed() {
     assert_eq!(top[0].topic_name, "/default/59");
     assert_eq!(others.count, 10);
     assert_eq!(others.traffic.bytes_in, 45_000.0);
-    assert_eq!(others.average().bytes_in, 4_500.0);
 }
 
 #[test]

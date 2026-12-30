@@ -211,8 +211,10 @@ impl ConsumerService for DanubeServerImpl {
         let consumer = if let Some(cons) = service.find_consumer_for_streaming(consumer_id).await {
             cons
         } else {
-            let status = Status::not_found(format!(
-                "The consumer with the id {} does not exist",
+            // Its topic moved to another broker, or it expired here. `Unavailable` makes
+            // clients look up the owner and subscribe again.
+            let status = Status::unavailable(format!(
+                "The consumer with the id {} is not on this broker any more, subscribe again",
                 consumer_id
             ));
             counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"receive_messages", "result"=>"error").increment(1);

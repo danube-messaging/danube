@@ -5,7 +5,8 @@ use std::time::Duration;
 use danube_core::metadata::{MemoryStore, MetaOptions, MetadataStore};
 use serde_json::{json, Value};
 
-use super::config::{AssignmentStrategy, LoadManagerConfig};
+use super::config::LoadManagerConfig;
+use super::view::{BrokerView, ClusterView, TopicView};
 use super::LoadManager;
 use crate::danube_service::load_report::{LoadReport, TopicLoad, Traffic};
 use crate::danube_service::resource_monitor::ResourceUsage;
@@ -23,17 +24,9 @@ pub(super) struct TestCluster {
 
 impl TestCluster {
     pub(super) async fn new(brokers: &[u64]) -> Self {
-        Self::with_strategy(brokers, AssignmentStrategy::Fair).await
-    }
-
-    pub(super) async fn with_strategy(brokers: &[u64], strategy: AssignmentStrategy) -> Self {
         let store = MetadataStorage::InMemory(MemoryStore::new().await.unwrap());
-        let config = LoadManagerConfig {
-            assignment_strategy: strategy,
-            ..Default::default()
-        };
         let cluster = Self {
-            lm: LoadManager::new(1, store.clone(), config),
+            lm: LoadManager::new(1, store.clone(), LoadManagerConfig::default()),
             store,
         };
         for id in brokers {
@@ -94,7 +87,16 @@ impl TestCluster {
     }
 
     pub(super) async fn topic_count(&self, broker_id: u64) -> usize {
-        self.lm.view().await.unwrap().topic_count(broker_id)
+        self.lm.view().await.unwrap().brokers[&broker_id]
+            .topics
+            .len()
+    }
+
+    /// These brokers are alive and their topics have no traffic.
+    pub(super) fn report_idle(&self, brokers: &[u64]) {
+        for id in brokers {
+            self.report(load_report(*id, 0.0, 0.0, vec![]));
+        }
     }
 
     /// Play the brokers and the leader: seal moving topics, then assign them.
@@ -117,6 +119,27 @@ impl TestCluster {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         });
+    }
+}
+
+/// A broker that reports, with topics of these costs, named `/default/{prefix}-{i}`.
+pub(super) fn broker_with(prefix: &str, costs: &[f64]) -> BrokerView {
+    let topics = costs.iter().enumerate().map(|(i, cost)| TopicView {
+        name: format!("/default/{prefix}-{i}"),
+        cost: *cost,
+    });
+    BrokerView {
+        topics: topics.collect(),
+        resources: Some(ResourceUsage::default()),
+        reporting: true,
+        ..Default::default()
+    }
+}
+
+/// Brokers 1, 2, ...
+pub(super) fn cluster_of(brokers: Vec<BrokerView>) -> ClusterView {
+    ClusterView {
+        brokers: (1..).zip(brokers).collect(),
     }
 }
 

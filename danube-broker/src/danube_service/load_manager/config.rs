@@ -1,4 +1,8 @@
+use std::collections::VecDeque;
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
 
 /// Assignment strategy for new topics
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -45,15 +49,6 @@ impl Default for RebalancingAggressiveness {
 }
 
 impl RebalancingAggressiveness {
-    /// Returns the coefficient of variation threshold for triggering rebalancingation)
-    pub fn threshold(&self) -> f64 {
-        match self {
-            Self::Conservative => 0.40,
-            Self::Balanced => 0.30,
-            Self::Aggressive => 0.20,
-        }
-    }
-
     /// Get default check interval based on aggressiveness (seconds)
     pub fn default_check_interval(&self) -> u64 {
         match self {
@@ -205,6 +200,62 @@ impl RebalancingConfig {
         self.cooldown_seconds = profile.default_cooldown_seconds();
         self.aggressiveness = profile;
     }
+
+    pub(crate) fn pace(&self) -> Pace {
+        match self.aggressiveness {
+            RebalancingAggressiveness::Conservative => Pace::SLOW,
+            RebalancingAggressiveness::Balanced => Pace::NORMAL,
+            RebalancingAggressiveness::Aggressive => Pace::FAST,
+        }
+    }
+
+    /// True when rebalancing must leave the topic where it is. Patterns are an exact
+    /// topic (`/default/payments`) or a whole namespace (`/system/*`).
+    pub(crate) fn is_pinned(&self, topic: &str) -> bool {
+        self.blacklist_topics
+            .iter()
+            .any(|pattern| match pattern.strip_suffix('*') {
+                Some(namespace) if namespace.ends_with('/') => {
+                    topic.starts_with(namespace) && topic.len() > namespace.len()
+                }
+                _ => pattern == topic,
+            })
+    }
+}
+
+/// How fast a rebalance runs, which is how many clients reconnect at the same time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Pace {
+    /// Moves at the same time.
+    pub(crate) parallel: usize,
+    /// Moves started per minute. `None` is no limit.
+    pub(crate) per_minute: Option<usize>,
+}
+
+impl Pace {
+    pub(crate) const SLOW: Self = Self {
+        parallel: 1,
+        per_minute: Some(2),
+    };
+    pub(crate) const NORMAL: Self = Self {
+        parallel: 4,
+        per_minute: Some(20),
+    };
+    pub(crate) const FAST: Self = Self {
+        parallel: 16,
+        per_minute: None,
+    };
+
+    /// Whether one more move may start now. `starts` are the previous ones, oldest first.
+    pub(super) fn allows_another(&self, starts: &mut VecDeque<Instant>) -> bool {
+        while starts
+            .front()
+            .map_or(false, |at| at.elapsed() >= Duration::from_secs(60))
+        {
+            starts.pop_front();
+        }
+        self.per_minute.map_or(true, |limit| starts.len() < limit)
+    }
 }
 
 fn default_load_report_interval() -> u64 {
@@ -236,13 +287,6 @@ mod tests {
     fn test_default_rebalancing_aggressiveness() {
         let agg = RebalancingAggressiveness::default();
         assert_eq!(agg, RebalancingAggressiveness::Balanced);
-    }
-
-    #[test]
-    fn test_aggressiveness_thresholds() {
-        assert_eq!(RebalancingAggressiveness::Conservative.threshold(), 0.40);
-        assert_eq!(RebalancingAggressiveness::Balanced.threshold(), 0.30);
-        assert_eq!(RebalancingAggressiveness::Aggressive.threshold(), 0.20);
     }
 
     #[test]
@@ -297,5 +341,28 @@ mod tests {
         assert_eq!(cfg.check_interval_seconds, 600);
         assert_eq!(cfg.max_moves_per_hour, 5);
         assert_eq!(cfg.cooldown_seconds, 120);
+    }
+
+    #[test]
+    fn pinned_patterns() {
+        let config = RebalancingConfig {
+            blacklist_topics: vec!["/system/*".into(), "/admin/critical".into()],
+            ..Default::default()
+        };
+        for topic in ["/system/metrics", "/system/logs/a", "/admin/critical"] {
+            assert!(config.is_pinned(topic), "{topic}");
+        }
+        for topic in ["/systemx/t", "/system/", "/admin/critical-2", "/default/t"] {
+            assert!(!config.is_pinned(topic), "{topic}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_pace_limits_the_moves_per_minute() {
+        let mut starts: VecDeque<Instant> = (0..20).map(|_| Instant::now()).collect();
+        assert!(!Pace::NORMAL.allows_another(&mut starts));
+        assert!(Pace::FAST.allows_another(&mut starts));
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(Pace::NORMAL.allows_another(&mut starts));
     }
 }
