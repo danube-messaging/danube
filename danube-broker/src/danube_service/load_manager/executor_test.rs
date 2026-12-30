@@ -1,4 +1,5 @@
 use super::super::balance::Balance;
+use super::super::config::{LoadManagerConfig, Pace};
 use super::super::planner::plan;
 use super::super::test_support::TestCluster;
 use super::*;
@@ -10,12 +11,20 @@ async fn planned(c: &TestCluster) -> Vec<PlannedMove> {
     plan(&c.lm.view().await.unwrap(), usize::MAX, |_| true).moves
 }
 
+fn set_pace(c: &TestCluster, pace: Pace) {
+    c.lm.update_config(LoadManagerConfig {
+        pace,
+        ..Default::default()
+    });
+}
+
 /// Run these moves to the end. Fails instead of hanging.
 async fn run(c: &TestCluster, moves: Vec<PlannedMove>, pace: Pace, leader: bool) -> RunStatus {
+    set_pace(c, pace);
     let run =
         c.lm.start_run(Trigger::Manual, moves)
             .expect("no other run");
-    let execute = c.lm.execute(run, pace, || leader);
+    let execute = c.lm.execute(run, || leader);
     let status = timeout(Duration::from_secs(20), execute).await;
     status.expect("the run must end").unwrap()
 }
@@ -50,12 +59,9 @@ async fn a_run_balances_the_cluster_and_loses_no_topic() {
 async fn a_run_stays_within_its_pace() {
     for (pace, expected) in [(Pace::Slow, 1), (Pace::Normal, 4), (Pace::Fast, 16)] {
         let c = uneven_cluster(60).await;
-        let permit = c.lm.start_run(Trigger::Auto, planned(&c).await).unwrap();
-        let _ = timeout(
-            Duration::from_millis(350),
-            c.lm.execute(permit, pace, || true),
-        )
-        .await;
+        set_pace(&c, pace);
+        let permit = c.lm.start_run(Trigger::Manual, planned(&c).await).unwrap();
+        let _ = timeout(Duration::from_millis(350), c.lm.execute(permit, || true)).await;
         let queued = c.store.get_childrens("/cluster/unassigned").await.unwrap();
         assert_eq!(queued.len(), expected);
     }
@@ -119,7 +125,7 @@ async fn cancel_stops_a_run() {
     assert!(!c.lm.cancel_run(), "nothing to cancel");
     let permit = c.lm.start_run(Trigger::Manual, planned(&c).await).unwrap();
     let lm = c.lm.clone();
-    let task = tokio::spawn(async move { lm.execute(permit, Pace::Normal, || true).await });
+    let task = tokio::spawn(async move { lm.execute(permit, || true).await });
     sleep(Duration::from_millis(250)).await;
     assert_eq!(c.lm.run_status().unwrap().in_progress, 4);
 
@@ -142,4 +148,68 @@ async fn only_one_run_at_a_time() {
     drop(permit);
     assert!(!c.lm.run_status().unwrap().is_running());
     assert!(c.lm.start_run(Trigger::Auto, vec![]).is_some());
+}
+
+/// 16 moves start and wait for their source broker. Then the settings change, and the
+/// source broker finishes.
+async fn run_with_change(
+    trigger: Trigger,
+    change: impl FnOnce(&mut LoadManagerConfig),
+) -> RunStatus {
+    let c = uneven_cluster(80).await;
+    let mut config = LoadManagerConfig {
+        mode: Mode::Auto,
+        pace: Pace::Fast,
+        ..Default::default()
+    };
+    c.lm.update_config(config.clone());
+    let permit = c.lm.start_run(trigger, planned(&c).await).unwrap();
+    let lm = c.lm.clone();
+    let task = tokio::spawn(async move { lm.execute(permit, || true).await });
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(c.lm.run_status().unwrap().in_progress, 16);
+
+    change(&mut config);
+    c.lm.update_config(config);
+    c.spawn_handovers();
+    let status = timeout(Duration::from_secs(20), task).await;
+    status.expect("the run must end").unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn mode_advise_stops_an_automatic_run_only() {
+    let advise = |config: &mut LoadManagerConfig| config.mode = Mode::Advise;
+    let auto = run_with_change(Trigger::Auto, advise).await;
+    assert_eq!(auto.moved, 16);
+    assert!(auto.message.contains("not auto any more"));
+
+    let manual = run_with_change(Trigger::Manual, advise).await;
+    assert_eq!(
+        (manual.moved, manual.message.as_str()),
+        (manual.planned, "finished")
+    );
+}
+
+#[tokio::test]
+async fn topics_pinned_during_a_run_stay() {
+    let pin = |config: &mut LoadManagerConfig| config.pinned_topics.push("/default/*".into());
+    let status = run_with_change(Trigger::Manual, pin).await;
+    assert_eq!((status.moved, status.skipped), (16, status.planned - 16));
+    assert_eq!(status.message, "finished");
+}
+
+#[tokio::test]
+async fn a_new_pace_applies_to_a_run_in_progress() {
+    let c = uneven_cluster(60).await;
+    set_pace(&c, Pace::Slow);
+    let permit = c.lm.start_run(Trigger::Manual, planned(&c).await).unwrap();
+    let lm = c.lm.clone();
+    let task = tokio::spawn(async move { lm.execute(permit, || true).await });
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(c.lm.run_status().unwrap().in_progress, 1);
+
+    set_pace(&c, Pace::Fast);
+    sleep(Duration::from_millis(250)).await;
+    assert_eq!(c.lm.run_status().unwrap().in_progress, 16);
+    task.abort();
 }

@@ -438,12 +438,11 @@ impl AdminGrpcClient {
         &self,
         req: admin::ConfigureLoadManagerRequest,
     ) -> Result<admin::ConfigureLoadManagerResponse> {
-        let mut client = admin::cluster_admin_client::ClusterAdminClient::with_interceptor(
-            self.channel.clone(),
-            self.auth_interceptor(),
-        );
-        let fut = async move { client.configure_load_manager(req).await };
-        self.execute_with_timeout(fut).await
+        self.on_serving_broker(req, |admin, req| {
+            let mut client = admin.cluster_admin();
+            async move { client.configure_load_manager(req).await }
+        })
+        .await
     }
 
     pub async fn get_lakehouse_config(&self) -> Result<admin::LakehouseConfigResponse> {

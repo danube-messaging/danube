@@ -37,12 +37,13 @@ danube cluster load-manager --pin /default/payments
 
 * A producer whose topic moved to another broker failed every send with `NotFound` until it was created again. The broker now answers `Unavailable`, so the client looks up the new owner and goes on.
 * A consumer whose topic moved could wait forever on a silent stream. The broker now ends the stream, and the client subscribes again on the new owner.
+* `ack`, `nack` and the other requests about a received message also get `Unavailable` after a move, instead of `Internal`.
 
 ### ⚖️ Balance you can trust
 
 * `danube broker balance` and `danube broker rebalance` are always answered by the Raft leader. Ask any broker, the CLI finds the leader.
 * Broker and topic counts come from the assignments in Raft. A dead broker no longer shows up after a leader change.
-* Only one rebalance runs at a time.
+* Only one rebalance runs at a time. A new mode, pace or pin also applies to the run in progress.
 
 ### 🔧 Broker state that lasts
 
@@ -60,6 +61,8 @@ danube cluster load-manager --pin /default/payments
 ### 🩹 Missed events repaired
 
 * Each broker checks its assignments every 30 seconds, so a missed event no longer leaves a topic without a serving broker.
+* A topic whose move was cut short, for example by a leader change or a failed upload to object storage, was not served until its old broker restarted. The broker now finishes the move within 30 seconds.
+* A broker that registered again just after its registration expired could lose its topics to a late event. It keeps them now.
 
 ### ⚠️ Upgrade notes
 

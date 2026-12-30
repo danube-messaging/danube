@@ -101,3 +101,12 @@ async fn a_paused_leader_keeps_its_own_topics() {
     c.lm.handle_event(delete("/cluster/register/1"), true).await;
     assert_eq!(c.lm.topic_owner("/default/t").await, Some(1));
 }
+
+/// The broker registered again before the leader got to the event.
+#[tokio::test]
+async fn an_outdated_event_does_not_fail_over_a_live_broker() {
+    let c = TestCluster::new(&[1, 2]).await;
+    c.assign_many(2, "t", 3).await;
+    c.lm.handle_event(delete("/cluster/register/2"), true).await;
+    assert_eq!(c.topic_count(2).await, 3);
+}

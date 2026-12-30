@@ -30,13 +30,13 @@ load_manager:
 
 **One planner.** `plan(view) -> moves` is a pure function. The advice, the dry run, manual and automatic rebalancing all use it, so what is shown is what runs. It relieves brokers over 80% CPU or 85% memory first, then evens out the cost. It picks the topic that fits the gap best and moves a topic at most once per plan. A topic too expensive for any broker is reported, not moved around.
 
-**One run at a time**, in memory on the leader. It stops after repeated failures. The plan is not stored: after a leader change the reconciler finishes the moves in progress and the rest is dropped.
+**One run at a time**, in memory on the leader. It stops after repeated failures. A change of the mode, the pace or the pins applies to a run in progress: `advise` stops an automatic one. The plan is not stored: after a leader change the reconciler finishes the moves in progress and the rest is dropped.
 
 **`auto` is careful.** It acts when an imbalance lasts three reports, or when a broker joins or is activated. A topic it moved stays for 10 minutes. A silent broker is left out and does not block the others.
 
 **Reliable topics on local storage stay** (0002): moving them leaves their stored messages behind. Rebalancing names them, `topic move`, `topic unload` and `broker unload` refuse. `--force` moves them anyway.
 
-**Only the leader answers** `broker balance`, `broker rebalance`, `topic move` and the `cluster node` changes. Another broker refuses and names the leader's admin endpoint. The CLI follows it, so the admin can ask any broker.
+**Only the leader answers** `broker balance`, `broker rebalance`, `topic move`, `cluster load-manager` changes and the `cluster node` changes. Another broker refuses and names the leader's admin endpoint. The CLI follows it, so the admin can ask any broker.
 
 **Clients follow a move.** The old broker ends the streams of the consumers and answers `Unavailable` to their producers, so every SDK looks up the new owner. `NotFound` is only for a deleted topic.
 
@@ -58,7 +58,7 @@ load_manager:
 - **Claim, then assign.** Before writing an assignment, the leader swaps the topic's marker to `{"reason": "assigning", ...}` with compare-and-swap and checks ownership again, so two leaders or two events never assign the same topic twice. When no broker has reported yet, the number of topics decides.
 - **Failover delay.** A broker whose registration has expired keeps its topics until `failover_delay_seconds` (default 32, the registration TTL) has passed, then the leader moves them. The leader never fails over its own topics.
 - **Reconciler.** The leader runs a reconciler on gaining leadership (after a linearizable read) and then every 10s. It completes unassigned markers nobody acted on, applies the failover delay, gives a marker to topics with neither owner nor marker, removes `done` markers, and finishes deletions whose broker never came back (after 10 minutes, at once when the topic had no owner).
-- **Assignment resync.** Each broker compares its loaded topics with its assignments every 30s and after a lost watch, so a missed event never leaves a topic unloaded, or loaded in two places.
+- **Assignment resync.** Each broker compares its loaded topics with its assignments every 30s and after a lost watch, so a missed event never leaves a topic unloaded, or loaded in two places. It also finishes hand overs that were cut short: it seals the topic if needed and marks it `ready`.
 - **Reclaim at startup.** A restarting broker swaps its own pending unload or rebalance markers to `reclaim` (an unload cannot survive a restart) and finishes deletions addressed to it, confirming each marker through Raft before deleting storage.
 
 ## Why

@@ -176,11 +176,8 @@ async fn start_manual_run(
     audit(admin, actor, "rebalance_started", details).await;
 
     let leadership = cluster.leadership.clone();
-    let pace = load_manager.current_config().pace;
     tokio::spawn(async move {
-        let status = load_manager
-            .execute(run, pace, || leadership.is_leader())
-            .await;
+        let status = load_manager.execute(run, || leadership.is_leader()).await;
         load_manager.audit_run_end(status).await;
     });
     Ok(())

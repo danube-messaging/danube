@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 
-use super::balance::margin;
+use super::balance::{coefficient_of_variation, margin};
 use super::view::{ClusterView, IDLE_TOPIC_COST};
 use crate::resources::partition_base;
 
@@ -35,7 +35,8 @@ pub(crate) struct Plan {
     /// Best moves first, so a shortened plan is still useful.
     pub(crate) moves: Vec<PlannedMove>,
     pub(crate) hotspots: Vec<Hotspot>,
-    /// Standard deviation of the cost divided by the mean, after the moves.
+    /// Standard deviation of the cost divided by the mean, after the moves. Counts every
+    /// active broker, like `Balance`, also the ones that do not report.
     pub(crate) variation_after: f64,
 }
 
@@ -93,6 +94,8 @@ pub(crate) fn plan(view: &ClusterView, max_moves: usize, movable: impl Fn(&str) 
 struct Simulation<'a> {
     brokers: Vec<SimBroker<'a>>,
     mean: f64,
+    /// Costs of the active brokers that do not report. The plan leaves them alone.
+    silent: Vec<f64>,
 }
 
 struct SimBroker<'a> {
@@ -142,7 +145,13 @@ impl<'a> Simulation<'a> {
             })
             .collect();
         let mean = brokers.iter().map(|b| b.cost).sum::<f64>() / brokers.len().max(1) as f64;
-        Self { brokers, mean }
+        let silent = view.brokers.values();
+        let silent = silent.filter(|b| b.state.accepts_topics() && !b.reporting);
+        Self {
+            brokers,
+            mean,
+            silent: silent.map(|b| b.cost()).collect(),
+        }
     }
 
     /// The next move, already applied to the simulation.
@@ -274,11 +283,9 @@ impl<'a> Simulation<'a> {
     }
 
     fn variation(&self) -> f64 {
-        if self.mean <= 0.0 {
-            return 0.0;
-        }
-        let squares = self.brokers.iter().map(|b| (b.cost - self.mean).powi(2));
-        (squares.sum::<f64>() / self.brokers.len() as f64).sqrt() / self.mean
+        let reporting = self.brokers.iter().map(|b| b.cost);
+        let costs: Vec<f64> = reporting.chain(self.silent.iter().copied()).collect();
+        coefficient_of_variation(&costs)
     }
 }
 

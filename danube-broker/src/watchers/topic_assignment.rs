@@ -3,7 +3,8 @@
 //! Events under `/cluster/brokers/{broker_id}/` say what changed. They can be lost (the
 //! watch channel is bounded), and a lost delete would leave a topic waiting for this
 //! broker to seal it. So the broker also compares the topics assigned to it with the
-//! topics it has loaded: every `RESYNC_INTERVAL`, and at once when events were lost.
+//! topics it has loaded, and finishes interrupted hand overs: every `RESYNC_INTERVAL`,
+//! and at once when events were lost.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -133,6 +134,38 @@ impl AssignmentWatcher {
         for topic in loaded.difference(&assigned) {
             info!(topic = %topic, "loaded topic is not assigned to this broker any more");
             self.topic_unassigned(topic).await;
+        }
+        self.finish_hand_overs(&assigned).await;
+    }
+
+    /// Hand over topics that are not loaded here any more, or never were, but that the
+    /// leader still waits for: their unload stopped before the marker became `ready`.
+    async fn finish_hand_overs(&self, assigned: &HashSet<String>) {
+        let markers = match self.meta_store.get_childrens(BASE_UNASSIGNED_PATH).await {
+            Ok(keys) => keys,
+            Err(e) => {
+                warn!(error = %e, "cannot read the topics that are moving");
+                return;
+            }
+        };
+        let cluster = &self.broker_service.resources.cluster;
+        for topic in markers
+            .iter()
+            .filter_map(|key| key.strip_prefix(BASE_UNASSIGNED_PATH))
+        {
+            // Still assigned: the move is just starting, and its event follows.
+            if assigned.contains(topic) {
+                continue;
+            }
+            let waiting = cluster.get_unassigned_marker(topic).await.is_some_and(|m| {
+                marker_is_pending_move(&m)
+                    && marker_from_broker(&m) == Some(self.broker_id)
+                    && m.get("ready").and_then(|r| r.as_bool()) != Some(true)
+            });
+            if waiting {
+                info!(topic = %topic, "the leader still waits for this topic, handing it over");
+                self.topic_unassigned(topic).await;
+            }
         }
     }
 

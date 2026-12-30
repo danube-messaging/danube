@@ -306,6 +306,15 @@ impl TopicManager {
             .map_err(|e| anyhow!("seal failed: {}", e))
     }
 
+    /// Seal the storage of a topic that leaves this broker, also when it is not open or a
+    /// previous seal failed.
+    async fn ensure_sealed(&self, topic_name: &str) -> Result<()> {
+        self.storage_factory
+            .ensure_sealed(topic_name, self.broker_id)
+            .await
+            .map_err(|e| anyhow!("seal failed: {}", e))
+    }
+
     /// Delete ETCD storage metadata for a reliable topic.
     pub(crate) async fn delete_storage_metadata(&self, topic_name: &str) -> Result<()> {
         self.storage_factory
@@ -412,15 +421,9 @@ impl TopicManager {
     /// Unload a topic from this broker, preserving required metadata so it can be reassigned.
     /// - Non-reliable: keep delivery, schema, namespace; delete producer metadata (optionally subscriptions)
     /// - Reliable: flush cursors, seal storage, delete producer metadata; keep subscriptions/cursors/storage
+    ///
+    /// Safe to repeat until the marker is `ready`: the leader waits for that.
     pub(crate) async fn unload_topic(&self, topic_name: &str) -> Result<()> {
-        if !self.topic_registry.contains_topic(topic_name) {
-            return Err(anyhow!(
-                "The topic {} does not exist on the broker {}",
-                topic_name,
-                self.broker_id
-            ));
-        }
-
         let is_reliable = self
             .resources
             .topic
@@ -451,7 +454,12 @@ impl TopicManager {
             return self.release_local(topic_name).await;
         }
 
-        if is_reliable {
+        if !self.topic_registry.contains_topic(topic_name) {
+            // Never loaded here, or a previous try stopped before the hand over.
+            if is_reliable {
+                self.ensure_sealed(topic_name).await?;
+            }
+        } else if is_reliable {
             self.unload_reliable_topic(topic_name).await?;
         } else {
             self.unload_non_reliable_topic(topic_name).await?;
@@ -586,7 +594,7 @@ impl TopicManager {
         }
 
         let _ = self.flush_subscription_cursors(topic_name).await;
-        self.seal_persistent_storage(topic_name).await?;
+        self.ensure_sealed(topic_name).await?;
 
         let topic = self
             .topic_registry

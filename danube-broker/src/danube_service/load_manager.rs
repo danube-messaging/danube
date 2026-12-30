@@ -188,6 +188,18 @@ impl LoadManager {
             );
             return;
         }
+        // This event may be out of date: the broker can be registered again by now.
+        match self.registered_brokers().await {
+            Ok(brokers) if !brokers.contains(&broker_id) => {}
+            Ok(_) => {
+                info!(broker_id, "broker registered again, it keeps its topics");
+                return;
+            }
+            Err(e) => {
+                warn!(broker_id, error = %e, "cannot read the registrations, failover left to the reconciler");
+                return;
+            }
+        }
         let delay = self
             .failover_delay_seconds()
             .saturating_sub(REGISTRATION_TTL_SECONDS);

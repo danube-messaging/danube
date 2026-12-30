@@ -85,7 +85,7 @@ impl LoadManager {
             let watch = watch.get_or_insert_with(|| Watch::new(&view));
             let config = self.current_config();
             if let Some(moves) = self.due_moves(watch, &view, &balance, &config).await {
-                self.spawn_automatic_run(moves, &config, leader_election.clone());
+                self.spawn_automatic_run(moves, leader_election.clone());
             }
         }
     }
@@ -129,10 +129,12 @@ impl LoadManager {
             problems.push("the cluster is not balanced, but no topic can move".to_string());
         }
         watch.report_once(problems.join("; "));
+        watch.grown = false;
         if plan.moves.is_empty() {
+            // Planning again at once finds nothing either: wait for new reports.
+            watch.imbalanced_since = Some(Instant::now());
             return None;
         }
-        watch.grown = false;
         watch.imbalanced_since = None;
         Some(plan.moves)
     }
@@ -147,23 +149,18 @@ impl LoadManager {
         })
     }
 
-    fn spawn_automatic_run(
-        &self,
-        moves: Vec<PlannedMove>,
-        config: &LoadManagerConfig,
-        leader_election: LeaderElection,
-    ) {
+    fn spawn_automatic_run(&self, moves: Vec<PlannedMove>, leader_election: LeaderElection) {
         let planned = moves.len();
         let Some(run) = self.start_run(Trigger::Auto, moves) else {
             return;
         };
         info!(planned, "automatic rebalance started");
-        let (load_manager, pace) = (self.clone(), config.pace);
+        let load_manager = self.clone();
         tokio::spawn(async move {
             let details = serde_json::json!({ "planned": planned, "trigger": "auto" });
             load_manager.audit("rebalance_started", details).await;
             let status = load_manager
-                .execute(run, pace, || leader_election.is_leader())
+                .execute(run, || leader_election.is_leader())
                 .await;
             load_manager.audit_run_end(status).await;
         });

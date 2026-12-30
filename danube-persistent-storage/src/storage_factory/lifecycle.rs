@@ -765,6 +765,28 @@ impl StorageFactory {
         })
     }
 
+    /// Seal a topic whether or not its storage is open here. Safe to repeat, also after a
+    /// seal that failed halfway.
+    ///
+    /// A sealed marker exists only until the topic is opened again, so finding one means
+    /// there is nothing left to do. Otherwise the storage is opened first, so messages that
+    /// exist only on this broker are exported too.
+    pub async fn ensure_sealed(
+        &self,
+        topic_name: &str,
+        broker_id: u64,
+    ) -> Result<(), PersistentStorageError> {
+        let topic_path = normalize_topic_path(topic_name);
+        if !self.topics.contains_key(&topic_path) {
+            let state = self.mobility_state.load(&topic_path).await?;
+            if state.is_some_and(|s| s.sealed) {
+                return Ok(());
+            }
+            self.for_topic(topic_name).await?;
+        }
+        self.seal(topic_name, broker_id).await.map(|_| ())
+    }
+
     /// Close a topic's local storage without sealing, exporting or deleting anything.
     ///
     /// Background tasks (segment exporter, retention deleter) are stopped first so none

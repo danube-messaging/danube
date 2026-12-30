@@ -122,3 +122,23 @@ async fn topics_that_should_stay_are_left_out() {
     assert!(plan.moves.len() >= 8);
     assert!(c.lm.moved_within(TOPIC_COOLDOWN).is_empty());
 }
+
+/// Seen in review: with nothing to move, the leader planned again every 5 seconds.
+#[tokio::test(start_paused = true)]
+async fn a_plan_without_moves_is_not_repeated_at_once() {
+    let c = uneven_cluster().await;
+    let pinned = LoadManagerConfig {
+        pinned_topics: vec!["/default/*".to_string()],
+        ..auto()
+    };
+    let mut watch = new_watch(&c).await;
+    assert_eq!(due(&c, &mut watch, &pinned).await, None);
+    wait_reports(&c, 3, &[1, 2]).await;
+    assert_eq!(due(&c, &mut watch, &pinned).await, None);
+    assert!(watch.reported.contains("no topic can move"));
+
+    // The pins are gone, but the next plan comes with new reports.
+    assert_eq!(due(&c, &mut watch, &auto()).await, None);
+    wait_reports(&c, 3, &[1, 2]).await;
+    assert!(due(&c, &mut watch, &auto()).await.is_some());
+}

@@ -27,6 +27,23 @@ pub(super) fn margin(mean: f64) -> f64 {
     (mean * TOLERANCE).max(MIN_TOLERANCE)
 }
 
+/// Standard deviation divided by the mean. 0 without any cost.
+pub(super) fn coefficient_of_variation(costs: &[f64]) -> f64 {
+    let (mean, std_deviation) = mean_and_deviation(costs);
+    if mean > 0.0 {
+        std_deviation / mean
+    } else {
+        0.0
+    }
+}
+
+fn mean_and_deviation(costs: &[f64]) -> (f64, f64) {
+    let count = costs.len().max(1) as f64;
+    let mean = costs.iter().sum::<f64>() / count;
+    let variance = costs.iter().map(|c| (c - mean).powi(2)).sum::<f64>() / count;
+    (mean, variance.sqrt())
+}
+
 impl Balance {
     /// Draining and drained brokers do not count. With fewer than two active brokers
     /// there is nothing to compare, and the cluster counts as even.
@@ -41,19 +58,13 @@ impl Balance {
             return Self::default();
         }
 
-        let count = costs.len() as f64;
-        let mean = costs.iter().map(|(_, c)| c).sum::<f64>() / count;
-        let variance = costs.iter().map(|(_, c)| (c - mean).powi(2)).sum::<f64>() / count;
-        let std_deviation = variance.sqrt();
+        let values: Vec<f64> = costs.iter().map(|(_, cost)| *cost).collect();
+        let (mean, std_deviation) = mean_and_deviation(&values);
         let margin = margin(mean);
         let strained = |id: &u64| view.brokers[id].pressure() > 1.0;
 
         Self {
-            coefficient_of_variation: if mean > 0.0 {
-                std_deviation / mean
-            } else {
-                0.0
-            },
+            coefficient_of_variation: coefficient_of_variation(&values),
             mean,
             max: costs.iter().map(|(_, c)| *c).fold(0.0, f64::max),
             min: costs.iter().map(|(_, c)| *c).fold(f64::MAX, f64::min),

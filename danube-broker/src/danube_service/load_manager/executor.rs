@@ -1,4 +1,5 @@
-//! Runs a plan: several moves at the same time, at the configured pace.
+//! Runs a plan: several moves at the same time, at the configured pace. It follows changes
+//! of the settings while it runs.
 //!
 //! One run at a time, on the leader, kept in memory. Every move that has started has a
 //! marker in Raft, so the reconciler finishes it when the leader changes. The rest of the
@@ -13,7 +14,7 @@ use metrics::{counter, histogram};
 use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
-use super::config::Pace;
+use super::config::Mode;
 use super::moves::StartedMove;
 use super::planner::PlannedMove;
 use super::LoadManager;
@@ -75,6 +76,7 @@ pub(super) struct RunState {
 #[derive(Debug)]
 pub(crate) struct Run {
     state: Arc<RunState>,
+    trigger: Trigger,
     moves: VecDeque<PlannedMove>,
 }
 
@@ -128,6 +130,7 @@ impl LoadManager {
         self.run.cancelled.store(false, Ordering::Release);
         Some(Run {
             state: Arc::clone(&self.run),
+            trigger,
             moves: moves.into(),
         })
     }
@@ -153,11 +156,10 @@ impl LoadManager {
     pub(crate) async fn execute(
         &self,
         mut run: Run,
-        pace: Pace,
         is_leader: impl Fn() -> bool,
     ) -> Option<RunStatus> {
         let started = Instant::now();
-        let message = self.run_moves(&mut run, pace, is_leader).await;
+        let message = self.run_moves(&mut run, is_leader).await;
         run.finish(message);
         histogram!(REBALANCING_CYCLE_DURATION_SECONDS.name).record(started.elapsed().as_secs_f64());
         let status = self.run_status()?;
@@ -171,13 +173,9 @@ impl LoadManager {
         Some(status)
     }
 
-    /// Returns how the run ended.
-    async fn run_moves(
-        &self,
-        run: &mut Run,
-        pace: Pace,
-        is_leader: impl Fn() -> bool,
-    ) -> &'static str {
+    /// Returns how the run ended. The settings are read again for each step, so a change of
+    /// the mode, the pace or the pins also applies to a run in progress.
+    async fn run_moves(&self, run: &mut Run, is_leader: impl Fn() -> bool) -> &'static str {
         let mut moving: Vec<(PlannedMove, Instant)> = Vec::new();
         let mut starts: VecDeque<Instant> = VecDeque::new();
         let mut problems = 0;
@@ -186,8 +184,11 @@ impl LoadManager {
                 return "stopped: another broker became the leader";
             }
             self.collect_finished(run, &mut moving, &mut problems).await;
+            let config = self.current_config();
             let stop = if run.is_cancelled() {
                 Some("cancelled")
+            } else if run.trigger == Trigger::Auto && config.mode != Mode::Auto {
+                Some("stopped: the mode is not auto any more")
             } else if problems >= MAX_PROBLEMS_IN_A_ROW {
                 Some("stopped: too many moves failed in a row, see the broker log")
             } else if run.moves.is_empty() {
@@ -200,12 +201,17 @@ impl LoadManager {
                 Some(_) => {}
                 None => {
                     while problems < MAX_PROBLEMS_IN_A_ROW
-                        && moving.len() < pace.parallel()
-                        && pace.allows_another(&mut starts)
+                        && moving.len() < config.pace.parallel()
+                        && config.pace.allows_another(&mut starts)
                     {
                         let Some(mv) = run.moves.pop_front() else {
                             break;
                         };
+                        if config.is_pinned(&mv.topic) {
+                            info!(topic = %mv.topic, "move skipped, the topic is pinned now");
+                            run.update(|status| status.skipped += 1);
+                            continue;
+                        }
                         if self.start_next(run, &mv, &mut problems).await {
                             starts.push_back(Instant::now());
                             moving.push((mv, Instant::now()));

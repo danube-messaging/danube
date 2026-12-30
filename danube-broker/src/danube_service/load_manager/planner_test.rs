@@ -277,3 +277,27 @@ fn a_large_cluster_is_planned_quickly() {
     assert!(plan.moves.len() > 5_000);
     assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
 }
+
+/// The plan cannot fill a silent broker, so it must not promise an even cluster.
+#[test]
+fn the_variation_after_counts_silent_brokers() {
+    let mut silent = broker_with("s", &[]);
+    silent.reporting = false;
+    let mut view = cluster_of(vec![
+        broker_with("a", &[0.01; 15]),
+        broker_with("b", &[0.01; 5]),
+        silent,
+    ]);
+    let plan = plan(&view, usize::MAX, |_| true);
+    assert_eq!(plan.moves.len(), 4);
+
+    for mv in &plan.moves {
+        let from = &mut view.brokers.get_mut(&mv.from).unwrap().topics;
+        let at = from.iter().position(|t| t.name == mv.topic).unwrap();
+        let topic = from.remove(at);
+        view.brokers.get_mut(&mv.to).unwrap().topics.push(topic);
+    }
+    let real = Balance::of(&view).coefficient_of_variation;
+    assert!(real > 0.7);
+    assert!((plan.variation_after - real).abs() < 1e-9);
+}

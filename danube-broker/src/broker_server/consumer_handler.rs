@@ -1,7 +1,9 @@
 use crate::broker_server::DanubeServerImpl;
+use crate::broker_service::BrokerService;
 use crate::dispatcher::DispatchStrategy;
 use crate::message::{AckMessage, NackMessage};
 use crate::subscription::{InitialPosition, SubscriptionOptions};
+use crate::topic::NotServedHere;
 use danube_core::proto::{
     consumer_service_server::ConsumerService, AckRequest, AckResponse, CancelTaskTreeRequest,
     CancelTaskTreeResponse, CloseConsumerRequest, CloseConsumerResponse, ConsumerRequest,
@@ -362,7 +364,8 @@ impl ConsumerService for DanubeServerImpl {
                 Ok(tonic::Response::new(AckResponse { request_id }))
             }
             Err(err) => {
-                let status = Status::internal(format!("Error acknowledging message: {}", err));
+                let status =
+                    failed(service, &msg_id.topic_name, "acknowledging message", err).await;
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"ack", "result"=>"error").increment(1);
                 Err(status)
             }
@@ -408,8 +411,13 @@ impl ConsumerService for DanubeServerImpl {
                 Ok(tonic::Response::new(NackResponse { request_id }))
             }
             Err(err) => {
-                let status =
-                    Status::internal(format!("Error negatively acknowledging message: {}", err));
+                let status = failed(
+                    service,
+                    &msg_id.topic_name,
+                    "negatively acknowledging message",
+                    err,
+                )
+                .await;
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"consumer", "method"=>"nack", "result"=>"error").increment(1);
                 Err(status)
             }
@@ -442,8 +450,13 @@ impl ConsumerService for DanubeServerImpl {
                 msg_id.topic_offset,
                 req.extension_ms,
             )
-            .await
-            .map_err(|e| Status::internal(format!("Error extending visibility: {}", e)))?;
+            .await;
+        let new_deadline = match new_deadline {
+            Ok(new_deadline) => new_deadline,
+            Err(e) => {
+                return Err(failed(&self.service, &topic_name, "extending visibility", e).await)
+            }
+        };
 
         Ok(Response::new(ExtendVisibilityResponse {
             request_id: req.request_id,
@@ -482,8 +495,11 @@ impl ConsumerService for DanubeServerImpl {
                 req.checkpoint,
                 req.extension_ms,
             )
-            .await
-            .map_err(|e| Status::internal(format!("Error reporting progress: {}", e)))?;
+            .await;
+        let accepted = match accepted {
+            Ok(accepted) => accepted,
+            Err(e) => return Err(failed(&self.service, &topic_name, "reporting progress", e).await),
+        };
 
         Ok(Response::new(ReportProgressResponse {
             request_id: req.request_id,
@@ -509,13 +525,32 @@ impl ConsumerService for DanubeServerImpl {
         let evicted = self
             .service
             .cancel_task_tree_async(&topic_name, req.root_msg_id)
-            .await
-            .map_err(|e| Status::internal(format!("Error cancelling task tree: {}", e)))?;
+            .await;
+        let evicted = match evicted {
+            Ok(evicted) => evicted,
+            Err(e) => {
+                return Err(failed(&self.service, &topic_name, "cancelling task tree", e).await)
+            }
+        };
 
         Ok(Response::new(CancelTaskTreeResponse {
             request_id: req.request_id,
             cancelled: true,
             evicted_in_flight: evicted,
         }))
+    }
+}
+
+/// The answer to a request about a received message that failed. When the topic moved to
+/// another broker, `Unavailable` tells the client to look it up: the new owner delivers
+/// the message again.
+async fn failed(service: &BrokerService, topic: &str, what: &str, err: anyhow::Error) -> Status {
+    if err.downcast_ref::<NotServedHere>().is_none() {
+        return Status::internal(format!("Error {what}: {err}"));
+    }
+    if service.topic_cluster.exists_topic_in_namespace(topic).await {
+        Status::unavailable(err.to_string())
+    } else {
+        Status::not_found(format!("topic {topic} does not exist"))
     }
 }
