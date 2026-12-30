@@ -167,8 +167,7 @@ impl LoadManager {
     }
 
     /// Record how a run ended.
-    pub(crate) async fn audit_run_end(&self, status: Option<RunStatus>) {
-        let Some(status) = status else { return };
+    pub(crate) async fn audit_run_end(&self, status: RunStatus) {
         let details = serde_json::json!({
             "trigger": status.trigger.name(),
             "planned": status.planned,
@@ -192,18 +191,25 @@ impl LoadManager {
             return node_bound;
         }
         for topic in view.topic_names() {
-            let path = join_path(&[BASE_TOPICS_PATH, topic, "delivery"]);
-            let strategy = self.meta_store.get(&path, MetaOptions::None).await;
-            let reliable = strategy
-                .ok()
-                .flatten()
-                .and_then(|v| serde_json::from_value::<ConfigDispatchStrategy>(v).ok())
-                .map_or(false, |d| matches!(d, ConfigDispatchStrategy::Reliable));
-            if reliable {
+            if self.is_node_bound(topic).await {
                 node_bound.insert(topic.to_string());
             }
         }
         node_bound
+    }
+
+    /// True for a reliable topic whose stored messages exist only on its broker.
+    pub(super) async fn is_node_bound(&self, topic: &str) -> bool {
+        if self.has_shared_storage() {
+            return false;
+        }
+        let path = join_path(&[BASE_TOPICS_PATH, topic, "delivery"]);
+        let strategy = self.meta_store.get(&path, MetaOptions::None).await;
+        strategy
+            .ok()
+            .flatten()
+            .and_then(|v| serde_json::from_value::<ConfigDispatchStrategy>(v).ok())
+            .is_some_and(|d| matches!(d, ConfigDispatchStrategy::Reliable))
     }
 }
 

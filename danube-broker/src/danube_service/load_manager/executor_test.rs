@@ -3,6 +3,7 @@ use super::super::config::{LoadManagerConfig, Pace};
 use super::super::planner::plan;
 use super::super::test_support::TestCluster;
 use super::*;
+use danube_core::dispatch_strategy::ConfigDispatchStrategy;
 use danube_core::metadata::MetadataStore;
 use serde_json::json;
 use tokio::time::timeout;
@@ -26,7 +27,7 @@ async fn run(c: &TestCluster, moves: Vec<PlannedMove>, pace: Pace, leader: bool)
             .expect("no other run");
     let execute = c.lm.execute(run, || leader);
     let status = timeout(Duration::from_secs(20), execute).await;
-    status.expect("the run must end").unwrap()
+    status.expect("the run must end")
 }
 
 /// Broker 1 has `topics` topics, broker 2 none.
@@ -133,7 +134,7 @@ async fn cancel_stops_a_run() {
     assert!(c.lm.run_status().unwrap().is_running());
     c.spawn_handovers();
 
-    let status = task.await.unwrap().unwrap();
+    let status = task.await.unwrap();
     assert_eq!((status.moved, status.message.as_str()), (4, "cancelled"));
     assert_eq!(c.topic_count(2).await, 4);
 }
@@ -173,7 +174,7 @@ async fn run_with_change(
     c.lm.update_config(config);
     c.spawn_handovers();
     let status = timeout(Duration::from_secs(20), task).await;
-    status.expect("the run must end").unwrap().unwrap()
+    status.expect("the run must end").unwrap()
 }
 
 #[tokio::test]
@@ -212,4 +213,46 @@ async fn a_new_pace_applies_to_a_run_in_progress() {
     sleep(Duration::from_millis(250)).await;
     assert_eq!(c.lm.run_status().unwrap().in_progress, 16);
     task.abort();
+}
+
+/// A run is dropped after its result is known. Another run can start in between.
+#[tokio::test]
+async fn a_finished_run_does_not_touch_the_next_one() {
+    let c = uneven_cluster(10).await;
+    let first = c.lm.start_run(Trigger::Manual, planned(&c).await).unwrap();
+    first.finish("finished");
+    let second = c.lm.start_run(Trigger::Auto, planned(&c).await).unwrap();
+
+    drop(first);
+
+    assert!(c.lm.run_status().unwrap().is_running());
+    assert!(c.lm.start_run(Trigger::Manual, vec![]).is_none());
+    drop(second);
+    let status = c.lm.run_status().unwrap();
+    assert_eq!(status.message, "stopped unexpectedly");
+}
+
+/// The topic was not reliable when the plan was made. With local storage, moving it now
+/// would leave its stored messages behind.
+#[tokio::test]
+async fn a_topic_that_became_reliable_during_a_run_stays() {
+    let c = uneven_cluster(10).await;
+    c.spawn_handovers();
+    let moves = planned(&c).await;
+    let count = moves.len();
+    for mv in &moves {
+        let strategy = serde_json::to_value(ConfigDispatchStrategy::Reliable).unwrap();
+        let key = format!("/topics{}/delivery", mv.topic);
+        c.put(&key, strategy).await;
+    }
+
+    let status = run(&c, moves, Pace::Fast, true).await;
+
+    assert_eq!((status.moved, status.skipped), (0, count));
+    assert_eq!(status.message, "finished");
+
+    // With --force they move.
+    let mut forced = c.lm.start_run(Trigger::Manual, planned(&c).await).unwrap();
+    forced.force = true;
+    assert_eq!(c.lm.execute(forced, || true).await.moved, count);
 }

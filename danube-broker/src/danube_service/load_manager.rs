@@ -41,7 +41,7 @@ use super::load_report::LoadReport;
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::{BASE_BROKER_LOAD_PATH, BASE_REGISTER_PATH, BASE_UNASSIGNED_PATH};
 use config::{LoadManagerConfig, REGISTRATION_TTL_SECONDS};
-use executor::RunState;
+use executor::LatestRun;
 use view::ReceivedReport;
 
 /// Cheap to clone: every clone shares the same state.
@@ -55,7 +55,7 @@ pub(crate) struct LoadManager {
     /// The broker's storage factory, to tell whether cluster storage is shared.
     storage_factory: Arc<RwLock<Option<StorageFactory>>>,
     /// The current rebalance or the last one.
-    run: Arc<RunState>,
+    run: Arc<LatestRun>,
     /// When rebalancing last moved a topic.
     moved_at: Arc<Mutex<HashMap<String, Instant>>>,
 }

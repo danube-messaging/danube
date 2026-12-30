@@ -14,7 +14,7 @@ use metrics::{counter, histogram};
 use tokio::time::{sleep, Instant};
 use tracing::{info, warn};
 
-use super::config::Mode;
+use super::config::{LoadManagerConfig, Mode};
 use super::moves::StartedMove;
 use super::planner::PlannedMove;
 use super::LoadManager;
@@ -65,11 +65,21 @@ impl RunStatus {
     }
 }
 
-/// Shared by every clone of the load manager.
+/// The current run or the last one, shared by every clone of the load manager. Each run has
+/// a state of its own, so a run that ends can never change the one that follows.
 #[derive(Debug, Default)]
-pub(super) struct RunState {
-    status: Mutex<Option<RunStatus>>,
+pub(super) struct LatestRun(Mutex<Option<Arc<RunState>>>);
+
+#[derive(Debug)]
+struct RunState {
+    status: Mutex<RunStatus>,
     cancelled: AtomicBool,
+}
+
+impl RunState {
+    fn status(&self) -> RunStatus {
+        self.status.lock().expect("run status lock").clone()
+    }
 }
 
 /// Permission to run a plan. Only one exists at a time.
@@ -78,14 +88,13 @@ pub(crate) struct Run {
     state: Arc<RunState>,
     trigger: Trigger,
     moves: VecDeque<PlannedMove>,
+    /// Also move reliable topics whose stored messages stay behind.
+    pub(crate) force: bool,
 }
 
 impl Run {
     fn update(&self, change: impl FnOnce(&mut RunStatus)) {
-        let mut status = self.state.status.lock().expect("run status lock");
-        if let Some(status) = status.as_mut() {
-            change(status);
-        }
+        change(&mut self.state.status.lock().expect("run status lock"));
     }
 
     fn finish(&self, message: &str) {
@@ -113,11 +122,11 @@ impl Drop for Run {
 impl LoadManager {
     /// Reserve the executor for these moves. `None` while another run is in progress.
     pub(crate) fn start_run(&self, trigger: Trigger, moves: Vec<PlannedMove>) -> Option<Run> {
-        let mut status = self.run.status.lock().expect("run status lock");
-        if status.as_ref().map_or(false, RunStatus::is_running) {
+        let mut latest = self.run.0.lock().expect("latest run lock");
+        if latest.as_ref().is_some_and(|r| r.status().is_running()) {
             return None;
         }
-        *status = Some(RunStatus {
+        let status = RunStatus {
             trigger,
             planned: moves.len(),
             in_progress: 0,
@@ -126,43 +135,51 @@ impl LoadManager {
             started_at: unix_seconds(),
             finished_at: None,
             message: "running".to_string(),
+        };
+        let state = Arc::new(RunState {
+            status: Mutex::new(status),
+            cancelled: AtomicBool::new(false),
         });
-        self.run.cancelled.store(false, Ordering::Release);
+        *latest = Some(Arc::clone(&state));
         Some(Run {
-            state: Arc::clone(&self.run),
+            state,
             trigger,
             moves: moves.into(),
+            force: false,
         })
     }
 
     /// The current run or the last one. `None` when this broker has not run any.
     pub(crate) fn run_status(&self) -> Option<RunStatus> {
-        self.run.status.lock().expect("run status lock").clone()
+        self.latest_run().map(|run| run.status())
+    }
+
+    fn latest_run(&self) -> Option<Arc<RunState>> {
+        self.run.0.lock().expect("latest run lock").clone()
     }
 
     /// Ask the current run to stop. Moves that have started still finish. `false` when
     /// nothing is running.
     pub(crate) fn cancel_run(&self) -> bool {
-        let mut status = self.run.status.lock().expect("run status lock");
-        let Some(status) = status.as_mut().filter(|s| s.is_running()) else {
+        let Some(run) = self.latest_run() else {
             return false;
         };
+        let mut status = run.status.lock().expect("run status lock");
+        if !status.is_running() {
+            return false;
+        }
         status.message = "cancelling, waiting for the moves in progress".to_string();
-        self.run.cancelled.store(true, Ordering::Release);
+        run.cancelled.store(true, Ordering::Release);
         true
     }
 
     /// Execute the run to its end and return the final status.
-    pub(crate) async fn execute(
-        &self,
-        mut run: Run,
-        is_leader: impl Fn() -> bool,
-    ) -> Option<RunStatus> {
+    pub(crate) async fn execute(&self, mut run: Run, is_leader: impl Fn() -> bool) -> RunStatus {
         let started = Instant::now();
         let message = self.run_moves(&mut run, is_leader).await;
         run.finish(message);
         histogram!(REBALANCING_CYCLE_DURATION_SECONDS.name).record(started.elapsed().as_secs_f64());
-        let status = self.run_status()?;
+        let status = run.state.status();
         info!(
             trigger = status.trigger.name(),
             planned = status.planned,
@@ -170,7 +187,7 @@ impl LoadManager {
             skipped = status.skipped,
             "rebalance {message}"
         );
-        Some(status)
+        status
     }
 
     /// Returns how the run ended. The settings are read again for each step, so a change of
@@ -207,8 +224,9 @@ impl LoadManager {
                         let Some(mv) = run.moves.pop_front() else {
                             break;
                         };
-                        if config.is_pinned(&mv.topic) {
-                            info!(topic = %mv.topic, "move skipped, the topic is pinned now");
+                        let stays = self.reason_to_stay(run, &config, &mv.topic).await;
+                        if let Some(reason) = stays {
+                            info!(topic = %mv.topic, reason, "move skipped");
                             run.update(|status| status.skipped += 1);
                             continue;
                         }
@@ -221,6 +239,23 @@ impl LoadManager {
             }
             run.update(|status| status.in_progress = moving.len());
             sleep(CHECK_INTERVAL).await;
+        }
+    }
+
+    /// The topic may have changed since the plan was made, for example when it was deleted
+    /// and created again.
+    async fn reason_to_stay(
+        &self,
+        run: &Run,
+        config: &LoadManagerConfig,
+        topic: &str,
+    ) -> Option<&'static str> {
+        if config.is_pinned(topic) {
+            Some("the topic is pinned now")
+        } else if !run.force && self.is_node_bound(topic).await {
+            Some("the topic is reliable now, its stored messages would stay behind")
+        } else {
+            None
         }
     }
 

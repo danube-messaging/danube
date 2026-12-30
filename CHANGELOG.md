@@ -44,6 +44,7 @@ danube cluster load-manager --pin /default/payments
 * `danube broker balance` and `danube broker rebalance` are always answered by the Raft leader. Ask any broker, the CLI finds the leader.
 * Broker and topic counts come from the assignments in Raft. A dead broker no longer shows up after a leader change.
 * Only one rebalance runs at a time. A new mode, pace or pin also applies to the run in progress.
+* With local storage, a rebalance checks each topic again right before it moves. A topic that became reliable after the plan was made stays.
 
 ### 🔧 Broker state that lasts
 

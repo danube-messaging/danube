@@ -34,7 +34,7 @@ load_manager:
 
 **`auto` is careful.** It acts when an imbalance lasts three reports, or when a broker joins or is activated. A topic it moved stays for 10 minutes. A silent broker is left out and does not block the others.
 
-**Reliable topics on local storage stay** (0002): moving them leaves their stored messages behind. Rebalancing names them, `topic move`, `topic unload` and `broker unload` refuse. `--force` moves them anyway.
+**Reliable topics on local storage stay** (0002): moving them leaves their stored messages behind. Rebalancing names them and checks each topic again before it moves, `topic move`, `topic unload` and `broker unload` refuse. `--force` moves them anyway.
 
 **Only the leader answers** `broker balance`, `broker rebalance`, `topic move`, `cluster load-manager` changes and the `cluster node` changes. Another broker refuses and names the leader's admin endpoint. The CLI follows it, so the admin can ask any broker.
 

@@ -113,7 +113,7 @@ pub(super) async fn trigger_rebalance(
         variation_after: plan.variation_after,
     };
     if started {
-        start_manual_run(admin, cluster, plan, &actor).await?;
+        start_manual_run(admin, cluster, plan, req.force, &actor).await?;
     }
     Ok(Response::new(response))
 }
@@ -160,17 +160,19 @@ async fn start_manual_run(
     admin: &DanubeAdminImpl,
     cluster: &ClusterAdmin,
     plan: Plan,
+    force: bool,
     actor: &str,
 ) -> Result<(), Status> {
     let planned = plan.moves.len();
     let load_manager = cluster.load_manager.clone();
-    let run = load_manager
+    let mut run = load_manager
         .start_run(Trigger::Manual, plan.moves)
         .ok_or_else(|| {
             Status::failed_precondition(
                 "a rebalance is already running, see `danube broker rebalance status`",
             )
         })?;
+    run.force = force;
     info!(planned, "manual rebalance started");
     let details = serde_json::json!({ "planned": planned, "trigger": "manual" });
     audit(admin, actor, "rebalance_started", details).await;
