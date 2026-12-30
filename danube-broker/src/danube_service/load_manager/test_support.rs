@@ -7,7 +7,8 @@ use serde_json::{json, Value};
 
 use super::config::{AssignmentStrategy, LoadManagerConfig};
 use super::LoadManager;
-use crate::danube_service::load_report::{LoadReport, ResourceType, SystemLoad, TopicLoad};
+use crate::danube_service::load_report::{LoadReport, TopicLoad, Traffic};
+use crate::danube_service::resource_monitor::ResourceUsage;
 use crate::metadata_storage::MetadataStorage;
 use crate::resources::cluster::{
     marker_from_broker, marker_is_pending_move, ClusterResources, DesiredState,
@@ -119,31 +120,31 @@ impl TestCluster {
     }
 }
 
-pub(super) fn topic_load(name: &str, mbps: f64) -> TopicLoad {
+/// A topic that receives this many megabytes per second.
+pub(super) fn topic_load(name: &str, mb_in: f64) -> TopicLoad {
     TopicLoad {
-        byte_rate: (mbps * 1_000_000.0) as u64,
-        byte_rate_mbps: mbps,
-        ..TopicLoad::unknown(name)
+        topic_name: name.to_string(),
+        traffic: Traffic {
+            bytes_in: mb_in * 1_000_000.0,
+            ..Default::default()
+        },
     }
 }
 
 pub(super) fn load_report(
     broker_id: u64,
-    cpu: f64,
-    memory: f64,
-    topics: Vec<TopicLoad>,
+    cpu_percent: f64,
+    memory_percent: f64,
+    top_topics: Vec<TopicLoad>,
 ) -> LoadReport {
-    let usage = |resource, usage| SystemLoad { resource, usage };
     LoadReport {
-        resources_usage: vec![
-            usage(ResourceType::CPU, cpu),
-            usage(ResourceType::Memory, memory),
-        ],
-        topics,
-        total_throughput_mbps: 0.0,
-        total_message_rate: 0,
-        total_lag_messages: 0,
-        timestamp: 0,
         broker_id,
+        resources: ResourceUsage {
+            cpu_percent,
+            memory_percent,
+            ..Default::default()
+        },
+        top_topics,
+        ..Default::default()
     }
 }

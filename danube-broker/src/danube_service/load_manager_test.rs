@@ -41,10 +41,10 @@ async fn every_broker_keeps_the_load_reports() {
 
     c.lm.handle_event(put("/cluster/load/2", report), false)
         .await;
-    assert_eq!(c.lm.view().await.unwrap().brokers[&2].resources.len(), 2);
+    assert!(c.lm.view().await.unwrap().brokers[&2].resources.is_some());
 
     c.lm.handle_event(delete("/cluster/load/2"), false).await;
-    assert!(c.lm.view().await.unwrap().brokers[&2].resources.is_empty());
+    assert!(c.lm.view().await.unwrap().brokers[&2].resources.is_none());
 }
 
 #[tokio::test]
@@ -53,7 +53,7 @@ async fn an_unreadable_report_keeps_the_last_one() {
     c.report(load_report(1, 40.0, 10.0, vec![]));
     c.lm.handle_event(put("/cluster/load/1", Value::from("junk")), true)
         .await;
-    assert_eq!(c.lm.view().await.unwrap().brokers[&1].resources.len(), 2);
+    assert!(c.lm.view().await.unwrap().brokers[&1].resources.is_some());
 }
 
 #[tokio::test]
@@ -62,7 +62,7 @@ async fn bootstrap_reads_the_reports_already_stored() {
     let report = serde_json::to_value(load_report(2, 40.0, 10.0, vec![])).unwrap();
     c.put("/cluster/load/2", report).await;
     let _events = c.lm.bootstrap().await.unwrap();
-    assert_eq!(c.lm.view().await.unwrap().brokers[&2].resources.len(), 2);
+    assert!(c.lm.view().await.unwrap().brokers[&2].resources.is_some());
 }
 
 #[tokio::test]

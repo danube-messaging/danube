@@ -1,8 +1,7 @@
 //! Load score per broker, one function per assignment strategy. Pure functions over a view.
 
 use super::config::AssignmentStrategy;
-use super::view::ClusterView;
-use crate::danube_service::load_report::{ResourceType, TopicLoad};
+use super::view::{BrokerView, ClusterView};
 
 /// Load score of every registered broker, lowest first. Equal scores are in id order.
 pub(super) fn rank(strategy: &AssignmentStrategy, view: &ClusterView) -> Vec<(u64, usize)> {
@@ -23,82 +22,24 @@ fn rankings_simple(view: &ClusterView) -> Vec<(u64, usize)> {
         .collect()
 }
 
-/// Calculate weighted topic load score
-/// Combines topic count, throughput, connections, and backlog
-fn calculate_weighted_topic_load(topics: &[TopicLoad]) -> f64 {
-    if topics.is_empty() {
-        return 0.0;
-    }
-
-    // Topic count baseline
-    let count_score = topics.len() as f64 * 0.2;
-
-    // Throughput score (MB/s)
-    let throughput_score: f64 = topics.iter().map(|t| t.byte_rate_mbps).sum::<f64>() * 0.3;
-
-    // Connection score (producers + consumers)
-    let connection_score: f64 = topics
-        .iter()
-        .map(|t| (t.producer_count + t.consumer_count) as f64)
-        .sum::<f64>()
-        * 0.3;
-
-    // Backlog penalty
-    let backlog_score: f64 = topics
-        .iter()
-        .map(|t| t.backlog_messages as f64)
-        .sum::<f64>()
-        / 10_000.0
-        * 0.2;
-
-    count_score + throughput_score + connection_score + backlog_score
+/// Topic count and the cost of their traffic.
+fn topic_load(broker: &BrokerView) -> f64 {
+    broker.topics.len() as f64 * 0.2 + broker.traffic_cost() * 0.3
 }
 
-/// Balanced ranking algorithm (default)
-/// Combines weighted topic load (30%) with system resources (70%)
-/// - Topic load: count + throughput + connections + backlog
-/// - System: CPU (35%) + Memory (35%)
-///
-/// When no system resource data is available (early cluster startup or no load reports),
-/// falls back to topic-count-based scoring to ensure fair distribution.
+/// Balanced ranking (default): topic load (30%), CPU (35%) and memory (35%).
+/// While no broker has reported, only the number of topics counts.
 fn rankings_composite(view: &ClusterView) -> Vec<(u64, usize)> {
-    // First pass: check if ANY broker has CPU/memory data
-    // If not, we fall back to topic-count-based scoring
-    let has_resource_data = view.brokers.values().any(|broker| {
-        broker.resources.iter().any(|sys| {
-            matches!(sys.resource, ResourceType::CPU | ResourceType::Memory) && sys.usage > 0.0
-        })
-    });
-
+    if view.brokers.values().all(|b| b.resources.is_none()) {
+        return rankings_simple(view);
+    }
     view.brokers
         .iter()
-        .map(|(&broker_id, broker)| {
-            if !has_resource_data {
-                // No system resource data available (early startup, no load reports yet)
-                // Fall back to pure topic count for fair distribution
-                // This ensures topics are evenly distributed before load reports arrive
-                (broker_id, broker.topics.len())
-            } else {
-                // Normal balanced scoring with system resources
-                // Weighted topic load (not just count!)
-                let topic_load = calculate_weighted_topic_load(&broker.topics) * 0.3;
-
-                let mut cpu_load = 0.0;
-                let mut memory_load = 0.0;
-
-                for system_load in &broker.resources {
-                    match system_load.resource {
-                        ResourceType::CPU => cpu_load = system_load.usage * 0.35,
-                        ResourceType::Memory => memory_load = system_load.usage * 0.35,
-                        ResourceType::DiskIO | ResourceType::NetworkIO => {
-                            // Reserved for weighted_load strategy
-                        }
-                    }
-                }
-
-                let total_load = (topic_load + cpu_load + memory_load) as usize;
-                (broker_id, total_load)
-            }
+        .map(|(id, broker)| {
+            let usage = broker.resources.unwrap_or_default();
+            let score =
+                topic_load(broker) * 0.3 + usage.cpu_percent * 0.35 + usage.memory_percent * 0.35;
+            (*id, score as usize)
         })
         .collect()
 }
@@ -122,59 +63,14 @@ fn rankings_weighted_load(view: &ClusterView) -> Vec<(u64, usize)> {
     view.brokers
         .iter()
         .map(|(&broker_id, broker)| {
-            // Calculate utilization for each metric (0.0 to 1.0)
-            let mut cpu_util = 0.0;
-            let mut mem_util = 0.0;
-            let mut disk_util = 0.0;
-            let mut net_util = 0.0;
-
-            for sys_load in &broker.resources {
-                match sys_load.resource {
-                    ResourceType::CPU => {
-                        cpu_util = if max_values.cpu > 0.0 {
-                            sys_load.usage / max_values.cpu
-                        } else {
-                            0.0
-                        };
-                    }
-                    ResourceType::Memory => {
-                        mem_util = if max_values.memory > 0.0 {
-                            sys_load.usage / max_values.memory
-                        } else {
-                            0.0
-                        };
-                    }
-                    ResourceType::DiskIO => {
-                        disk_util = if max_values.disk_io > 0.0 {
-                            sys_load.usage / max_values.disk_io
-                        } else {
-                            0.0
-                        };
-                    }
-                    ResourceType::NetworkIO => {
-                        net_util = if max_values.network_io > 0.0 {
-                            sys_load.usage / max_values.network_io
-                        } else {
-                            0.0
-                        };
-                    }
-                }
-            }
-
-            // Throughput utilization
-            let throughput_util = if max_values.throughput > 0.0 {
-                broker.throughput_mbps() / max_values.throughput
-            } else {
-                0.0
-            };
-
-            // Weighted topic load utilization
-            let topic_load = calculate_weighted_topic_load(&broker.topics);
-            let topic_util = if max_values.topic_load > 0.0 {
-                topic_load / max_values.topic_load
-            } else {
-                0.0
-            };
+            // Utilization of each metric (0.0 to 1.0) against the busiest broker
+            let usage = broker.resources.unwrap_or_default();
+            let cpu_util = usage.cpu_percent / max_values.cpu;
+            let mem_util = usage.memory_percent / max_values.memory;
+            let disk_util = usage.disk_bytes_per_sec as f64 / max_values.disk_io;
+            let net_util = usage.network_bytes_per_sec as f64 / max_values.network_io;
+            let throughput_util = broker.traffic_cost() / max_values.throughput;
+            let topic_util = topic_load(broker) / max_values.topic_load;
 
             // Find the bottleneck (highest utilization)
             let max_util = cpu_util
@@ -225,7 +121,7 @@ struct MaxValues {
     topic_load: f64, // Weighted topic load (not just count)
 }
 
-/// Calculate maximum values across all brokers for normalization
+/// Never below 1.0, so dividing by them is safe.
 fn calculate_max_values(view: &ClusterView) -> MaxValues {
     let mut max = MaxValues {
         cpu: 1.0,
@@ -237,22 +133,13 @@ fn calculate_max_values(view: &ClusterView) -> MaxValues {
     };
 
     for broker in view.brokers.values() {
-        // Extract system metrics
-        for sys_load in &broker.resources {
-            match sys_load.resource {
-                ResourceType::CPU => max.cpu = max.cpu.max(sys_load.usage),
-                ResourceType::Memory => max.memory = max.memory.max(sys_load.usage),
-                ResourceType::DiskIO => max.disk_io = max.disk_io.max(sys_load.usage),
-                ResourceType::NetworkIO => max.network_io = max.network_io.max(sys_load.usage),
-            }
-        }
-
-        // Aggregate metrics
-        max.throughput = max.throughput.max(broker.throughput_mbps());
-
-        // Weighted topic load
-        let topic_load = calculate_weighted_topic_load(&broker.topics);
-        max.topic_load = max.topic_load.max(topic_load);
+        let usage = broker.resources.unwrap_or_default();
+        max.cpu = max.cpu.max(usage.cpu_percent);
+        max.memory = max.memory.max(usage.memory_percent);
+        max.disk_io = max.disk_io.max(usage.disk_bytes_per_sec as f64);
+        max.network_io = max.network_io.max(usage.network_bytes_per_sec as f64);
+        max.throughput = max.throughput.max(broker.traffic_cost());
+        max.topic_load = max.topic_load.max(topic_load(broker));
     }
 
     max

@@ -12,7 +12,6 @@ mod lakehouse_runtime;
 mod leader_election;
 pub(crate) mod load_manager;
 pub(crate) mod load_report;
-pub(crate) mod metrics_collector;
 mod node_setup;
 mod orchestration;
 mod reconcile;
@@ -28,7 +27,6 @@ pub(crate) use cluster_config::{
 };
 pub(crate) use leader_election::LeaderElection;
 pub(crate) use load_manager::LoadManager;
-pub(crate) use load_report::LoadReport;
 
 use anyhow::Result;
 use danube_core::metadata::MetadataStore;

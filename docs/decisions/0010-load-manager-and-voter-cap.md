@@ -5,7 +5,8 @@
 ## Load manager
 
 - The Raft leader runs the load manager. Brokers publish small periodic load reports (about every 30s) into metadata.
-- **Placement** of new topics uses an assignment strategy: `fair` (topic count), `balanced` (topic load, CPU and memory; the default) or `weighted_load` (adaptive bottleneck weighting).
+- **What a report says.** CPU and memory against the container's limits (without the page cache), disk and network rates, and the traffic of the topics: bytes in, bytes out and messages, smoothed over about a minute. It names the 50 most expensive topics and sums up the rest, so its size does not grow with the number of topics.
+- **Placement** of new topics uses an assignment strategy: `fair` (topic count), `balanced` (topic count and traffic, CPU and memory; the default) or `weighted_load` (adaptive bottleneck weighting).
 - **Rebalancing** is **off by default**. When enabled (`danube cluster load-manager ...`), it uses profiles (conservative, balanced, aggressive) that bound the CV threshold, check interval, moves per hour and cooldowns. Topics younger than `min_topic_age_seconds` or blacklisted (exact topic or `/ns/*`) never move.
 - **Automatic rebalancing skips reliable topics on local cluster storage**: moving them would leave their stored messages behind (0002).
 - Manual tools: `danube broker balance` (report), `danube broker rebalance [--dry-run] [--max-moves] [--force]`, `danube broker unload [--force]`, `danube topic unload [--force]`. With local cluster storage they refuse to move reliable topics unless `--force` is given; `rebalance` refuses only when it plans a move and such a topic could be picked (blacklisted topics do not count). `--dry-run` lists them as warnings.

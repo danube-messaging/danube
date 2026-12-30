@@ -9,7 +9,10 @@ use std::collections::{BTreeMap, HashMap};
 use danube_core::metadata::{KeyValueVersion, MetadataStore};
 
 use super::LoadManager;
-use crate::danube_service::load_report::{LoadReport, SystemLoad, TopicLoad};
+use crate::danube_service::{
+    load_report::{LoadReport, TopicLoad, Traffic},
+    resource_monitor::ResourceUsage,
+};
 use crate::resources::cluster::{broker_and_topic_of_assignment, broker_of_state_key, BrokerState};
 use crate::resources::BASE_BROKER_PATH;
 
@@ -22,15 +25,16 @@ pub(crate) struct ClusterView {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BrokerView {
     pub(crate) state: BrokerState,
-    /// The topics assigned to this broker. Without a report yet, their load is zero.
+    /// The topics assigned to this broker. Without a report yet, their traffic is zero.
     pub(crate) topics: Vec<TopicLoad>,
-    /// CPU, memory, disk and network from the last load report. Empty without one.
-    pub(crate) resources: Vec<SystemLoad>,
+    /// CPU, memory, disk and network from the last load report. `None` without one.
+    pub(crate) resources: Option<ResourceUsage>,
 }
 
 impl BrokerView {
-    pub(crate) fn throughput_mbps(&self) -> f64 {
-        self.topics.iter().map(|t| t.byte_rate_mbps).sum()
+    /// The cost of the traffic of all its topics.
+    pub(crate) fn traffic_cost(&self) -> f64 {
+        self.topics.iter().map(|t| t.traffic.cost()).sum()
     }
 }
 
@@ -43,12 +47,8 @@ impl ClusterView {
         let mut brokers: BTreeMap<u64, BrokerView> = registered
             .iter()
             .map(|id| {
-                let resources = reports
-                    .get(id)
-                    .map(|r| r.resources_usage.clone())
-                    .unwrap_or_default();
                 let broker = BrokerView {
-                    resources,
+                    resources: reports.get(id).map(|r| r.resources),
                     ..Default::default()
                 };
                 (*id, broker)
@@ -58,11 +58,13 @@ impl ClusterView {
 
         for entry in broker_entries {
             if let Some(id) = broker_of_state_key(&entry.key) {
-                if let Some(broker) = registered_broker(&mut brokers, id) {
+                let id = id.parse::<u64>().ok();
+                if let Some(broker) = id.and_then(|id| brokers.get_mut(&id)) {
                     broker.state = serde_json::from_slice(&entry.value).unwrap_or_default();
                 }
             } else if let Some((id, topic)) = broker_and_topic_of_assignment(&entry.key) {
-                if let Some(broker) = registered_broker(&mut brokers, id) {
+                let Ok(id) = id.parse::<u64>() else { continue };
+                if let Some(broker) = brokers.get_mut(&id) {
                     broker.topics.push(topic_loads.of(topic, id));
                 }
             }
@@ -100,39 +102,42 @@ impl ClusterView {
     }
 }
 
-fn registered_broker<'a>(
-    brokers: &'a mut BTreeMap<u64, BrokerView>,
-    id: &str,
-) -> Option<&'a mut BrokerView> {
-    brokers.get_mut(&id.parse::<u64>().ok()?)
+/// The traffic of each topic, from all reports.
+struct TopicLoads<'a> {
+    reports: &'a HashMap<u64, LoadReport>,
+    /// The topics that reports name, with the broker that named them.
+    named: HashMap<&'a str, Vec<(u64, Traffic)>>,
 }
-
-/// Topic loads from all reports. The owner's numbers win. Right after a move the new
-/// owner has not reported yet, so the previous owner's numbers are used until it does.
-struct TopicLoads<'a>(HashMap<&'a str, Vec<(u64, &'a TopicLoad)>>);
 
 impl<'a> TopicLoads<'a> {
     fn new(reports: &'a HashMap<u64, LoadReport>) -> Self {
-        let mut loads: HashMap<&str, Vec<(u64, &TopicLoad)>> = HashMap::new();
+        let mut named: HashMap<&str, Vec<(u64, Traffic)>> = HashMap::new();
         for (broker_id, report) in reports {
-            for topic in &report.topics {
-                loads
-                    .entry(topic.topic_name.as_str())
-                    .or_default()
-                    .push((*broker_id, topic));
+            for topic in &report.top_topics {
+                let brokers = named.entry(topic.topic_name.as_str()).or_default();
+                brokers.push((*broker_id, topic.traffic));
             }
         }
-        Self(loads)
+        Self { reports, named }
     }
 
-    fn of(&self, topic: &str, owner: &str) -> TopicLoad {
-        let reported = self.0.get(topic).map(Vec::as_slice).unwrap_or_default();
-        reported
+    /// The first of these that is known:
+    /// 1. what the owner says about the topic,
+    /// 2. what another broker says: the topic just moved and the owner has not reported yet,
+    /// 3. the average of the topics the owner does not name.
+    fn of(&self, topic: &str, owner: u64) -> TopicLoad {
+        let named = self.named.get(topic).map(Vec::as_slice).unwrap_or_default();
+        let traffic = named
             .iter()
-            .find(|(broker_id, _)| broker_id.to_string() == owner)
-            .or_else(|| reported.first())
-            .map(|(_, load)| (*load).clone())
-            .unwrap_or_else(|| TopicLoad::unknown(topic))
+            .find(|(broker_id, _)| *broker_id == owner)
+            .or_else(|| named.first())
+            .map(|(_, traffic)| *traffic)
+            .or_else(|| Some(self.reports.get(&owner)?.other_topics.average()))
+            .unwrap_or_default();
+        TopicLoad {
+            topic_name: topic.to_string(),
+            traffic,
+        }
     }
 }
 

@@ -11,7 +11,8 @@ use danube_raft::Raft;
 use tokio::time::{self, Duration};
 use tracing::{debug, info, warn};
 
-use super::{load_report, storage_apply, ClusterServices, DanubeService, LoadManager, LoadReport};
+use super::load_report::LoadReporter;
+use super::{storage_apply, ClusterServices, DanubeService, LoadManager};
 use crate::{
     broker_service::BrokerService, metadata_storage::MetadataStorage,
     resources::BASE_BROKER_LOAD_PATH, utils::join_path, watchers,
@@ -51,8 +52,16 @@ impl DanubeService {
                 .run_automatic(cluster.leader_election.clone()),
         );
 
+        // The balance metric, also while automatic rebalancing is off
+        tokio::spawn(
+            cluster
+                .load_manager
+                .clone()
+                .publish_balance(cluster.leader_election.clone()),
+        );
+
         // Periodic load reports
-        tokio::spawn(post_broker_load_report(
+        tokio::spawn(post_load_reports(
             Arc::clone(&self.broker),
             self.meta_store.clone(),
             cluster.load_manager.clone(),
@@ -67,47 +76,30 @@ impl DanubeService {
     }
 }
 
-/// Periodically publishes broker load reports to the metadata store.
-///
-/// The LoadManager uses these reports for load balancing decisions across
-/// the cluster. Published at `/cluster/load/{broker_id}`.
-async fn post_broker_load_report(
+/// Publish this broker's load at `/cluster/load/{broker_id}`, every report interval.
+async fn post_load_reports(
     broker_service: Arc<BrokerService>,
     meta_store: MetadataStorage,
     load_manager: LoadManager,
 ) {
-    let mut first_tick = true;
+    let broker_id = broker_service.broker_id;
+    let path = join_path(&[BASE_BROKER_LOAD_PATH, &broker_id.to_string()]);
+    let mut reporter = LoadReporter::new(broker_id);
     loop {
-        if !first_tick {
-            let mut elapsed = 0u64;
-            while elapsed < load_manager.load_report_interval_seconds() {
-                time::sleep(Duration::from_secs(1)).await;
-                elapsed += 1;
-            }
+        let report = reporter.report(|| broker_service.topic_traffic()).await;
+        debug!(broker_id, ?report, "posting the load report");
+        let posted = match serde_json::to_value(&report) {
+            Ok(value) => meta_store.put(&path, value, MetaOptions::None).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = posted {
+            warn!(broker_id, error = %e, "unable to post the load report");
         }
-        first_tick = false;
-        let topics = broker_service.get_topics();
-        let broker_id = broker_service.broker_id;
-        let load_report: LoadReport = load_report::generate_load_report(
-            broker_id,
-            topics,
-            broker_service.metrics_collector(),
-        )
-        .await;
-        if let Ok(value) = serde_json::to_value(&load_report) {
-            let path = join_path(&[BASE_BROKER_LOAD_PATH, &broker_id.to_string()]);
-            match meta_store.put(&path, value, MetaOptions::None).await {
-                Ok(_) => debug!(
-                    broker_id = %broker_id,
-                    "broker posted a new load report: {:?}",
-                    &load_report
-                ),
-                Err(err) => debug!(
-                    broker_id = %broker_id,
-                    error = %err,
-                    "unable to post load report"
-                ),
-            }
+        // Read the interval every second, so a new setting applies at once.
+        let mut waited = 0;
+        while waited < load_manager.load_report_interval_seconds() {
+            time::sleep(Duration::from_secs(1)).await;
+            waited += 1;
         }
     }
 }

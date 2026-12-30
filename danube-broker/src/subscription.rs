@@ -16,6 +16,7 @@ use crate::{
     replicator::Replicator,
     resources::TopicResources,
     topic::TopicStore,
+    topic_traffic::TopicTraffic,
     utils::get_random_id,
 };
 
@@ -113,6 +114,8 @@ pub(crate) struct Subscription {
     /// Maximum number of unacked messages in the dispatch window (pipelining depth).
     /// Defaults from broker dispatch config; overridable per-subscription via admin API.
     pub(crate) max_unacked_messages: usize,
+    /// The topic's traffic, shared with every consumer.
+    traffic: Arc<TopicTraffic>,
 }
 
 // ConsumerInfo removed - Consumer now contains all necessary state via ConsumerSession
@@ -162,6 +165,7 @@ impl Subscription {
         failure_policy: SubscriptionFailurePolicy,
         max_unacked_messages: usize,
         _meta_properties: HashMap<String, String>,
+        traffic: Arc<TopicTraffic>,
     ) -> Self {
         Subscription {
             subscription_name: sub_options.subscription_name,
@@ -174,6 +178,7 @@ impl Subscription {
             failure_policy,
             idle_since: None,
             max_unacked_messages,
+            traffic,
         }
     }
     // setter to install a limiter created by Topic based on policies
@@ -195,7 +200,8 @@ impl Subscription {
             topic_name,
             &self.subscription_name,
             session,
-        );
+        )
+        .with_traffic(Arc::clone(&self.traffic));
 
         let dispatcher = self.dispatcher.as_mut().unwrap();
         // Add the consumer to the dispatcher — use key-filter-aware path for KeyShared

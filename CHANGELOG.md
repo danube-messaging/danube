@@ -16,6 +16,13 @@
 * `unload` with a namespace filter moves those topics and leaves the broker active, instead of stuck in `draining`.
 * `unload` and `activate` refuse an unknown broker id. `activate` refuses a `--role lakehouse` node.
 
+### 📈 Load that matches reality
+
+* In containers, CPU is measured against the container's limit, and memory no longer counts the page cache. A broker that writes a lot of data no longer looks full.
+* Disk and network are real rates. Traffic sent to consumers counts, so a topic with many subscriptions is seen as the load it is.
+* Load reports stay under 8 KB, also with 10,000 topics.
+* `danube_cluster_imbalance_cv` is updated every 10 seconds, also while automatic rebalancing is off.
+
 ### 🩹 Missed events repaired
 
 * Each broker checks its assignments every 30 seconds, so a missed event no longer leaves a topic without a serving broker.
@@ -23,6 +30,8 @@
 ### ⚠️ Upgrade notes
 
 * The stored broker state has a new format and the old one is not read. Drain brokers again after the upgrade if they must stay drained.
+* Load reports have a new format too. Keep automatic rebalancing off until every broker is upgraded.
+* The `balanced` and `weighted_load` scores no longer use connection counts and backlog.
 <!-- Unreleased END -->
 
 <!-- v0.22.1 START -->

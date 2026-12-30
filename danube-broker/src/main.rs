@@ -28,6 +28,7 @@ mod topic_cluster;
 mod topic_control;
 mod topic_registry;
 mod topic_schema_binding;
+mod topic_traffic;
 mod utils;
 mod watchers;
 

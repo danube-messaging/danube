@@ -1,4 +1,4 @@
-use super::super::test_support::{load_report, TestCluster};
+use super::super::test_support::{load_report, topic_load, TestCluster};
 use crate::danube_service::load_manager::config::AssignmentStrategy;
 
 /// Brokers as (id, cpu, memory, idle topics).
@@ -36,11 +36,27 @@ async fn balanced_combines_topics_cpu_and_memory() {
 
 #[tokio::test]
 async fn balanced_counts_topics_while_no_broker_has_reported() {
-    let brokers = [(1, 0.0, 0.0, 4), (2, 0.0, 0.0, 1)];
-    assert_eq!(
-        ranked(AssignmentStrategy::Balanced, &brokers).await,
-        vec![(2, 1), (1, 4)]
-    );
+    let c = TestCluster::with_strategy(&[1, 2], AssignmentStrategy::Balanced).await;
+    c.assign_many(1, "a", 4).await;
+    c.assign_many(2, "b", 1).await;
+    let rankings = c.lm.rankings(&c.lm.view().await.unwrap());
+    assert_eq!(rankings, vec![(2, 1), (1, 4)]);
+}
+
+/// The hot topic of broker 1 has many subscriptions: little comes in, a lot goes out.
+#[tokio::test]
+async fn balanced_sees_fan_out() {
+    let c = TestCluster::with_strategy(&[1, 2], AssignmentStrategy::Balanced).await;
+    c.assign(1, "/default/fan-out").await;
+    c.assign(2, "/default/plain").await;
+    let mut fan_out = topic_load("/default/fan-out", 10.0);
+    fan_out.traffic.bytes_out = 500e6;
+    c.report(load_report(1, 20.0, 20.0, vec![fan_out]));
+    let plain = topic_load("/default/plain", 10.0);
+    c.report(load_report(2, 20.0, 20.0, vec![plain]));
+    let rankings = c.lm.rankings(&c.lm.view().await.unwrap());
+    assert_eq!(rankings[0].0, 2);
+    assert!(rankings[1].1 > rankings[0].1 * 2, "{rankings:?}");
 }
 
 #[tokio::test]

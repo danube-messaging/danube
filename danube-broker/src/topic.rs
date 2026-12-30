@@ -8,7 +8,6 @@ use danube_schema::{SchemaResources, TopicSchemaContext};
 use dashmap::DashMap;
 use metrics::{counter, gauge, histogram};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 use tokio::time::Duration;
@@ -19,7 +18,6 @@ use crate::{
         TOPIC_ACTIVE_SUBSCRIPTIONS, TOPIC_BYTES_IN_TOTAL, TOPIC_MESSAGES_IN_TOTAL,
         TOPIC_MESSAGE_SIZE_BYTES,
     },
-    danube_service::metrics_collector::{MetricsCollector, TopicMetricsSnapshot},
     dispatcher::{pending_delivery::CancelledRootsCache, DispatchStrategy, Dispatcher},
     message::{AckMessage, NackMessage},
     policies::Policies,
@@ -28,6 +26,7 @@ use crate::{
     replicator::Replicator,
     resources::TopicResources,
     subscription::{Subscription, SubscriptionFailurePolicy, SubscriptionOptions},
+    topic_traffic::TopicTraffic,
 };
 
 #[cfg(test)]
@@ -64,9 +63,8 @@ pub(crate) struct Topic {
     pub(crate) subscriptions: RwLock<HashMap<String, Subscription>>,
     // the producers currently connected to this topic, producer_id -> Producer
     pub(crate) producers: DashMap<u64, Producer>,
-    // Ingress counters for LoadReport and monitoring (lock-free)
-    pub(crate) messages_in: AtomicU64,
-    pub(crate) bytes_in: AtomicU64,
+    // Messages and bytes in and out, for load reports
+    pub(crate) traffic: Arc<TopicTraffic>,
     // the retention strategy for the topic, Reliable vs NonReliable
     pub(crate) dispatch_strategy: DispatchStrategy,
     // handle to metadata topic resources for cleanup operations
@@ -78,8 +76,6 @@ pub(crate) struct Topic {
     state: Mutex<TopicState>,
     // optional topic-level publish rate limiter (messages/sec)
     pub(crate) publish_rate_limiter: Option<Arc<RateLimiter>>,
-    // metrics collector for LoadReport
-    metrics_collector: Arc<MetricsCollector>,
     // cluster-wide default for max_unacked_messages (from dispatch config)
     default_max_unacked_messages: usize,
     // Pre-registered ingress counters for zero-allocation hot path
@@ -95,7 +91,6 @@ impl Topic {
         storage: Option<Arc<dyn PersistentStorage>>,
         resources_topic: TopicResources,
         resources_schema: SchemaResources,
-        metrics_collector: Arc<MetricsCollector>,
         replicator: Arc<Replicator>,
         default_max_unacked_messages: usize,
     ) -> Self {
@@ -120,15 +115,13 @@ impl Topic {
             topic_policies: None,
             subscriptions: RwLock::new(HashMap::new()),
             producers: DashMap::new(),
-            messages_in: AtomicU64::new(0),
-            bytes_in: AtomicU64::new(0),
+            traffic: Arc::default(),
             dispatch_strategy,
             resources_topic,
             topic_store,
             replicator,
             state: Mutex::new(TopicState::Active),
             publish_rate_limiter: None,
-            metrics_collector,
             default_max_unacked_messages,
             messages_in_counter,
             bytes_in_counter,
@@ -136,12 +129,8 @@ impl Topic {
         }
     }
 
-    /// Get current producer count for metrics
-    pub(crate) async fn get_producer_count(&self) -> usize {
-        self.producers.len()
-    }
-
-    /// Get current consumer count for metrics (across all subscriptions)
+    /// Consumers across all subscriptions
+    #[cfg(test)]
     pub(crate) async fn get_consumer_count(&self) -> usize {
         let subscriptions = self.subscriptions.read().await;
         subscriptions.values().map(|sub| sub.consumer_count()).sum()
@@ -252,58 +241,6 @@ impl Topic {
         }
     }
 
-    /// Get subscription count for metrics
-    #[allow(dead_code)]
-    pub(crate) async fn get_subscription_count(&self) -> usize {
-        self.subscriptions.read().await.len()
-    }
-
-    /// Returns a snapshot of topic metrics for LoadReport generation
-    pub(crate) async fn metrics_snapshot(&self) -> TopicMetricsSnapshot {
-        let total_backlog_messages = self.compute_total_backlog().await;
-        TopicMetricsSnapshot {
-            messages_in_total: self.messages_in.load(Ordering::Relaxed),
-            bytes_in_total: self.bytes_in.load(Ordering::Relaxed),
-            active_producers: self.producers.len(),
-            active_consumers: self.get_consumer_count().await,
-            active_subscriptions: self.subscriptions.read().await.len(),
-            total_backlog_messages,
-        }
-    }
-
-    /// Compute total unacknowledged backlog messages summed across reliable subscriptions.
-    pub(crate) async fn compute_total_backlog(&self) -> u64 {
-        let Some(ref store) = self.topic_store else {
-            return 0;
-        };
-        let wal_head = store.current_offset();
-        if wal_head == 0 {
-            return 0;
-        }
-        let sub_names: Vec<String> = {
-            let subs = self.subscriptions.read().await;
-            subs.keys().cloned().collect()
-        };
-        let mut total_lag = 0u64;
-        for sub_name in sub_names {
-            match self
-                .resources_topic
-                .get_subscription_cursor(&sub_name, &self.topic_name)
-                .await
-            {
-                Ok(Some(cursor)) => {
-                    let lag = wal_head.saturating_sub(1).saturating_sub(cursor);
-                    total_lag = total_lag.saturating_add(lag);
-                }
-                Ok(None) => {
-                    total_lag = total_lag.saturating_add(wal_head);
-                }
-                Err(_) => {}
-            }
-        }
-        total_lag
-    }
-
     #[allow(unused_assignments)]
     pub(crate) async fn create_producer(
         &self,
@@ -350,11 +287,6 @@ impl Topic {
                 let producer_id = entry.value_mut().disconnect();
                 disconnected_producers.push(producer_id);
             }
-
-            // Update metrics collector after disconnect
-            self.metrics_collector
-                .set_producer_count(&self.topic_name, 0)
-                .await;
         }
 
         // Disconnect all the topic subscriptions
@@ -363,14 +295,6 @@ impl Topic {
             let mut consumers = subscription.disconnect(persist).await?;
             disconnected_consumers.append(&mut consumers);
         }
-
-        // Update metrics collector after disconnect
-        self.metrics_collector
-            .set_consumer_count(&self.topic_name, 0)
-            .await;
-        self.metrics_collector
-            .set_subscription_count(&self.topic_name, 0)
-            .await;
 
         // Decrement subscriptions gauge for all existing
         let subs_len = subs_guard.len();
@@ -432,10 +356,7 @@ impl Topic {
         self.bytes_in_counter
             .increment(stream_message.payload.len() as u64);
 
-        // Update internal atomic counters for LoadReport (lock-free)
-        self.messages_in.fetch_add(1, Ordering::Relaxed);
-        self.bytes_in
-            .fetch_add(stream_message.payload.len() as u64, Ordering::Relaxed);
+        self.traffic.published(stream_message.payload.len());
 
         // Process message based on dispatch strategy
         match &self.dispatch_strategy {
@@ -653,6 +574,7 @@ impl Topic {
                 failure_policy.clone(),
                 max_unacked_messages,
                 sub_metadata,
+                Arc::clone(&self.traffic),
             );
             // install per-subscription dispatch limiter if configured
             if let Some(pol) = &self.topic_policies {
@@ -696,10 +618,6 @@ impl Topic {
             gauge!(TOPIC_ACTIVE_SUBSCRIPTIONS.name, "topic" => self.topic_name.clone())
                 .increment(1.0);
 
-            // Dual-track subscription count
-            self.metrics_collector
-                .set_subscription_count(&self.topic_name, subs.len())
-                .await;
             (Some(failure_policy), Some(max_unacked_messages))
         } else {
             (None, None)
@@ -758,18 +676,9 @@ impl Topic {
     // Unsubscribes the specified subscription from the topic
     // should be called if all consumers are disconnected
     pub(crate) async fn unsubscribe(&self, subscription_name: &str) {
-        let subs_count = {
-            let mut subs = self.subscriptions.write().await;
-            subs.remove(subscription_name);
-            subs.len()
-        };
+        self.subscriptions.write().await.remove(subscription_name);
 
         gauge!(TOPIC_ACTIVE_SUBSCRIPTIONS.name, "topic" => self.topic_name.clone()).decrement(1.0);
-
-        // Dual-track subscription count
-        self.metrics_collector
-            .set_subscription_count(&self.topic_name, subs_count)
-            .await;
     }
 
     // Remove non-reliable subscriptions that have been idle longer than `grace_period`.

@@ -1,277 +1,151 @@
-use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::Arc;
+//! What each broker tells the leader about its load, at `/cluster/load/{broker_id}`.
+//!
+//! A report names only the most expensive topics and sums up the rest, so its size does
+//! not grow with the number of topics. Which topics a broker owns is not here: the leader
+//! reads that from the assignments.
+
+mod topic_rates;
+
 use std::time::{Instant, SystemTime};
-use tokio::sync::{Mutex, OnceCell};
 
-use crate::danube_service::metrics_collector::MetricsCollector;
-use crate::danube_service::resource_monitor::{create_resource_monitor, ResourceMonitor};
+use serde::{Deserialize, Serialize};
 
-// LoadReport holds information that are required by Load Manager
-// to take the topics allocation decision to brokers
-//
-// The broker periodically reports its load metrics to Metadata Store.
-// In this struct can be added any information that can serve to Load Manager
-// to take a better decision in the allocation of topics/partitions to brokers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+use super::resource_monitor::{ResourceMonitor, ResourceUsage};
+use crate::topic_traffic::TrafficTotals;
+use topic_rates::TopicRates;
+
+/// How many topics a report names.
+const MAX_NAMED_TOPICS: usize = 50;
+/// Handling one message costs about as much as moving this many bytes.
+const MESSAGE_COST_BYTES: f64 = 1_000.0;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct LoadReport {
-    // System resource usage metrics (Phase 1)
-    pub(crate) resources_usage: Vec<SystemLoad>,
-
-    // Topic-level metrics
-    #[serde(default)]
-    pub(crate) topics: Vec<TopicLoad>,
-
-    // Aggregate metrics
-    #[serde(default)]
-    pub(crate) total_throughput_mbps: f64,
-    #[serde(default)]
-    pub(crate) total_message_rate: u64,
-    #[serde(default)]
-    pub(crate) total_lag_messages: u64,
-
-    // Metadata
-    pub(crate) timestamp: u64,
     pub(crate) broker_id: u64,
+    /// Unix time in seconds.
+    pub(crate) timestamp: u64,
+    pub(crate) resources: ResourceUsage,
+    /// The most expensive topics, the first one costs the most. Idle topics are not named.
+    pub(crate) top_topics: Vec<TopicLoad>,
+    pub(crate) other_topics: OtherTopics,
 }
 
-/// Per-topic load information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct TopicLoad {
     pub(crate) topic_name: String,
-
-    // Throughput metrics (derived from counters)
-    pub(crate) message_rate: u64,   // messages/second
-    pub(crate) byte_rate: u64,      // bytes/second
-    pub(crate) byte_rate_mbps: f64, // Mbps
-
-    // Connection metrics (from gauges)
-    pub(crate) producer_count: usize,
-    pub(crate) consumer_count: usize,
-    pub(crate) subscription_count: usize,
-
-    // Lag metrics (from subscription gauges)
-    pub(crate) backlog_messages: u64,
+    #[serde(flatten)]
+    pub(crate) traffic: Traffic,
 }
 
-impl TopicLoad {
-    /// A topic nobody has reported yet.
-    pub(crate) fn unknown(topic_name: &str) -> Self {
+/// The topics a report does not name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OtherTopics {
+    pub(crate) count: usize,
+    /// All of them together.
+    pub(crate) traffic: Traffic,
+}
+
+impl OtherTopics {
+    /// What one of these topics carries on average.
+    pub(crate) fn average(&self) -> Traffic {
+        let count = self.count.max(1) as f64;
+        Traffic {
+            bytes_in: self.traffic.bytes_in / count,
+            bytes_out: self.traffic.bytes_out / count,
+            messages: self.traffic.messages / count,
+        }
+    }
+}
+
+/// Traffic per second, smoothed over about a minute.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Traffic {
+    /// Published by producers.
+    pub(crate) bytes_in: f64,
+    /// Sent to consumers. Every subscription adds to it.
+    pub(crate) bytes_out: f64,
+    /// Published plus delivered.
+    pub(crate) messages: f64,
+}
+
+impl Traffic {
+    /// The load of this traffic on a broker. 1.0 is about 1 MB/s of large messages.
+    pub(crate) fn cost(&self) -> f64 {
+        (self.bytes_in + self.bytes_out + self.messages * MESSAGE_COST_BYTES) / 1_000_000.0
+    }
+
+    /// Whole numbers keep the reports short.
+    fn rounded(self) -> Self {
         Self {
-            topic_name: topic_name.to_string(),
-            message_rate: 0,
-            byte_rate: 0,
-            byte_rate_mbps: 0.0,
-            producer_count: 0,
-            consumer_count: 0,
-            subscription_count: 0,
-            backlog_messages: 0,
-        }
-    }
-
-    /// Calculate an estimated load score for this topic
-    /// Higher score = more loaded
-    /// Used in rebalancing candidate selection to prioritize light topics
-    pub(crate) fn estimated_load_score(&self) -> f64 {
-        let throughput_score = (self.byte_rate as f64 / 1_000_000.0) * 0.5; // MB/s
-        let connection_score = (self.producer_count + self.consumer_count) as f64 * 0.3;
-        let backlog_penalty = (self.backlog_messages as f64 / 10_000.0) * 0.2;
-
-        throughput_score + connection_score + backlog_penalty
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct SystemLoad {
-    pub(crate) resource: ResourceType,
-    pub(crate) usage: f64, // Changed from usize to f64 for better precision
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) enum ResourceType {
-    CPU,
-    Memory,
-    DiskIO,
-    NetworkIO,
-}
-
-// Global resource monitor instance (singleton pattern)
-static RESOURCE_MONITOR: OnceCell<Arc<Box<dyn ResourceMonitor>>> = OnceCell::const_new();
-
-async fn get_resource_monitor() -> Arc<Box<dyn ResourceMonitor>> {
-    RESOURCE_MONITOR
-        .get_or_init(|| async { Arc::new(create_resource_monitor()) })
-        .await
-        .clone()
-}
-
-/// Tracks previous metric snapshot for rate calculation
-/// TODO: Wire this up to calculate msg/sec and bytes/sec rates
-#[allow(dead_code)]
-#[derive(Debug, Clone)]
-struct MetricsSnapshot {
-    timestamp: Instant,
-    // topic_name -> (messages_total, bytes_total)
-    topic_counters: HashMap<String, (u64, u64)>,
-}
-
-impl MetricsSnapshot {
-    fn new() -> Self {
-        Self {
-            timestamp: Instant::now(),
-            topic_counters: HashMap::new(),
+            bytes_in: self.bytes_in.round(),
+            bytes_out: self.bytes_out.round(),
+            messages: self.messages.round(),
         }
     }
 }
 
-// Global metrics snapshot for rate calculation
-#[allow(dead_code)]
-static METRICS_SNAPSHOT: OnceCell<Arc<Mutex<MetricsSnapshot>>> = OnceCell::const_new();
-
-#[allow(dead_code)]
-async fn get_metrics_snapshot() -> Arc<Mutex<MetricsSnapshot>> {
-    METRICS_SNAPSHOT
-        .get_or_init(|| async { Arc::new(Mutex::new(MetricsSnapshot::new())) })
-        .await
-        .clone()
-}
-
-/// Calculate per-second rates from counter deltas
-async fn calculate_rates(
-    topic_metrics: &HashMap<String, (u64, u64)>, // topic_name -> (messages, bytes)
-) -> HashMap<String, (u64, u64)> {
-    let mut rates = HashMap::new();
-    let snapshot = get_metrics_snapshot().await;
-    let mut snap = snapshot.lock().await;
-
-    let now = Instant::now();
-    let elapsed_secs = now.duration_since(snap.timestamp).as_secs_f64();
-
-    // Avoid division by zero on first call or very quick successive calls
-    if elapsed_secs < 0.1 {
-        return rates;
-    }
-
-    for (topic_name, &(current_msgs, current_bytes)) in topic_metrics {
-        let (prev_msgs, prev_bytes) = snap
-            .topic_counters
-            .get(topic_name)
-            .copied()
-            .unwrap_or((0, 0));
-
-        // Calculate rates (messages/sec, bytes/sec)
-        let msg_rate = ((current_msgs.saturating_sub(prev_msgs)) as f64 / elapsed_secs) as u64;
-        let byte_rate = ((current_bytes.saturating_sub(prev_bytes)) as f64 / elapsed_secs) as u64;
-
-        rates.insert(topic_name.clone(), (msg_rate, byte_rate));
-
-        // Update snapshot with current values
-        snap.topic_counters
-            .insert(topic_name.clone(), (current_msgs, current_bytes));
-    }
-
-    // Update timestamp
-    snap.timestamp = now;
-
-    rates
-}
-
-/// Generates a LoadReport with real system metrics and topic-level metrics
-pub(crate) async fn generate_load_report(
-    broker_id: u64,
-    topic_list: Vec<String>,
-    metrics_collector: &Arc<MetricsCollector>,
-) -> LoadReport {
-    let monitor = get_resource_monitor().await;
-
-    // Collect real system metrics (Phase 1)
-    let cpu_usage = monitor.get_cpu_usage().await.unwrap_or(0.0);
-    let mem_usage = monitor.get_memory_usage().await.unwrap_or(0.0);
-    let disk_io = monitor.get_disk_io().await.ok();
-    let net_io = monitor.get_network_io().await.ok();
-
-    let mut resources = vec![
-        SystemLoad {
-            resource: ResourceType::CPU,
-            usage: cpu_usage,
-        },
-        SystemLoad {
-            resource: ResourceType::Memory,
-            usage: mem_usage,
-        },
-    ];
-
-    // Add disk I/O if available
-    if let Some(disk) = disk_io {
-        resources.push(SystemLoad {
-            resource: ResourceType::DiskIO,
-            usage: disk.total_bytes_per_sec() as f64,
-        });
-    }
-
-    // Add network I/O if available
-    if let Some(net) = net_io {
-        resources.push(SystemLoad {
-            resource: ResourceType::NetworkIO,
-            usage: net.total_bytes_per_sec() as f64,
-        });
-    }
-
-    // Topic-level metrics collection from MetricsCollector
-    let snapshots = metrics_collector.get_all_snapshots().await;
-
-    // Extract current counter values for rate calculation
-    let mut topic_metrics: HashMap<String, (u64, u64)> = HashMap::new();
-    for topic_name in &topic_list {
-        if let Some(snapshot) = snapshots.get(topic_name) {
-            topic_metrics.insert(
-                topic_name.clone(),
-                (snapshot.messages_in_total, snapshot.bytes_in_total),
-            );
-        }
-    }
-
-    // Calculate per-second rates from counter deltas
-    let rates = calculate_rates(&topic_metrics).await;
-
-    let topics: Vec<TopicLoad> = topic_list
-        .iter()
-        .map(|topic_name| {
-            // Get snapshot if available, otherwise use zeros for newly created topics
-            let snapshot = snapshots.get(topic_name);
-            let (message_rate, byte_rate) = rates.get(topic_name).copied().unwrap_or((0, 0));
-            let byte_rate_mbps = (byte_rate as f64) / 1_000_000.0;
-
-            TopicLoad {
-                topic_name: topic_name.clone(),
-                message_rate,
-                byte_rate,
-                byte_rate_mbps,
-                producer_count: snapshot.map(|s| s.active_producers).unwrap_or(0),
-                consumer_count: snapshot.map(|s| s.active_consumers).unwrap_or(0),
-                subscription_count: snapshot.map(|s| s.active_subscriptions).unwrap_or(0),
-                backlog_messages: snapshot.map(|s| s.total_backlog_messages).unwrap_or(0),
-            }
+impl std::iter::Sum for Traffic {
+    fn sum<I: Iterator<Item = Self>>(traffic: I) -> Self {
+        traffic.fold(Self::default(), |sum, t| Self {
+            bytes_in: sum.bytes_in + t.bytes_in,
+            bytes_out: sum.bytes_out + t.bytes_out,
+            messages: sum.messages + t.messages,
         })
-        .collect();
-
-    // Calculate aggregates
-    let total_throughput_mbps: f64 = topics.iter().map(|t| t.byte_rate_mbps).sum();
-
-    let total_message_rate: u64 = topics.iter().map(|t| t.message_rate).sum();
-
-    let total_lag_messages: u64 = topics.iter().map(|t| t.backlog_messages).sum();
-
-    LoadReport {
-        resources_usage: resources,
-        topics,
-        total_throughput_mbps,
-        total_message_rate,
-        total_lag_messages,
-        timestamp: SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs(),
-        broker_id,
     }
 }
+
+/// Creates the reports of this broker. Keeps the previous counters to compute rates.
+pub(crate) struct LoadReporter {
+    broker_id: u64,
+    resources: ResourceMonitor,
+    topics: TopicRates,
+}
+
+impl LoadReporter {
+    pub(crate) fn new(broker_id: u64) -> Self {
+        Self {
+            broker_id,
+            resources: ResourceMonitor::new(),
+            topics: TopicRates::new(Instant::now()),
+        }
+    }
+
+    /// Everything since the previous report. `topics` returns the counters of the loaded
+    /// topics. Takes a second when the previous report was just made.
+    pub(crate) async fn report(
+        &mut self,
+        topics: impl FnOnce() -> Vec<(String, TrafficTotals)>,
+    ) -> LoadReport {
+        let resources = self.resources.sample().await;
+        let loads = self.topics.update(topics(), Instant::now());
+        let (top_topics, other_topics) = split_top(loads);
+        LoadReport {
+            broker_id: self.broker_id,
+            timestamp: SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            resources,
+            top_topics,
+            other_topics,
+        }
+    }
+}
+
+/// Name the most expensive topics and sum up the others.
+fn split_top(mut loads: Vec<TopicLoad>) -> (Vec<TopicLoad>, OtherTopics) {
+    loads.sort_by(|a, b| b.traffic.cost().total_cmp(&a.traffic.cost()));
+    let busy = loads.partition_point(|t| t.traffic.rounded().cost() > 0.0);
+    let others = loads.split_off(busy.min(MAX_NAMED_TOPICS));
+    for topic in &mut loads {
+        topic.traffic = topic.traffic.rounded();
+    }
+    let other_topics = OtherTopics {
+        count: others.len(),
+        traffic: others.iter().map(|t| t.traffic).sum::<Traffic>().rounded(),
+    };
+    (loads, other_topics)
+}
+
+#[cfg(test)]
+#[path = "load_report_test.rs"]
+mod tests;

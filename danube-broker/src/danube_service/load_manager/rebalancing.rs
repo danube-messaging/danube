@@ -26,6 +26,7 @@ use crate::utils::join_path;
 const HISTORY_SIZE: usize = 1000;
 /// How often the loop looks at its settings while automatic rebalancing is off.
 const DISABLED_CHECK_SECONDS: u64 = 5;
+const BALANCE_METRIC_INTERVAL: Duration = Duration::from_secs(10);
 /// A manual run stops when a topic has no owner again after this long.
 const HANDOVER_TIME_LIMIT: Duration = Duration::from_secs(60);
 
@@ -58,6 +59,25 @@ impl LoadManager {
         select_move(view, &self.rankings(view), metrics, |topic| {
             may_move(topic, config, &history)
         })
+    }
+
+    /// Keep the `danube_cluster_imbalance_cv` metric current on the leader, whether or not
+    /// automatic rebalancing is on. The other brokers report 0, so the highest value of
+    /// all brokers is the one of the cluster.
+    pub(crate) async fn publish_balance(self, leader_election: LeaderElection) {
+        loop {
+            sleep(BALANCE_METRIC_INTERVAL).await;
+            if leader_election.get_state().await != LeaderElectionState::Leading {
+                gauge!(CLUSTER_IMBALANCE_CV.name).set(0.0);
+                continue;
+            }
+            match self.view().await {
+                Ok(view) => {
+                    self.imbalance(&view);
+                }
+                Err(e) => warn!(error = %e, "cannot read the cluster state for the balance metric"),
+            }
+        }
     }
 
     // ----- Manual -----

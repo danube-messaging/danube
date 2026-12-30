@@ -73,7 +73,6 @@ async fn mk_topic(name: &str) -> Topic {
     let topic_resources = TopicResources::new(store.clone());
     let schema_resources = SchemaResources::new(std::sync::Arc::new(store.clone())
         as std::sync::Arc<dyn danube_core::metadata::MetadataStore>);
-    use crate::danube_service::metrics_collector::MetricsCollector;
 
     Topic::new(
         name,
@@ -81,7 +80,6 @@ async fn mk_topic(name: &str) -> Topic {
         None,
         topic_resources,
         schema_resources,
-        Arc::new(MetricsCollector::new()),
         mk_replicator(),
         10,
     )
@@ -93,7 +91,6 @@ async fn mk_reliable_topic(name: &str) -> Topic {
     let topic_resources = TopicResources::new(store.clone());
     let schema_resources = SchemaResources::new(std::sync::Arc::new(store.clone())
         as std::sync::Arc<dyn danube_core::metadata::MetadataStore>);
-    use crate::danube_service::metrics_collector::MetricsCollector;
 
     let wal = Wal::with_config(WalConfig::default())
         .await
@@ -111,7 +108,6 @@ async fn mk_reliable_topic(name: &str) -> Topic {
         Some(wal_storage),
         topic_resources,
         schema_resources,
-        Arc::new(MetricsCollector::new()),
         mk_replicator(),
         10,
     )
@@ -507,6 +503,12 @@ async fn non_reliable_topic_publish_does_not_stall_on_full_subscription() -> Any
     };
     assert_eq!(fast_msg.request_id, 9001);
 
+    // Load reports count one message in and one out: the slow subscription got nothing.
+    let traffic = topic.traffic.totals();
+    assert_eq!(traffic.messages, 2);
+    assert_eq!(traffic.bytes_in, fast_msg.payload.len() as u64);
+    assert_eq!(traffic.bytes_out, traffic.bytes_in);
+
     {
         for i in 0..4u64 {
             let msg = timeout(Duration::from_secs(1), slow_rx.recv())
@@ -786,7 +788,6 @@ async fn topic_manager_subscribe_does_not_overwrite_stored_failure_policy() -> A
         resources.clone(),
         crate::topic_control::ProducerRegistry::new(),
         crate::topic_control::ConsumerRegistry::new(),
-        Arc::new(crate::danube_service::metrics_collector::MetricsCollector::new()),
         mk_replicator(),
         10,
     );

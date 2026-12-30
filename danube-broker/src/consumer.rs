@@ -11,6 +11,7 @@ use tonic::Status;
 use tracing::{debug, trace, warn};
 
 use crate::broker_metrics::{CONSUMER_BYTES_OUT_TOTAL, CONSUMER_MESSAGES_OUT_TOTAL};
+use crate::topic_traffic::TopicTraffic;
 use crate::utils::get_random_id;
 
 /// Sender type for direct streaming to gRPC client.
@@ -151,6 +152,8 @@ pub(crate) struct Consumer {
     /// Pre-registered egress counters for zero-allocation hot path
     messages_out_counter: metrics::Counter,
     bytes_out_counter: metrics::Counter,
+    /// The topic's traffic, for load reports.
+    traffic: Arc<TopicTraffic>,
 }
 
 /// Result of a non-blocking send attempt to the consumer's channel.
@@ -202,7 +205,20 @@ impl Consumer {
             last_seen_ms: Arc::new(AtomicU64::new(0)),
             messages_out_counter,
             bytes_out_counter,
+            traffic: Arc::default(),
         }
+    }
+
+    /// Count deliveries in the traffic of the topic.
+    pub(crate) fn with_traffic(mut self, traffic: Arc<TopicTraffic>) -> Self {
+        self.traffic = traffic;
+        self
+    }
+
+    fn count_delivery(&self, bytes: usize) {
+        self.messages_out_counter.increment(1);
+        self.bytes_out_counter.increment(bytes as u64);
+        self.traffic.delivered(bytes);
     }
 
     /// Convenience constructor with an already-attached gRPC stream (useful in tests).
@@ -316,8 +332,7 @@ impl Consumer {
             return Err(anyhow!("failed to send message to consumer: {}", err));
         } else {
             trace!(consumer_id = %self.consumer_id, "sending message directly to gRPC stream");
-            self.messages_out_counter.increment(1);
-            self.bytes_out_counter.increment(payload_size as u64);
+            self.count_delivery(payload_size);
         }
 
         Ok(())
@@ -354,8 +369,7 @@ impl Consumer {
         match sender.try_send(Ok(proto_message)) {
             Ok(()) => {
                 trace!(consumer_id = %self.consumer_id, "sending message directly to gRPC stream");
-                self.messages_out_counter.increment(1);
-                self.bytes_out_counter.increment(payload_size as u64);
+                self.count_delivery(payload_size);
                 ConsumerSendStatus::Sent
             }
             Err(mpsc::error::TrySendError::Full(_)) => {

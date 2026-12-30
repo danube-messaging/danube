@@ -7,7 +7,6 @@ use metrics::gauge;
 use tracing::{debug, error, info, warn};
 
 use crate::broker_metrics::{TOPIC_ACTIVE_CONSUMERS, TOPIC_ACTIVE_PRODUCERS};
-use crate::danube_service::metrics_collector::MetricsCollector;
 use crate::replicator::Replicator;
 use crate::resources::BASE_TOPICS_PATH;
 use crate::utils::join_path;
@@ -38,7 +37,6 @@ pub(crate) struct TopicManager {
     /// Index of consumer_id -> (topic_name, subscription_name).
     pub(crate) consumers: ConsumerRegistry,
     /// Metrics collector for dual-tracking
-    pub(crate) metrics_collector: Arc<MetricsCollector>,
     /// Shared broker-level Replicator
     pub(crate) replicator: Arc<Replicator>,
     /// Cluster-wide default for max_unacked_messages (from dispatch config)
@@ -54,7 +52,6 @@ impl TopicManager {
         resources: Arc<Resources>,
         producers: ProducerRegistry,
         consumers: ConsumerRegistry,
-        metrics_collector: Arc<MetricsCollector>,
         replicator: Arc<Replicator>,
         default_max_unacked_messages: usize,
     ) -> Self {
@@ -65,7 +62,6 @@ impl TopicManager {
             resources,
             producers,
             consumers,
-            metrics_collector,
             replicator,
             default_max_unacked_messages,
         }
@@ -78,7 +74,6 @@ impl TopicManager {
     pub(crate) fn start_consumer_expiry(&self) {
         let topic_registry = Arc::clone(&self.topic_registry);
         let consumer_registry = self.consumers.clone();
-        let metrics_collector = Arc::clone(&self.metrics_collector);
         let interval = CONSUMER_EXPIRY_CHECK_INTERVAL;
 
         tokio::spawn(async move {
@@ -86,8 +81,7 @@ impl TopicManager {
                 tokio::time::sleep(interval).await;
                 for topic in topic_registry.all_topics() {
                     let removed = topic.remove_expired_consumers(CONSUMER_EXPIRY).await;
-                    forget_consumers(&consumer_registry, &metrics_collector, &topic, &removed)
-                        .await;
+                    forget_consumers(&consumer_registry, &topic, &removed);
                 }
             }
         });
@@ -117,13 +111,7 @@ impl TopicManager {
             }
         };
         if removed {
-            forget_consumers(
-                &self.consumers,
-                &self.metrics_collector,
-                &topic,
-                &[consumer_id],
-            )
-            .await;
+            forget_consumers(&self.consumers, &topic, &[consumer_id]);
         } else {
             self.consumers.remove(&consumer_id);
         }
@@ -135,7 +123,7 @@ impl TopicManager {
     pub(crate) async fn reap_expired_consumers(&self, topic_name: &str) {
         if let Some(topic) = self.topic_registry.get_topic(topic_name) {
             let removed = topic.remove_expired_consumers(CONSUMER_EXPIRY).await;
-            forget_consumers(&self.consumers, &self.metrics_collector, &topic, &removed).await;
+            forget_consumers(&self.consumers, &topic, &removed);
         }
     }
 
@@ -254,7 +242,6 @@ impl TopicManager {
             storage,
             self.resources.topic.clone(),
             self.resources.schema.clone(),
-            self.metrics_collector.clone(),
             self.replicator.clone(),
             self.default_max_unacked_messages,
         );
@@ -654,12 +641,6 @@ impl TopicManager {
 
             gauge!(TOPIC_ACTIVE_PRODUCERS.name, "topic" => topic_name.to_string()).increment(1);
 
-            // Dual-track producer count
-            let producer_count = topic.get_producer_count().await;
-            self.metrics_collector
-                .set_producer_count(topic_name, producer_count)
-                .await;
-
             self.resources
                 .topic
                 .create_producer(producer_id, topic_name, producer_config)
@@ -709,14 +690,6 @@ impl TopicManager {
             .insert(consumer_id, topic_name.clone(), sub_name_clone);
 
         gauge!(TOPIC_ACTIVE_CONSUMERS.name, "topic" => topic_name.clone()).increment(1);
-
-        // Dual-track consumer count
-        if let Some(topic) = self.topic_registry.get_topic(&topic_name) {
-            let consumer_count = topic.get_consumer_count().await;
-            self.metrics_collector
-                .set_consumer_count(&topic_name, consumer_count)
-                .await;
-        }
 
         let sub_options = serde_json::to_value(&subscription_options)?;
         self.resources
@@ -996,14 +969,9 @@ impl ConsumerRegistry {
 /// How often the consumer expiry service looks for consumers that are gone.
 const CONSUMER_EXPIRY_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
-/// Keep the consumer registry, the topic gauge and the load report in step after
-/// consumers were removed from a topic.
-async fn forget_consumers(
-    registry: &ConsumerRegistry,
-    metrics_collector: &MetricsCollector,
-    topic: &Topic,
-    removed: &[u64],
-) {
+/// Keep the consumer registry and the topic gauge in step after consumers were removed
+/// from a topic.
+fn forget_consumers(registry: &ConsumerRegistry, topic: &Topic, removed: &[u64]) {
     if removed.is_empty() {
         return;
     }
@@ -1012,10 +980,6 @@ async fn forget_consumers(
     }
     gauge!(TOPIC_ACTIVE_CONSUMERS.name, "topic" => topic.topic_name.clone())
         .decrement(removed.len() as f64);
-    let count = topic.get_consumer_count().await;
-    metrics_collector
-        .set_consumer_count(&topic.topic_name, count)
-        .await;
     info!(
         topic = %topic.topic_name,
         removed = removed.len(),

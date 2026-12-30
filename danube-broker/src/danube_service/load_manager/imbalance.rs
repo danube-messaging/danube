@@ -85,7 +85,7 @@ pub(super) fn select_move(
                 .topics
                 .iter()
                 .filter(|t| movable(&t.topic_name))
-                .map(|t| (t, t.estimated_load_score()))
+                .map(|t| (t, t.traffic.cost()))
                 .min_by(|(_, a), (_, b)| a.total_cmp(b))?;
             Some(RebalancingMove::new(
                 topic.topic_name.clone(),
