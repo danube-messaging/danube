@@ -131,10 +131,7 @@ pub(super) async fn apply_desired_state(
         applied.push(PlannedAction {
             kind: "update_config".to_string(),
             resource: "cluster/load_manager".to_string(),
-            details: format!(
-                "strategy={:?} rebalancing_enabled={}",
-                lm.assignment_strategy, lm.rebalancing.enabled
-            ),
+            details: lm.summary(),
         });
     }
 

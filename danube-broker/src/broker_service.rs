@@ -1,6 +1,6 @@
 use crate::broker_metrics::CLIENT_REDIRECTS_TOTAL;
 use crate::cli::up::BrokerMode;
-use crate::danube_service::metrics_collector::MetricsCollector;
+use crate::topic_traffic::TrafficTotals;
 use anyhow::{anyhow, Result};
 use danube_core::message::StreamMessage;
 use danube_edge::replicator::replicator::EdgeReplicator;
@@ -62,8 +62,6 @@ pub(crate) struct BrokerService {
     /// Whether producers are allowed to auto-create topics when missing.
     pub(crate) auto_create_topics: bool,
 
-    /// Internal metrics collector for LoadReport generation
-    pub(crate) metrics_collector: Arc<MetricsCollector>,
     /// Shared broker-level Replicator
     pub(crate) replicator: Arc<Replicator>,
     /// Edge replicator (only set in Edge mode).
@@ -98,7 +96,6 @@ impl BrokerService {
         let consumers = ConsumerRegistry::new();
         let topic_registry = Arc::new(TopicRegistry::new(None));
         let resources_arc = Arc::new(resources);
-        let metrics_collector = Arc::new(MetricsCollector::with_registry(topic_registry.clone()));
         let replicator = Arc::new(Replicator::new(broker_id));
 
         let topic_manager = TopicManager::new(
@@ -108,7 +105,6 @@ impl BrokerService {
             resources_arc.clone(),
             producers.clone(),
             consumers.clone(),
-            metrics_collector.clone(),
             replicator.clone(),
             default_max_unacked_messages,
         );
@@ -127,15 +123,18 @@ impl BrokerService {
             topic_cluster,
             resources: resources_arc,
             auto_create_topics,
-            metrics_collector,
             replicator,
             edge_replicator,
         }
     }
 
-    /// Get a reference to the metrics collector for dual-tracking
-    pub(crate) fn metrics_collector(&self) -> &Arc<MetricsCollector> {
-        &self.metrics_collector
+    /// What every loaded topic has carried so far.
+    pub(crate) fn topic_traffic(&self) -> Vec<(String, TrafficTotals)> {
+        self.topic_registry
+            .get_all_topic_instances()
+            .into_iter()
+            .map(|(name, topic)| (name, topic.traffic.totals()))
+            .collect()
     }
 
     /// Access the storage factory for dynamic tiering / live object store reconfiguration.

@@ -11,7 +11,9 @@ use danube_raft::Raft;
 use tokio::time::{self, Duration};
 use tracing::{debug, info, warn};
 
-use super::{load_report, storage_apply, ClusterServices, DanubeService, LoadReport};
+use super::load_manager::config::LOAD_REPORT_INTERVAL;
+use super::load_report::LoadReporter;
+use super::{storage_apply, ClusterServices, DanubeService};
 use crate::{
     broker_service::BrokerService, metadata_storage::MetadataStorage,
     resources::BASE_BROKER_LOAD_PATH, utils::join_path, watchers,
@@ -33,40 +35,29 @@ impl DanubeService {
         info!("leader election service started");
 
         // Load manager
-        let rx_event = cluster.load_manager.bootstrap(self.broker_id).await?;
-        let mut load_manager_cloned = cluster.load_manager.clone();
-        let broker_id = self.broker_id;
+        let rx_event = cluster.load_manager.bootstrap().await?;
+        let load_manager_cloned = cluster.load_manager.clone();
         let leader_election_cloned = cluster.leader_election.clone();
         tokio::spawn(async move {
             load_manager_cloned
-                .start(rx_event, broker_id, leader_election_cloned)
+                .start(rx_event, leader_election_cloned)
                 .await
         });
         info!("load manager service started");
 
-        // Automated rebalancing loop (always spawned so live LoadManager config updates via Raft activate immediately)
-        let lm_config = cluster.load_manager.current_config();
-        info!(
-            enabled = lm_config.rebalancing.enabled,
-            check_interval_seconds = lm_config.rebalancing.check_interval_seconds,
-            aggressiveness = ?lm_config.rebalancing.aggressiveness,
-            max_moves_per_hour = lm_config.rebalancing.max_moves_per_hour,
-            "starting automated rebalancing monitor"
+        // The balance metric, and automatic rebalancing while it is on
+        tokio::spawn(
+            cluster
+                .load_manager
+                .clone()
+                .watch_balance(cluster.leader_election.clone()),
         );
-        let load_manager = cluster.load_manager.clone();
-        let rebalancing_config = lm_config.rebalancing;
-        let leader_election = cluster.leader_election.clone();
-        tokio::spawn(async move {
-            let _handle = load_manager.start_rebalancing_loop(rebalancing_config, leader_election);
-        });
 
-        // Periodic load reports (dynamically tracks LoadManager's interval handle)
-        let load_report_interval = cluster.load_manager.load_report_interval_handle();
-        let broker_service = Arc::clone(&self.broker);
-        let meta_store = self.meta_store.clone();
-        tokio::spawn(async move {
-            post_broker_load_report(broker_service, meta_store, load_report_interval).await
-        });
+        // Periodic load reports
+        tokio::spawn(post_load_reports(
+            Arc::clone(&self.broker),
+            self.meta_store.clone(),
+        ));
 
         // Broker watcher (watches for topic assignment/unload events)
         let broker_service = Arc::clone(&self.broker);
@@ -77,52 +68,22 @@ impl DanubeService {
     }
 }
 
-/// Periodically publishes broker load reports to the metadata store.
-///
-/// The LoadManager uses these reports for load balancing decisions across
-/// the cluster. Published at `/cluster/load/{broker_id}`.
-async fn post_broker_load_report(
-    broker_service: Arc<BrokerService>,
-    meta_store: MetadataStorage,
-    interval_seconds: Arc<std::sync::atomic::AtomicU64>,
-) {
-    let mut first_tick = true;
+/// Publish this broker's load at `/cluster/load/{broker_id}`, every report interval.
+async fn post_load_reports(broker_service: Arc<BrokerService>, meta_store: MetadataStorage) {
+    let broker_id = broker_service.broker_id;
+    let path = join_path(&[BASE_BROKER_LOAD_PATH, &broker_id.to_string()]);
+    let mut reporter = LoadReporter::new(broker_id);
     loop {
-        if !first_tick {
-            let mut elapsed = 0u64;
-            while elapsed
-                < interval_seconds
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    .max(1)
-            {
-                time::sleep(Duration::from_secs(1)).await;
-                elapsed += 1;
-            }
+        let report = reporter.report(|| broker_service.topic_traffic()).await;
+        debug!(broker_id, ?report, "posting the load report");
+        let posted = match serde_json::to_value(&report) {
+            Ok(value) => meta_store.put(&path, value, MetaOptions::None).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = posted {
+            warn!(broker_id, error = %e, "unable to post the load report");
         }
-        first_tick = false;
-        let topics = broker_service.get_topics();
-        let broker_id = broker_service.broker_id;
-        let load_report: LoadReport = load_report::generate_load_report(
-            broker_id,
-            topics,
-            broker_service.metrics_collector(),
-        )
-        .await;
-        if let Ok(value) = serde_json::to_value(&load_report) {
-            let path = join_path(&[BASE_BROKER_LOAD_PATH, &broker_id.to_string()]);
-            match meta_store.put(&path, value, MetaOptions::None).await {
-                Ok(_) => debug!(
-                    broker_id = %broker_id,
-                    "broker posted a new load report: {:?}",
-                    &load_report
-                ),
-                Err(err) => debug!(
-                    broker_id = %broker_id,
-                    error = %err,
-                    "unable to post load report"
-                ),
-            }
-        }
+        time::sleep(LOAD_REPORT_INTERVAL).await;
     }
 }
 

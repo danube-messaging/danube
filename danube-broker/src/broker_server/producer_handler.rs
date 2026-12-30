@@ -2,6 +2,8 @@ use crate::utils::get_random_id;
 use crate::{
     broker_metrics::{BROKER_RPC_TOTAL, PRODUCER_SEND_LATENCY_MS, PRODUCER_SEND_TOTAL},
     broker_server::DanubeServerImpl,
+    broker_service::BrokerService,
+    topic::NotServedHere,
 };
 use danube_core::proto::{
     producer_service_server::ProducerService, DispatchStrategy as ProtoDispatchStrategy,
@@ -11,7 +13,7 @@ use danube_core::proto::{
 use crate::security::authn::get_security_context;
 use crate::security::authz::{enforce_authorization, Permission, Resource};
 use danube_core::dispatch_strategy::ConfigDispatchStrategy;
-use danube_core::message::StreamMessage;
+use danube_core::message::{MessageID, StreamMessage};
 use metrics::{counter, histogram};
 use std::time::Instant;
 use tonic::{Request, Response, Status};
@@ -168,10 +170,7 @@ impl ProducerService for DanubeServerImpl {
                 return Err(status);
             }
             None => {
-                let status = Status::not_found(format!(
-                    "The producer with id {} does not exist",
-                    stream_message.msg_id.producer_id
-                ));
+                let status = unknown_producer(service, &stream_message.msg_id).await;
                 counter!(BROKER_RPC_TOTAL.name, "service"=>"producer", "method"=>"send_message", "result"=>"error").increment(1);
                 return Err(status);
             }
@@ -206,6 +205,8 @@ impl ProducerService for DanubeServerImpl {
                     .is_some()
                 {
                     (Status::invalid_argument(err.to_string()), "InvalidArgument")
+                } else if err.downcast_ref::<NotServedHere>().is_some() {
+                    (Status::unavailable(err.to_string()), "Unavailable")
                 } else {
                     (
                         Status::permission_denied(format!("Unable to publish the message: {}", err)),
@@ -239,4 +240,17 @@ impl ProducerService for DanubeServerImpl {
         .increment(1);
         Ok(tonic::Response::new(response))
     }
+}
+
+/// This broker does not know the producer. When the topic still exists, it moved to
+/// another broker: `Unavailable` makes clients look up the owner and connect again.
+async fn unknown_producer(service: &BrokerService, msg_id: &MessageID) -> Status {
+    let topic = &msg_id.topic_name;
+    if service.topic_cluster.exists_topic_in_namespace(topic).await {
+        return Status::unavailable(NotServedHere(topic.clone()).to_string());
+    }
+    Status::not_found(format!(
+        "The producer with id {} does not exist",
+        msg_id.producer_id
+    ))
 }

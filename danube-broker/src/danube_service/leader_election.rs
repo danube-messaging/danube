@@ -53,23 +53,16 @@ impl LeaderElection {
         }
     }
 
-    /// Create a standalone instance for unit tests (always NoLeader).
-    #[cfg(test)]
-    pub fn new_standalone(broker_id: u64) -> Self {
-        Self {
-            broker_id,
-            handle: None,
-            store: None,
-            path: String::new(),
-            state: Arc::new(Mutex::new(LeaderElectionState::NoLeader)),
-        }
-    }
-
     pub async fn start(&mut self, mut leader_check_interval: Interval) {
         loop {
             self.check_leader().await;
             leader_check_interval.tick().await;
         }
+    }
+
+    /// What Raft says now. `get_state` is up to 10 seconds old.
+    pub fn is_leader(&self) -> bool {
+        self.handle.as_ref().map_or(false, |h| h.is_leader())
     }
 
     pub async fn get_state(&self) -> LeaderElectionState {

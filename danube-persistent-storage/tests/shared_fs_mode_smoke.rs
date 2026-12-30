@@ -297,3 +297,53 @@ async fn shared_fs_recovers_from_catalog_when_checkpoint_points_to_missing_local
         .expect("append after catalog recovery");
     assert_eq!(assigned, 3);
 }
+
+/// A topic can leave a broker that has not opened it since its restart, or whose last seal
+/// failed: `ensure_sealed` exports what exists only there. Repeating it changes nothing.
+#[tokio::test]
+async fn ensure_sealed_exports_messages_of_a_topic_that_is_not_open() {
+    let wal_dir = tempfile::tempdir().expect("wal dir");
+    let durable_root = tempfile::tempdir().expect("durable root");
+    let memory_store = Arc::new(MemoryStore::new().await.expect("memory store"));
+    let topic = "/default/ensure-sealed";
+    let new_factory = |wal_dir: &std::path::Path| {
+        let wal = WalConfig {
+            dir: Some(wal_dir.to_path_buf()),
+            ..Default::default()
+        };
+        let root = durable_root.path().to_string_lossy().to_string();
+        let config = StorageFactoryConfig::shared_fs(wal, "/danube", root, None);
+        StorageFactory::new(config, memory_store.clone())
+    };
+
+    let before_restart = new_factory(wal_dir.path());
+    let storage = before_restart.for_topic(topic).await.expect("open");
+    for offset in 0..3 {
+        let message = make_message(topic, offset);
+        storage
+            .append_message(topic, message)
+            .await
+            .expect("append");
+    }
+    before_restart.close_topic(topic).await.expect("close");
+
+    let restarted = new_factory(wal_dir.path());
+    for _ in 0..2 {
+        restarted.ensure_sealed(topic, 11).await.expect("seal");
+    }
+
+    let new_wal = tempfile::tempdir().expect("wal dir");
+    let new_owner = new_factory(new_wal.path());
+    let storage = new_owner.for_topic(topic).await.expect("open");
+    let message = make_message(topic, 3);
+    assert_eq!(storage.append_message(topic, message).await.unwrap(), 3);
+    let mut messages = storage
+        .create_reader(topic, StartPosition::Offset(0))
+        .await
+        .expect("reader");
+    for offset in 0..4 {
+        let message = timeout(Duration::from_secs(5), messages.next()).await;
+        let message = message.expect("in time").expect("open").expect("message");
+        assert_eq!(message.msg_id.topic_offset, offset);
+    }
+}

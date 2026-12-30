@@ -272,14 +272,18 @@ pub(crate) fn apply_stored_load_manager_config(
     let cfg: load_manager::config::LoadManagerConfig = match serde_json::from_value(val.clone()) {
         Ok(c) => c,
         Err(err) => {
-            warn!(error = %err, "failed to parse /cluster/config/load_manager");
+            warn!(
+                error = %err,
+                "the stored load manager settings are not usable, set them again with \
+                 `danube cluster load-manager`"
+            );
             return;
         }
     };
     load_manager.update_config(cfg.clone());
     info!(
-        strategy = ?cfg.assignment_strategy,
-        rebalance_enabled = cfg.rebalancing.enabled,
+        mode = cfg.mode.name(),
+        pace = cfg.pace.name(),
         "reconciled cluster load_manager configuration"
     );
 }

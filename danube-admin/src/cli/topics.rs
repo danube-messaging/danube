@@ -3,9 +3,9 @@ use clap::{Args, Subcommand};
 use danube_core::admin_proto::{
     BranchTopicRequest, BrokerRequest, DescribeTopicRequest,
     DispatchStrategy as AdminDispatchStrategy, GetSubscriptionFailurePolicyRequest,
-    InferTopicSchemaRequest, NamespaceRequest, NewTopicRequest, PartitionedTopicRequest,
-    PeekMessagesRequest, ReplayDlqRequest, ReplayDlqResponse, SeekSubscriptionRequest,
-    SetSubscriptionFailurePolicyRequest,
+    InferTopicSchemaRequest, MoveTopicRequest, NamespaceRequest, NewTopicRequest,
+    PartitionedTopicRequest, PeekMessagesRequest, ReplayDlqRequest, ReplayDlqResponse,
+    SeekSubscriptionRequest, SetSubscriptionFailurePolicyRequest,
     SubscriptionBackoffStrategy as AdminSubscriptionBackoffStrategy,
     SubscriptionFailurePolicy as AdminSubscriptionFailurePolicy,
     SubscriptionPoisonPolicy as AdminSubscriptionPoisonPolicy, SubscriptionRequest, TopicRequest,
@@ -204,6 +204,30 @@ enum TopicsCommands {
         )]
         force: bool,
         #[arg(long, help = "Only report what would happen")]
+        dry_run: bool,
+    },
+    #[command(
+        about = "Move a topic to a chosen broker",
+        after_help = "Examples:\n  danube topic move /default/mytopic --to 1234567890\n  danube topic move /default/orders-part-0 --to 1234567890 --dry-run\n\nFind the broker ids with `danube broker list`. The partitions of a topic move one by one.\nWith mode auto the cluster may move the topic again later: pin it with\n`danube cluster load-manager --pin /default/mytopic`.\n\nWith local cluster storage a reliable topic's stored messages stay on its broker when it moves: the command refuses unless you pass --force.",
+        arg_required_else_help = true
+    )]
+    Move {
+        #[arg(help = "Topic name. Accepts '/ns/topic' or 'topic' with --namespace")]
+        topic: String,
+        #[arg(long, help = "Namespace (if topic provided without namespace)")]
+        namespace: Option<String>,
+        #[arg(
+            long,
+            value_name = "BROKER_ID",
+            help = "The broker that gets the topic"
+        )]
+        to: u64,
+        #[arg(
+            long,
+            help = "Move even if a reliable topic's stored messages stay behind (local storage)"
+        )]
+        force: bool,
+        #[arg(long, help = "Only check that the topic can move")]
         dry_run: bool,
     },
     #[command(
@@ -911,6 +935,24 @@ pub async fn handle(cmd: Topics) -> Result<()> {
             } else {
                 println!("Topic Unloaded: {:?}", response.success);
             }
+        }
+
+        TopicsCommands::Move {
+            topic,
+            namespace,
+            to,
+            force,
+            dry_run,
+        } => {
+            let request = MoveTopicRequest {
+                name: normalize_topic(&topic, namespace.as_deref())?,
+                to_broker: to,
+                force,
+                dry_run,
+            };
+            let response = client.move_topic(request).await?;
+            print_warnings(&response.warnings);
+            println!("{}", response.message);
         }
 
         // Configure schema for a topic

@@ -13,8 +13,9 @@ Format: **Status, Context, Decision, Why, Trade-offs, Rejected alternatives, Rev
 - [0007](0007-stream-intents.md) Stream intents expand at creation
 - [0008](0008-dual-dispatch.md) Non-reliable and reliable dispatch
 - [0009](0009-security-architecture.md) Security architecture (known gaps listed)
-- [0010](0010-load-manager-and-voter-cap.md) Load manager and Raft voter cap
+- [0010](0010-load-manager-and-voter-cap.md) Raft voter cap
 - [0011](0011-embedded-schema-registry.md) Embedded schema registry
 - [0012](0012-edge-gateway.md) Edge gateway consolidates MQTT, runs only in edge mode
 - [0013](0013-lakehouse-isolation.md) Lakehouse export isolation
 - [0014](0014-single-binary-cli-and-mcp.md) Single binary, one CLI tree, guarded MCP
+- [0015](0015-load-manager.md) Load manager with four settings and one planner

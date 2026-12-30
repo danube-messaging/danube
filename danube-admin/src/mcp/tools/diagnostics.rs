@@ -100,21 +100,10 @@ pub async fn analyze_consumer_lag(
     match client.get_cluster_balance(balance_req).await {
         Ok(balance) => {
             output.push_str("Cluster Balance:\n");
-            output.push_str(&format!(
-                "- Coefficient of Variation: {:.4}\n",
-                balance.coefficient_of_variation
-            ));
-
-            let balance_status = if balance.coefficient_of_variation > 0.4 {
-                "Severely Imbalanced"
-            } else if balance.coefficient_of_variation > 0.3 {
-                "Imbalanced"
-            } else if balance.coefficient_of_variation > 0.2 {
-                "Slightly Imbalanced"
-            } else {
-                "Well Balanced"
-            };
-            output.push_str(&format!("- Status: {}\n\n", balance_status));
+            for line in &balance.advice {
+                output.push_str(&format!("- {line}\n"));
+            }
+            output.push('\n');
         }
         Err(e) => {
             if is_standalone_unsupported(&e) {
@@ -201,27 +190,14 @@ pub async fn health_check(client: &Arc<AdminGrpcClient>) -> String {
 
         match balance_res {
             Ok(balance) => {
-                let status = if balance.coefficient_of_variation < 0.2 {
-                    "✓ Well Balanced"
-                } else if balance.coefficient_of_variation < 0.3 {
-                    "✓ Balanced"
-                } else if balance.coefficient_of_variation < 0.4 {
-                    "⚠ Imbalanced"
-                } else {
-                    "✗ Severely Imbalanced"
-                };
-
+                let status = if balance.balanced { "✓" } else { "⚠" };
                 output.push_str(&format!(
-                    "{} (CoV: {:.4})\n",
-                    status, balance.coefficient_of_variation
+                    "{status} Balance: {} (CV {:.3})\n",
+                    if balance.balanced { "even" } else { "uneven" },
+                    balance.coefficient_of_variation
                 ));
-
-                if balance.coefficient_of_variation > 0.4 {
-                    issues.push(
-                        "Cluster is severely imbalanced - rebalancing recommended".to_string(),
-                    );
-                } else if balance.coefficient_of_variation > 0.3 {
-                    issues.push("Cluster is imbalanced - consider rebalancing".to_string());
+                if !balance.balanced {
+                    issues.extend(balance.advice);
                 }
             }
             Err(e) => {
@@ -263,30 +239,12 @@ pub async fn get_recommendations(client: &Arc<AdminGrpcClient>) -> String {
         .get_cluster_balance(danube_core::admin_proto::ClusterBalanceRequest {})
         .await
     {
-        if balance.coefficient_of_variation > 0.3 {
+        if !balance.balanced {
             recommendations.push((
                 "High Priority".to_string(),
                 "Cluster Load Imbalance".to_string(),
-                format!(
-                    "Coefficient of variation is {:.2}. Run 'trigger_rebalance' with dry_run=true to preview rebalancing.",
-                    balance.coefficient_of_variation
-                )
+                balance.advice.join(" "),
             ));
-        }
-
-        // Check for overloaded brokers
-        for broker in &balance.brokers {
-            if broker.is_overloaded {
-                recommendations.push((
-                    "High Priority".to_string(),
-                    format!("Broker {} Overloaded", broker.broker_id),
-                    format!(
-                        "Broker has load of {:.2} with {} topics. Consider unloading some topics or adding more brokers.",
-                        broker.load,
-                        broker.topic_count
-                    )
-                ));
-            }
         }
     }
 

@@ -8,7 +8,7 @@ use crate::{
     dispatcher::DispatchStrategy,
     message::{AckMessage, NackMessage},
     subscription::SubscriptionOptions,
-    topic::Topic,
+    topic::{NotServedHere, Topic},
 };
 use danube_core::proto::DispatchStrategy as ProtoDispatchStrategy;
 
@@ -50,10 +50,7 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.publish_message_async(message).await
         } else {
-            Err(anyhow::anyhow!(
-                "Topic {} not found in registry",
-                topic_name
-            ))
+            Err(NotServedHere(topic_name).into())
         }
     }
 
@@ -79,10 +76,7 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.ack_message(ack_msg).await
         } else {
-            Err(anyhow::anyhow!(
-                "Topic {} not found in registry",
-                topic_name
-            ))
+            Err(NotServedHere(topic_name).into())
         }
     }
 
@@ -91,10 +85,7 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(&topic_name) {
             topic.nack_message(nack_msg).await
         } else {
-            Err(anyhow::anyhow!(
-                "Topic {} not found in registry",
-                topic_name
-            ))
+            Err(NotServedHere(topic_name).into())
         }
     }
 
@@ -110,10 +101,7 @@ impl TopicRegistry {
                 .extend_visibility(subscription_name, offset, extension_ms)
                 .await
         } else {
-            Err(anyhow::anyhow!(
-                "Topic {} not found in registry",
-                topic_name
-            ))
+            Err(NotServedHere(topic_name.to_string()).into())
         }
     }
 
@@ -130,10 +118,7 @@ impl TopicRegistry {
                 .report_progress(subscription_name, offset, checkpoint, extension_ms)
                 .await
         } else {
-            Err(anyhow::anyhow!(
-                "Topic {} not found in registry",
-                topic_name
-            ))
+            Err(NotServedHere(topic_name.to_string()).into())
         }
     }
 
@@ -145,10 +130,7 @@ impl TopicRegistry {
         if let Some(topic) = self.get_topic(topic_name) {
             topic.cancel_task_tree(root_msg_id).await
         } else {
-            Err(anyhow::anyhow!(
-                "Topic {} not found in registry",
-                topic_name
-            ))
+            Err(NotServedHere(topic_name.to_string()).into())
         }
     }
 

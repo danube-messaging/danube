@@ -56,13 +56,8 @@ Use `list_brokers` and check:
 **ALERT if any broker is missing or in an unexpected state.**
 
 ## Step 3: Load Distribution
-Use `get_cluster_balance` to assess topic distribution:
-- **CV < 20%**: well balanced — no action needed
-- **CV 20-30%**: acceptable — monitor
-- **CV 30-40%**: imbalanced — consider `prepare_cluster_rebalance` prompt
-- **CV > 40%**: severely imbalanced — rebalance recommended
-
-Check per-broker load for overloaded/underloaded outliers.
+Use `get_cluster_balance`. The first lines say whether the cluster is balanced and what to do.
+If a rebalance helps, use the `prepare_cluster_rebalance` prompt.
 
 ## Step 4: Cluster-Wide Metrics
 Use `get_cluster_metrics` for the overall picture:
@@ -95,7 +90,7 @@ Provide a structured summary:
 - **Overall health**: HEALTHY / WARNING / CRITICAL
 - **Raft consensus**: leader ID, term, voter count, quorum tolerance
 - **Broker status**: active/total, any issues
-- **Load balance**: CV percentage and interpretation
+- **Load balance**: balanced or not, and the advice
 - **Security**: roles and bindings configured (yes/no)
 - **Top 3 action items** (if any issues found)"#
         .to_string()

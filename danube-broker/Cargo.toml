@@ -52,9 +52,6 @@ sysinfo = "0.38"
 
 # Schema registry (types, validation, compatibility) provided by danube-schema
 
-[target.'cfg(target_os = "linux")'.dependencies]
-procfs = "0.18"
-
 [build-dependencies]
 
 [lints]

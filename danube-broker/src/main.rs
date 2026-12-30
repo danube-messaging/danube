@@ -28,6 +28,7 @@ mod topic_cluster;
 mod topic_control;
 mod topic_registry;
 mod topic_schema_binding;
+mod topic_traffic;
 mod utils;
 mod watchers;
 
@@ -711,26 +712,11 @@ async fn run_node(args: UpOptions) -> Result<()> {
             );
 
             // Load Manager, monitor and distribute load across brokers.
-            let (assignment_strategy, rebalancing_config) =
-                if let Some(ref lm_config) = service_config.load_manager {
-                    (
-                        lm_config.assignment_strategy.clone(),
-                        Some(lm_config.rebalancing.clone()),
-                    )
-                } else {
-                    (Default::default(), None)
-                };
-
-            let load_manager = LoadManager::with_config(
+            let load_manager = LoadManager::new(
                 broker_id,
                 metadata_store.clone(),
-                assignment_strategy,
-                rebalancing_config,
+                service_config.load_manager.clone().unwrap_or_default(),
             );
-            if let Some(ref lm_config) = service_config.load_manager {
-                load_manager
-                    .set_load_report_interval_seconds(lm_config.load_report_interval_seconds);
-            }
 
             Some(ClusterServices {
                 leader_election: leader_election_service,
@@ -739,7 +725,6 @@ async fn run_node(args: UpOptions) -> Result<()> {
                 leadership: leadership_handle,
                 raft_addr: advertised_raft_addr_str,
                 join_cluster,
-                was_restart,
             })
         }
         BrokerMode::Standalone => None,

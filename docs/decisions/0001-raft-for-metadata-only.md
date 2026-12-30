@@ -24,7 +24,7 @@ Message payloads go to a **per-topic WAL owned by one broker** (`danube-persiste
 
 - message payloads, or any write per message
 - per-message acks or offsets (cursors are flushed on a debounce, about 5s)
-- high-frequency telemetry (load reports are periodic and small, about every 30s)
+- high-frequency telemetry (load reports are periodic and small, about every 10s)
 - anything whose size grows with traffic instead of with cluster/topic count
 
 Rule of thumb: Raft write rate should scale with **admin actions and topic count**, never with **message rate**.

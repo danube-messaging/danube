@@ -61,16 +61,7 @@ jobs:
           done
 
           echo "Configuring LoadManager via admin CLI..."
-          ./target/release/danube cluster load-manager \
-            --assignment-strategy fair \
-            --load-report-interval-seconds 5 \
-            --rebalance true \
-            --profile aggressive \
-            --check-interval-seconds 5 \
-            --max-moves-per-hour 30 \
-            --cooldown-seconds 2 \
-            --min-brokers 2 \
-            --min-topic-age-seconds 30
+          ./target/release/danube cluster load-manager --mode auto --pace fast
 
       - name: Start Brokers 2 and 3 with --join
         env:
@@ -149,13 +140,10 @@ jobs:
             done
           done
 
-          # Activate both brokers so they can receive topics
-          ./target/release/danube broker activate --broker-id $BROKER_2_NODE_ID --reason "rebalance-test"
-          ./target/release/danube broker activate --broker-id $BROKER_3_NODE_ID --reason "rebalance-test"
-          echo "✓ Brokers 2 and 3 added, promoted, and activated"
+          echo "✓ Brokers 2 and 3 added and promoted"
 
-          # Give cluster time to sync load reports
-          sleep 10
+          # Give the brokers time to send their first load reports
+          sleep 15
 
       - name: "Phase 1: Cluster Setup & Validate Balanced State"
         env:
@@ -383,7 +371,7 @@ jobs:
           echo "Expected: CV > 0.20 (imbalanced, triggering automatic rebalancing)"
 
           # Poll for automatic rebalancing to redistribute topics and LoadReports to update
-          # (check_interval: 5s for rebalancing, but LoadReports publish on their own schedule)
+          # (brokers report every 10 seconds, the leader checks every 5)
           echo ""
           echo "Waiting for automatic rebalancing and LoadReport updates..."
           TIMEOUT=60
@@ -445,9 +433,12 @@ jobs:
           BROKER="--endpoint http://127.0.0.1:6650"
           BROKER_3=$(cat broker-3-id.txt)
 
-          # Rebalance asks for --force only when it plans a move. Drain broker 3 (it holds
-          # only non-reliable topics so far), create the reliable topics on the others,
-          # then activate it: broker 3 is empty, so the cluster is imbalanced.
+          # Automatic rebalancing would do the work before the manual run.
+          ./target/release/danube cluster load-manager --mode advise
+
+          # Rebalance names the reliable topics it leaves out only when the cluster is not
+          # balanced. Drain broker 3 (it holds only non-reliable topics so far), create the
+          # reliable topics on the others, then activate it: broker 3 is empty.
           ./target/release/danube broker unload --broker-id $BROKER_3
           DRAINED=""
           for attempt in $(seq 1 30); do
@@ -481,16 +472,30 @@ jobs:
           done
           ./target/release/danube broker balance
           [ -n "$PLANNED" ] || { echo "✗ no rebalancing move planned after activating broker 3"; exit 1; }
-          if ./target/release/danube broker rebalance > rebalance-local.out 2>&1; then
-            cat rebalance-local.out
-            echo "✗ rebalance with reliable topics on local storage must ask for --force"
-            exit 1
-          fi
-          grep -q -- "--force" rebalance-local.out || { cat rebalance-local.out; exit 1; }
-          echo "✓ rebalance refused without --force"
-          ./target/release/danube broker rebalance --dry-run 2>&1 | grep -q "warning" \
+          owners() {
+            for i in 1 2 3; do
+              ./target/release/danube topic describe /default/reliable-$i | grep -oE 'Broker ID: *[0-9]+'
+            done
+          }
+          OWNERS_BEFORE=$(owners)
+          ./target/release/danube broker rebalance --dry-run 2>&1 | grep -q "warning.*--force" \
             || { echo "✗ rebalance --dry-run should list the reliable topics"; exit 1; }
           echo "✓ rebalance --dry-run lists the reliable topics"
+          ./target/release/danube broker rebalance
+          DONE=""
+          for attempt in $(seq 1 30); do
+            if [ "$(./target/release/danube broker rebalance status --output json | jq -r .running)" = "false" ]; then
+              DONE=1; break
+            fi
+            sleep 1
+          done
+          ./target/release/danube broker rebalance status
+          [ -n "$DONE" ] || { echo "✗ the rebalance did not finish"; exit 1; }
+          if [ "$(owners)" != "$OWNERS_BEFORE" ]; then
+            echo "✗ reliable topics on local storage moved without --force"
+            exit 1
+          fi
+          echo "✓ reliable topics stay without --force"
           if ./target/release/danube topic unload /default/reliable-1 > unload-local.out 2>&1; then
             cat unload-local.out
             echo "✗ topic unload of a reliable topic on local storage must ask for --force"
@@ -532,6 +537,23 @@ jobs:
             fi
             echo "✓ reliable-$i kept 5/5 stored messages"
           done
+
+          echo ""
+          echo "=== topic move ==="
+          OWNER=$(./target/release/danube topic describe /default/reliable-1 | grep -oE 'Broker ID: *[0-9]+' | grep -oE '[0-9]+$')
+          TARGET=$(./target/release/danube broker list --output json | jq -r '.[].broker_id' | grep -v "^$OWNER$" | head -1)
+          ./target/release/danube topic move /default/reliable-1 --to "$TARGET" --dry-run
+          ./target/release/danube topic move /default/reliable-1 --to "$TARGET"
+          sleep 3
+          ./target/release/danube topic describe /default/reliable-1 | grep "$TARGET" \
+            || { echo "✗ topic move did not reach broker $TARGET"; exit 1; }
+          if ./target/release/danube topic move /default/reliable-1 --to 1; then
+            echo "✗ topic move must refuse an unknown broker"; exit 1
+          fi
+          timeout 30 ./target/release/danube consume /default/reliable-1 -s after-move --initial-position earliest -l 5 $BROKER > consume-move.out 2>&1 || true
+          [ "$(grep -c stored consume-move.out || true)" -eq 5 ] \
+            || { cat consume-move.out; echo "✗ stored messages lost by topic move"; exit 1; }
+          echo "✓ topic move reached the chosen broker with its messages"
 
           if grep -h "Topic deleted from broker" broker-*.log | grep -q "reliable-"; then
             grep -h "Topic deleted from broker" broker-*.log

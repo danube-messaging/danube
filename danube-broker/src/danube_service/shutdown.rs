@@ -97,7 +97,7 @@ pub(super) fn spawn_shutdown_edge(
 
 /// Cluster mode: on SIGTERM / SIGINT, decide whether topics can move.
 ///
-/// - **Another broker is registered and active**: drain (mark `"draining"`, hand topics
+/// - **Another broker is registered and active**: drain (mark it stopping, hand topics
 ///   over with the unload process), WITHOUT removing the node from Raft membership.
 /// - **No other active broker** (single-node cluster, or the last broker standing):
 ///   nobody could take the topics, so keep them. Save progress, close storage, exit.
@@ -135,10 +135,10 @@ pub(super) fn spawn_graceful_sigterm_drain(
             );
             if let Err(err) = resources
                 .cluster
-                .set_broker_state(&broker_key, "draining", Some("sigterm_drain"))
+                .mark_broker_stopping(&broker_key)
                 .await
             {
-                warn!(broker_id, error = %err, "failed to mark broker draining on SIGTERM");
+                warn!(broker_id, error = %err, "failed to mark broker stopping on SIGTERM");
             }
             let shared = broker.storage_factory().has_shared_storage();
             let topics = resources.cluster.get_topics_for_broker(&broker_key).await;
@@ -164,14 +164,14 @@ pub(super) fn spawn_graceful_sigterm_drain(
                     warn!(broker_id, topic = %topic, error = %err, "failed to schedule topic deletion on SIGTERM");
                 }
             }
-            // Wait for the broker watcher to unload the topics (seal, hand over).
-            while !broker.get_topics().is_empty() {
+            // Wait for the broker watcher to unload the topics (seal, hand over). A topic
+            // leaves memory just before its marker says so: wait for the markers too, or
+            // the last topic would have no owner until this broker is back.
+            while !broker.get_topics().is_empty()
+                || resources.cluster.is_handing_over(&broker_key).await
+            {
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
-            let _ = resources
-                .cluster
-                .set_broker_state(&broker_key, "drained", Some("sigterm_drain"))
-                .await;
             info!(broker_id, "graceful drain complete");
         })
         .await

@@ -12,7 +12,6 @@ mod lakehouse_runtime;
 mod leader_election;
 pub(crate) mod load_manager;
 pub(crate) mod load_report;
-pub(crate) mod metrics_collector;
 mod node_setup;
 mod orchestration;
 mod reconcile;
@@ -28,7 +27,6 @@ pub(crate) use cluster_config::{
 };
 pub(crate) use leader_election::LeaderElection;
 pub(crate) use load_manager::LoadManager;
-pub(crate) use load_report::LoadReport;
 
 use anyhow::Result;
 use danube_core::metadata::MetadataStore;
@@ -42,6 +40,7 @@ use lakehouse_runtime::{
     shutdown_lakehouse_runtime, shutdown_lakehouse_supervisor, start_lakehouse_runtime_if_enabled,
     start_lakehouse_supervisor,
 };
+use load_manager::config::REGISTRATION_TTL_SECONDS;
 use orchestration::{spawn_dead_node_reaper, spawn_object_store_credential_refresher};
 use shutdown::{spawn_graceful_sigterm_drain, spawn_shutdown_edge, spawn_shutdown_keep_topics};
 
@@ -70,10 +69,8 @@ pub(crate) struct ClusterServices {
     pub leadership: LeadershipHandle,
     pub raft_addr: String,
     /// When true, the broker was started with --join and should wait
-    /// for cluster membership before registering. Joins as Drained.
+    /// for cluster membership before registering.
     pub join_cluster: bool,
-    /// True if bootstrap_cluster found persisted Raft state (restart, not first boot).
-    pub was_restart: bool,
 }
 
 // =============================================================================
@@ -262,8 +259,8 @@ impl DanubeService {
     ///
     /// 1. Wait for Raft membership (--join only)
     /// 2. Create cluster record
-    /// 3. Register broker
-    /// 4. Determine initial state (active/drained)
+    /// 3. Record that the broker has started (keeps an operator's drain)
+    /// 4. Register broker
     /// 5. Reconcile pre-existing topic assignments
     /// 6. Initialize namespaces + system topic
     /// 7. Load authorization cache
@@ -277,12 +274,10 @@ impl DanubeService {
         admin_impl: DanubeAdminImpl,
     ) -> Result<()> {
         // 1. Wait for Raft membership (--join or scale-up JoinExisting)
-        let auto_joined = if cluster.join_cluster {
+        if cluster.join_cluster {
             self.wait_for_cluster_membership(&cluster.raft, &cluster.raft_addr)
-                .await
-        } else {
-            false
-        };
+                .await;
+        }
 
         // 2. Create cluster record
         let _ = self
@@ -291,11 +286,12 @@ impl DanubeService {
             .create_cluster(&self.service_config.cluster_name)
             .await;
 
-        // 3. Register broker
-        self.register_broker(32).await?; // TTL = 32s for cluster
+        // 3. Record the broker state, then register: from then on it can get topics
+        self.mark_started().await?;
 
-        // 4. Determine and set initial broker state
-        self.determine_initial_state(&cluster, auto_joined).await;
+        // 4. Register broker
+        self.register_broker(REGISTRATION_TTL_SECONDS as i64)
+            .await?;
 
         // 4b. Reconcile cluster-wide runtime config stored in Raft (storage, WAL, load
         //     manager) before loading topics. Open the watch *before* the read, so a
@@ -408,7 +404,7 @@ impl DanubeService {
         if let Err(e) = self
             .resources
             .cluster
-            .set_broker_state(&self.broker_id.to_string(), "active", Some("standalone"))
+            .mark_broker_started(&self.broker_id.to_string(), false)
             .await
         {
             warn!(error = %e, "failed to set standalone broker state");
@@ -494,7 +490,7 @@ impl DanubeService {
         if let Err(e) = self
             .resources
             .cluster
-            .set_broker_state(&self.broker_id.to_string(), "active", Some("edge"))
+            .mark_broker_started(&self.broker_id.to_string(), false)
             .await
         {
             warn!(error = %e, "failed to set edge broker state");

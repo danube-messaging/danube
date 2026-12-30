@@ -81,53 +81,58 @@ pub async fn trigger_rebalance(client: &Arc<AdminGrpcClient>, params: RebalanceP
 
     match client.trigger_rebalance(req).await {
         Ok(response) => {
-            if !response.success {
-                return format!("Rebalancing failed: {}", response.error_message);
+            let mut output = format!("{}\n", response.message);
+            for warning in &response.warnings {
+                output.push_str(&format!("Warning: {warning}\n"));
             }
-
-            let mut output = String::new();
-            for w in &response.warnings {
-                output.push_str(&format!("Warning: {}\n", w));
+            if response.proposed_moves.is_empty() {
+                return output;
             }
-
-            if params.dry_run {
-                output.push_str("DRY RUN - No changes were made\n\n");
-            } else if response.proposed_moves.len() > 1 {
-                output.push_str("Rebalancing started in background!\n");
-                output.push_str(
-                    "First move initiated, remaining moves will execute automatically.\n\n",
-                );
-            } else if response.moves_executed > 0 {
-                output.push_str("Rebalancing completed!\n\n");
-            } else {
-                output.push_str("Cluster is already balanced.\n\n");
-            }
-
             output.push_str(&format!(
-                "Moves initiated: {}\n\
-                 Total proposed: {}\n\n",
-                response.moves_executed,
+                "Load variation (CV): {:.3} now, {:.3} after\n\nTopics to move ({}):\n",
+                response.variation_before,
+                response.variation_after,
                 response.proposed_moves.len()
             ));
-
-            if !response.proposed_moves.is_empty() {
-                output.push_str("Topic movements:\n");
-                for (i, mv) in response.proposed_moves.iter().enumerate() {
-                    output.push_str(&format!(
-                        "  {}. {} (broker {} -> broker {})\n     Reason: {}\n     Est. load: {:.2}\n",
-                        i + 1,
-                        mv.topic_name,
-                        mv.from_broker,
-                        mv.to_broker,
-                        mv.reason,
-                        mv.estimated_load
-                    ));
-                }
+            for mv in &response.proposed_moves {
+                output.push_str(&format!(
+                    "  {} (broker {} -> broker {}), load {:.2}\n",
+                    mv.topic_name, mv.from_broker, mv.to_broker, mv.estimated_load
+                ));
             }
-
+            if response.started {
+                output
+                    .push_str("\nIt runs in the background. Use rebalance_status to follow it.\n");
+            }
             output
         }
         Err(e) => format!("Error triggering rebalance: {}", e),
+    }
+}
+
+pub async fn rebalance_status(client: &Arc<AdminGrpcClient>) -> String {
+    match client.rebalance_status().await {
+        Ok(status) if status.trigger.is_empty() => status.message,
+        Ok(status) => format!(
+            "Rebalance ({}): {}\nMoved: {} of {}\nIn progress: {}\nSkipped: {}\n",
+            status.trigger,
+            status.message,
+            status.moved,
+            status.planned,
+            status.in_progress,
+            status.skipped
+        ),
+        Err(e) => format!("Error getting the rebalance status: {}", e),
+    }
+}
+
+pub async fn cancel_rebalance(client: &Arc<AdminGrpcClient>) -> String {
+    match client.cancel_rebalance().await {
+        Ok(response) if response.cancelled => {
+            "Cancelled. Moves that have started still finish.".to_string()
+        }
+        Ok(_) => "No rebalance is running.".to_string(),
+        Err(e) => format!("Error cancelling the rebalance: {}", e),
     }
 }
 
@@ -136,63 +141,49 @@ pub async fn get_cluster_balance(client: &Arc<AdminGrpcClient>) -> String {
 
     match client.get_cluster_balance(req).await {
         Ok(response) => {
-            let mut output = String::new();
-            output.push_str("Cluster Balance Metrics:\n\n");
+            let mut output = format!("{}\n\n", response.advice.join("\n"));
             output.push_str(&format!(
-                "Status: {}\n\
-                 Coefficient of Variation: {:.4}\n\
-                 Assignment Strategy: {}\n\
-                 Mean Load: {:.2}\n\
-                 Max Load: {:.2}\n\
-                 Min Load: {:.2}\n\
-                 Std Deviation: {:.2}\n\
-                 Active Brokers: {}\n\n",
-                if response.coefficient_of_variation < 0.2 {
-                    "✓ Well Balanced"
-                } else if response.coefficient_of_variation < 0.3 {
-                    "✓ Balanced"
-                } else if response.coefficient_of_variation < 0.4 {
-                    "⚠ Imbalanced"
-                } else {
-                    "✗ Severely Imbalanced"
-                },
+                "Load variation (CV): {:.3}\nMode: {}\nPace: {}\nMean load: {:.2} (1.0 is about 1 MB/s)\n\nBrokers:\n",
                 response.coefficient_of_variation,
-                response.assignment_strategy,
-                response.mean_load,
-                response.max_load,
-                response.min_load,
-                response.std_deviation,
-                response.broker_count
+                response.mode,
+                response.pace,
+                response.mean_load
             ));
-
-            if !response.brokers.is_empty() {
-                output.push_str("Broker Load Distribution:\n");
-                for broker in &response.brokers {
-                    let status = if broker.is_overloaded {
-                        "⚠ OVERLOADED"
-                    } else if broker.is_underloaded {
-                        "↓ UNDERLOADED"
-                    } else {
-                        "✓ OK"
-                    };
-
-                    output.push_str(&format!(
-                        "  Broker {}: {:.2} load ({} topics) - {}\n",
-                        broker.broker_id, broker.load, broker.topic_count, status
-                    ));
-                }
+            for broker in &response.brokers {
+                output.push_str(&describe_broker_load(broker));
             }
-
-            if response.coefficient_of_variation >= 0.3 {
-                output.push_str(
-                    "\nRecommendation: Consider running 'trigger_rebalance' to improve balance.\n",
-                );
-            }
-
             output
         }
         Err(e) => format!("Error getting cluster balance: {}", e),
     }
+}
+
+fn describe_broker_load(broker: &danube_core::admin_proto::BrokerLoadInfo) -> String {
+    let note = match (
+        broker.reporting,
+        broker.is_overloaded,
+        broker.is_underloaded,
+    ) {
+        (false, _, _) => ", NOT REPORTING",
+        (_, true, _) => ", OVERLOADED",
+        (_, _, true) => ", underloaded",
+        _ => "",
+    };
+    let mut output = format!(
+        "  {} ({}{note}): load {:.2}, {} topics",
+        broker.broker_id, broker.status, broker.load, broker.topic_count
+    );
+    if let (Some(cpu), Some(memory)) = (broker.cpu_percent, broker.memory_percent) {
+        output.push_str(&format!(", CPU {cpu:.0}%, memory {memory:.0}%"));
+    }
+    output.push('\n');
+    for topic in &broker.top_topics {
+        output.push_str(&format!(
+            "    {} load {:.2}\n",
+            topic.topic_name, topic.load
+        ));
+    }
+    output
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -201,13 +192,6 @@ pub struct UnloadBrokerParams {
     /// Use list_brokers to discover available broker IDs.
     /// Example: "4541396853251852833"
     pub broker_id: String,
-
-    /// Maximum number of topics to unload in parallel.
-    /// Higher values speed up the operation but increase load on the cluster.
-    /// Range: 1-10. Default: 1 (sequential unloading)
-    /// Example: 3
-    #[serde(default = "default_max_parallel")]
-    pub max_parallel: u32,
 
     /// Preview mode - show which topics would be unloaded without actually doing it.
     /// Always use true first to verify the operation before executing.
@@ -220,10 +204,6 @@ pub struct UnloadBrokerParams {
     pub confirm_destructive: bool,
 }
 
-fn default_max_parallel() -> u32 {
-    1
-}
-
 pub async fn unload_broker(client: &Arc<AdminGrpcClient>, params: UnloadBrokerParams) -> String {
     if !params.dry_run {
         if let Some(refused) =
@@ -234,11 +214,7 @@ pub async fn unload_broker(client: &Arc<AdminGrpcClient>, params: UnloadBrokerPa
     }
     let req = danube_core::admin_proto::UnloadBrokerRequest {
         broker_id: params.broker_id.clone(),
-        max_parallel: params.max_parallel,
-        namespaces_include: vec![],
-        namespaces_exclude: vec![],
         dry_run: params.dry_run,
-        timeout_seconds: 60,
         ..Default::default()
     };
 
@@ -829,35 +805,24 @@ pub async fn configure_wal_retention(
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConfigureLoadManagerParams {
-    /// Placement strategy: "fair", "balanced", or "weighted_load"
+    /// "advise": get_cluster_balance shows what to move, nothing moves on its own.
+    /// "auto": the cluster also moves it.
     #[serde(default)]
-    pub assignment_strategy: Option<String>,
-    /// Broker load report interval in seconds
+    pub mode: Option<String>,
+    /// How many topics a rebalance moves: "slow" (1 at a time, 2 per minute), "normal"
+    /// (4 and 20) or "fast" (16, no limit). Clients of a moving topic reconnect.
     #[serde(default)]
-    pub load_report_interval_seconds: Option<u64>,
-    /// Enable or disable automated rebalancing
+    pub pace: Option<String>,
+    /// Topics or namespaces that a rebalance never moves.
+    /// Example: ["/default/payments", "/system/*"]
     #[serde(default)]
-    pub rebalancing_enabled: Option<bool>,
-    /// Rebalancing profile preset: "conservative", "balanced", or "aggressive"
+    pub pin: Vec<String>,
+    /// Pins to remove.
     #[serde(default)]
-    pub rebalancing_profile: Option<String>,
-    #[serde(default)]
-    pub check_interval_seconds: Option<u64>,
-    #[serde(default)]
-    pub max_moves_per_hour: Option<u32>,
-    #[serde(default)]
-    pub cooldown_seconds: Option<u64>,
-    #[serde(default)]
-    pub min_brokers_for_rebalance: Option<u32>,
-    #[serde(default)]
-    pub min_topic_age_seconds: Option<u64>,
-    #[serde(default)]
-    pub blacklist_topics: Vec<String>,
-    #[serde(default)]
-    pub replace_blacklist: bool,
-    /// Total seconds a broker may stay unresponsive before its topics move to other
-    /// brokers. Default 32 (the registration TTL).
+    pub unpin: Vec<String>,
+    /// Seconds a broker may be gone before its topics move to other brokers. At least 32.
     #[serde(default)]
     pub failover_delay_seconds: Option<u64>,
 }
@@ -867,17 +832,10 @@ pub async fn configure_load_manager(
     params: ConfigureLoadManagerParams,
 ) -> String {
     let req = danube_core::admin_proto::ConfigureLoadManagerRequest {
-        assignment_strategy: params.assignment_strategy,
-        load_report_interval_seconds: params.load_report_interval_seconds,
-        rebalancing_enabled: params.rebalancing_enabled,
-        rebalancing_profile: params.rebalancing_profile,
-        check_interval_seconds: params.check_interval_seconds,
-        max_moves_per_hour: params.max_moves_per_hour,
-        cooldown_seconds: params.cooldown_seconds,
-        min_brokers_for_rebalance: params.min_brokers_for_rebalance,
-        min_topic_age_seconds: params.min_topic_age_seconds,
-        blacklist_topics: params.blacklist_topics,
-        replace_blacklist: params.replace_blacklist,
+        mode: params.mode,
+        pace: params.pace,
+        pin: params.pin,
+        unpin: params.unpin,
         failover_delay_seconds: params.failover_delay_seconds,
     };
     match client.configure_load_manager(req).await {

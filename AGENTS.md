@@ -61,7 +61,7 @@ Keep a refactor in its own commit, behavior unchanged and tests green, before th
 
 1. **Message payloads never go through Raft.** Raft holds metadata only, and per-message work must never write to it. Per-subscription progress is debounced (about 5s). See [0001](docs/decisions/0001-raft-for-metadata-only.md).
 2. **A topic has exactly one owning broker.** Clients are redirected to the owner; brokers do not forward message data to each other. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md).
-3. **Moving a topic never deletes its data.** Only an explicit `topic delete` (a delete marker under `/cluster/deleting/` addressed to the owner) removes stored messages. Topic markers carry an `id` and are written with compare-and-swap; never overwrite or delete one blindly. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md) and [0010](docs/decisions/0010-load-manager-and-voter-cap.md).
+3. **Moving a topic never deletes its data.** Only an explicit `topic delete` (a delete marker under `/cluster/deleting/` addressed to the owner) removes stored messages. Topic markers carry an `id` and are written with compare-and-swap; never overwrite or delete one blindly. See [0002](docs/decisions/0002-single-owner-topics-and-elastic-scaling.md) and [0015](docs/decisions/0015-load-manager.md).
 4. **The WAL is append-only.** Storage is reclaimed by whole segments, never by deleting individual messages. See [0004](docs/decisions/0004-append-only-wal-and-segment-retention.md).
 5. **No startup YAML.** Node-local settings are `danube up` flags or env vars. Cluster-wide settings live in Raft and change via `danube cluster ...` or `danube apply`. One exception: an edge's MQTT mappings may come from `--edge-config FILE` (mappings only, checked strictly). See [0006](docs/decisions/0006-zero-yaml-configuration-layers.md).
 6. **Intents expand once.** `--intent` is resolved into explicit settings when the topic is created and persisted. Never re-derive settings from the intent name later. See [0007](docs/decisions/0007-stream-intents.md).
@@ -81,18 +81,19 @@ Keep a refactor in its own commit, behavior unchanged and tests green, before th
 - [0007](docs/decisions/0007-stream-intents.md) Stream intents: workload presets expanded at creation.
 - [0008](docs/decisions/0008-dual-dispatch.md) Non-reliable (memory) and reliable (WAL) dispatch side by side.
 - [0009](docs/decisions/0009-security-architecture.md) Security: auth mode fixed at startup, JWT + RBAC in Raft, auto-TLS CA encrypted in Raft.
-- [0010](docs/decisions/0010-load-manager-and-voter-cap.md) Load manager placement and rebalancing, voter cap with learners.
+- [0010](docs/decisions/0010-load-manager-and-voter-cap.md) Raft voter cap with learners.
 - [0011](docs/decisions/0011-embedded-schema-registry.md) Schema registry embedded, state in Raft, served on the broker port.
 - [0012](docs/decisions/0012-edge-gateway.md) Edge consolidates MQTT into one ingest topic per edge node; MQTT runs only in edge mode, ingest-only.
 - [0013](docs/decisions/0013-lakehouse-isolation.md) Lakehouse export reads sealed segments on an isolated runtime.
 - [0014](docs/decisions/0014-single-binary-cli-and-mcp.md) One binary, one CLI tree, MCP with guardrails.
+- [0015](docs/decisions/0015-load-manager.md) Load manager: four settings, one planner, broker state, assignment and recovery.
 
 ## Known pitfalls
 
 - A new subscription starts at the **end** of a reliable topic by default: start consumers before producers in tests and examples, or use `InitialPosition::Earliest` (`--initial-position earliest`) when the test needs the messages published before it.
 - A consumer with no open stream and no health check for 30s (`CONSUMER_EXPIRY`) is removed from its subscription; `Consumer::close()` removes it at once. A fail-over standby takes over only while its stream is open, and the first consumer to open a stream is the active one, not the first to subscribe.
-- With local cluster storage, `topic unload`, `broker unload` and `broker rebalance` refuse to move reliable topics without `--force`. Tests that move topics need shared storage (`danube cluster storage shared-fs`) or `--force`.
-- Rankings live on the Raft leader. Send `broker balance` and `broker rebalance` to the leader; a follower can report stale numbers (CV 0, a broker missing).
+- With local cluster storage, `topic move`, `topic unload` and `broker unload` refuse to move reliable topics without `--force`, and `broker rebalance` leaves them out. Tests that move topics need shared storage (`danube cluster storage shared-fs`) or `--force`.
+- Only the Raft leader answers `broker balance`, `broker rebalance`, `topic move`, `cluster load-manager` changes and `cluster node add|promote|remove`. Other brokers refuse with the leader's admin address in the `OWNER_ADMIN_ADDR_METADATA` header; the CLI follows it, a raw gRPC client must do it itself.
 - `danube produce -r` only matters when the topic is auto-created. An existing topic's dispatch strategy wins; the broker only rejects a reliable producer on a non-reliable topic.
 - A `--join` node only opens its shared `--listen` port after it becomes a member, so it needs `--admin-listen` for `danube cluster node add`.
 - Every data dir records its mode in `danube-node.json`; tests must not reuse a dir across modes.

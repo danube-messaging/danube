@@ -21,7 +21,10 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 
 use super::ui::{
     broker::{broker_logs, broker_page, broker_series, BrokerPage},
-    cluster::{cluster_balance, cluster_page, cluster_rebalance, ClusterPage},
+    cluster::{
+        cluster_balance, cluster_page, cluster_rebalance, cluster_rebalance_cancel,
+        cluster_rebalance_status, ClusterPage,
+    },
     cluster_actions::cluster_actions,
     namespaces::{list_namespaces_with_policies, NamespacesResponse},
     raft::{raft_actions, raft_status},
@@ -131,6 +134,12 @@ pub async fn create_app_state(args: ServerArgs) -> Result<Arc<AppState>> {
 //   Execute broker actions via Admin gRPC (e.g., unload, activate). Accepts a JSON payload with
 //   action parameters and returns a status message.
 //
+// - GET  /ui/v1/cluster/balance
+//   Load of each broker, and the advice of the load manager.
+//
+// - POST /ui/v1/cluster/rebalance, GET .../rebalance/status, POST .../rebalance/cancel
+//   Plan or start a rebalance, follow it, stop it.
+//
 // - GET  /ui/v1/topics
 //   Cluster-wide topics summary. Uses authoritative topic lists via gRPC and enriches with Prometheus
 //   metrics (producers/consumers/subscriptions). Returns brokers with their topics.
@@ -188,6 +197,14 @@ pub fn build_router(app_state: Arc<AppState>) -> Router {
         .route("/ui/v1/cluster/actions", post(cluster_actions))
         .route("/ui/v1/cluster/balance", get(cluster_balance))
         .route("/ui/v1/cluster/rebalance", post(cluster_rebalance))
+        .route(
+            "/ui/v1/cluster/rebalance/status",
+            get(cluster_rebalance_status),
+        )
+        .route(
+            "/ui/v1/cluster/rebalance/cancel",
+            post(cluster_rebalance_cancel),
+        )
         .route("/ui/v1/cluster/raft", get(raft_status))
         .route("/ui/v1/cluster/raft/actions", post(raft_actions))
         .route("/ui/v1/topics", get(cluster_topics))
@@ -441,6 +458,6 @@ mod tests {
 
         let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 73);
+        assert_eq!(json["result"]["tools"].as_array().unwrap().len(), 76);
     }
 }

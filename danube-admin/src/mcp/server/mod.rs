@@ -163,7 +163,7 @@ mod tests {
     fn combined_router_registers_all_tools_with_annotations() {
         let router = combined_router();
         let tools = router.list_all();
-        assert_eq!(tools.len(), 73, "expected all 73 Danube MCP tools");
+        assert_eq!(tools.len(), 76, "expected all 76 Danube MCP tools");
 
         let mut names = HashSet::new();
         for tool in &tools {
@@ -257,8 +257,8 @@ mod tests {
             assert_eq!(ann.read_only_hint, Some(false), "{name}");
         }
 
-        // Moving topics between brokers: both tools are destructive, not just one.
-        for name in ["trigger_rebalance", "unload_broker"] {
+        // Moving topics between brokers: every tool is destructive, not just one.
+        for name in ["trigger_rebalance", "unload_broker", "move_topic"] {
             let ann = router.get(name).unwrap().annotations.clone().unwrap();
             assert_eq!(ann.destructive_hint, Some(true), "{name}");
         }

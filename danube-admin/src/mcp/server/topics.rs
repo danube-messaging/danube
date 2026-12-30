@@ -163,6 +163,28 @@ impl DanubeMcpServer {
         Ok(Self::tool_result(output))
     }
 
+    /// Move a topic to a chosen broker.
+    ///
+    /// Side effects: the clients of the topic reconnect, a short interruption. A reliable
+    /// topic on local storage is refused, because its stored messages would stay behind.
+    ///
+    /// Use trigger_rebalance to even out the whole cluster, and unload_topic when any other
+    /// broker is fine. In mode "auto" the cluster may move the topic again later: pin it
+    /// with cluster_configure_load_manager.
+    #[tool(annotations(
+        read_only_hint = false,
+        destructive_hint = true,
+        idempotent_hint = true,
+        open_world_hint = false
+    ))]
+    async fn move_topic(
+        &self,
+        Parameters(params): Parameters<tools::topics::MoveTopicParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let output = tools::topics::move_topic(&self.client, params).await;
+        Ok(Self::tool_result(output))
+    }
+
     /// Configure schema validation for a topic.
     ///
     /// Side effects: Associates a schema subject with the topic and sets validation policy.

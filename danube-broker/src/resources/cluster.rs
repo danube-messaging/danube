@@ -1,3 +1,9 @@
+mod broker_state;
+
+pub(crate) use broker_state::{
+    broker_and_topic_of_assignment, broker_of_state_key, BrokerState, DesiredState,
+};
+
 use crate::metadata_storage::MetadataStorage;
 use anyhow::Result;
 use danube_core::admin_proto::BrokerInfo;
@@ -227,24 +233,6 @@ impl ClusterResources {
         broker_ids
     }
 
-    /// Sets the broker state under /cluster/brokers/{broker_id}/state with a small JSON payload
-    /// Example: {"mode":"draining","reason":"admin_unload"}
-    pub(crate) async fn set_broker_state(
-        &self,
-        broker_id: &str,
-        mode: &str,
-        reason: Option<&str>,
-    ) -> Result<()> {
-        let path = join_path(&[BASE_BROKER_PATH, broker_id, "state"]);
-        let value = if let Some(r) = reason {
-            serde_json::json!({"mode": mode, "reason": r})
-        } else {
-            serde_json::json!({"mode": mode})
-        };
-        self.store.put(&path, value, MetaOptions::None).await?;
-        Ok(())
-    }
-
     /// Returns the list of topics currently assigned to the given broker as /namespace/topic strings
     pub(crate) async fn get_topics_for_broker(&self, broker_id: &str) -> Vec<String> {
         let prefix = join_path(&[BASE_BROKER_PATH, broker_id]);
@@ -260,19 +248,6 @@ impl ClusterResources {
             }
         }
         topics
-    }
-
-    /// Returns true if broker state is active; if state key is missing, default to active
-    pub(crate) async fn is_broker_active(&self, broker_id: &str) -> bool {
-        let path = join_path(&[BASE_BROKER_PATH, broker_id, "state"]);
-        match self.store.get(&path, MetaOptions::None).await {
-            Ok(Some(val)) => val
-                .get("mode")
-                .and_then(|m| m.as_str())
-                .map(|m| m == "active")
-                .unwrap_or(true),
-            _ => true,
-        }
     }
 
     /// Returns (broker_url, connect_url) for a registered broker.
@@ -363,28 +338,6 @@ impl ClusterResources {
             .unwrap_or_default();
 
         namespaces_from_paths(&paths)
-    }
-
-    /// Returns a map of broker_id -> broker_status (mode), read from
-    /// /cluster/brokers/{broker_id}/state JSON payloads.
-    /// If state is missing or malformed, defaults to "active".
-    pub(crate) async fn get_brokers_state(&self) -> std::collections::HashMap<String, String> {
-        use std::collections::HashMap;
-        let mut out: HashMap<String, String> = HashMap::new();
-        let broker_ids = self.get_brokers().await;
-        for broker_id in broker_ids.iter() {
-            let path = crate::utils::join_path(&[BASE_BROKER_PATH, broker_id, "state"]);
-            let mode = match self.store.get(&path, MetaOptions::None).await {
-                Ok(Some(val)) => val
-                    .get("mode")
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("active")
-                    .to_string(),
-                _ => "active".to_string(),
-            };
-            out.insert(broker_id.clone(), mode);
-        }
-        out
     }
 }
 

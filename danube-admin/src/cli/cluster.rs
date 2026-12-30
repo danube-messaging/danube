@@ -98,46 +98,42 @@ enum ClusterCommands {
     },
 
     #[command(
-        about = "Configure or inspect LoadManager placement strategy and automated rebalancing"
+        about = "Show or change how topics are balanced over the brokers",
+        after_help = "Examples:
+  danube cluster load-manager                             # show the settings
+  danube cluster load-manager --mode auto --pace normal
+  danube cluster load-manager --pin /default/payments     # never move this topic
+  danube cluster load-manager --pin '/system/*' --unpin /default/payments
+  danube cluster load-manager --failover-delay-seconds 120
+
+New topics are placed, and the topics of a dead broker move, in both modes."
     )]
     LoadManager {
-        #[arg(long, help = "Placement strategy: fair, balanced, or weighted_load")]
-        assignment_strategy: Option<String>,
-        #[arg(long, help = "Broker load report interval in seconds")]
-        load_report_interval_seconds: Option<u64>,
-        #[arg(long, help = "Enable or disable automated rebalancing (true/false)")]
-        rebalance: Option<bool>,
         #[arg(
             long,
-            help = "Rebalancing profile preset: conservative, balanced, or aggressive"
+            value_parser = ["advise", "auto"],
+            help = "advise: `broker balance` shows what to move. auto: the cluster also moves it"
         )]
-        profile: Option<String>,
-        #[arg(long, help = "Override rebalance check interval in seconds")]
-        check_interval_seconds: Option<u64>,
-        #[arg(long, help = "Override max topic moves per hour")]
-        max_moves_per_hour: Option<u32>,
-        #[arg(long, help = "Override cooldown seconds between moves")]
-        cooldown_seconds: Option<u64>,
-        #[arg(long, help = "Minimum active brokers required before rebalancing")]
-        min_brokers: Option<u32>,
-        #[arg(long, help = "Minimum topic age in seconds before eligible for move")]
-        min_topic_age_seconds: Option<u64>,
+        mode: Option<String>,
         #[arg(
             long,
-            value_delimiter = ',',
-            help = "Comma-separated topic patterns to exclude from moves"
+            value_parser = ["slow", "normal", "fast"],
+            help = "Topics moved by a rebalance: slow 1 at a time and 2 per minute, normal 4 and 20, fast 16 without a limit"
         )]
-        blacklist_topics: Vec<String>,
+        pace: Option<String>,
         #[arg(
             long,
-            help = "Seconds a broker may stay unresponsive before its topics move to other brokers (default 32)"
+            value_name = "TOPIC",
+            help = "Never move this topic (/default/payments) or namespace (/system/*) in a rebalance (repeatable)"
+        )]
+        pin: Vec<String>,
+        #[arg(long, value_name = "TOPIC", help = "Remove a pin (repeatable)")]
+        unpin: Vec<String>,
+        #[arg(
+            long,
+            help = "How long a broker may be gone before its topics move to other brokers (at least 32)"
         )]
         failover_delay_seconds: Option<u64>,
-        #[arg(
-            long,
-            help = "Replace blacklist with --blacklist-topics (use with empty list to clear)"
-        )]
-        replace_blacklist: bool,
     },
 
     #[command(
@@ -165,7 +161,7 @@ with \"<redacted>\" unless --include-secrets is given.",
 enum NodeCommands {
     #[command(
         about = "Add a new broker to the cluster as a Raft learner (non-voting)",
-        after_help = "Example:\n  danube cluster node add --node-addr http://new-broker:50051\n\nThe CLI connects to the new node's admin port to discover its node_id and raft_addr,\nthen tells the current leader (--endpoint) to add it as a learner."
+        after_help = "Example:\n  danube cluster node add --node-addr http://new-broker:50051\n\nThe CLI connects to the new node's admin port to discover its node_id and raft_addr,\nthen tells the cluster (--endpoint, any broker) to add it as a learner."
     )]
     Add {
         #[arg(
@@ -313,35 +309,20 @@ pub async fn handle(cmd: Cluster) -> Result<()> {
             .await
         }
         ClusterCommands::LoadManager {
-            assignment_strategy,
-            load_report_interval_seconds,
-            rebalance,
-            profile,
-            check_interval_seconds,
-            max_moves_per_hour,
-            cooldown_seconds,
-            min_brokers,
-            min_topic_age_seconds,
-            blacklist_topics,
+            mode,
+            pace,
+            pin,
+            unpin,
             failover_delay_seconds,
-            replace_blacklist,
         } => {
-            handle_load_manager(
-                &conn,
-                assignment_strategy,
-                load_report_interval_seconds,
-                rebalance,
-                profile,
-                check_interval_seconds,
-                max_moves_per_hour,
-                cooldown_seconds,
-                min_brokers,
-                min_topic_age_seconds,
-                blacklist_topics,
-                replace_blacklist,
+            let request = ConfigureLoadManagerRequest {
+                mode,
+                pace,
+                pin,
+                unpin,
                 failover_delay_seconds,
-            )
-            .await
+            };
+            handle_load_manager(&conn, request).await
         }
         ClusterCommands::ExportConfig {
             broker_id,
@@ -698,54 +679,13 @@ async fn handle_wal(
 #[allow(clippy::too_many_arguments)]
 async fn handle_load_manager(
     conn: &Connection,
-    assignment_strategy: Option<String>,
-    load_report_interval_seconds: Option<u64>,
-    rebalancing_enabled: Option<bool>,
-    rebalancing_profile: Option<String>,
-    check_interval_seconds: Option<u64>,
-    max_moves_per_hour: Option<u32>,
-    cooldown_seconds: Option<u64>,
-    min_brokers_for_rebalance: Option<u32>,
-    min_topic_age_seconds: Option<u64>,
-    blacklist_topics: Vec<String>,
-    replace_blacklist: bool,
-    failover_delay_seconds: Option<u64>,
+    request: ConfigureLoadManagerRequest,
 ) -> Result<()> {
     let client = connect_client(conn).await?;
-    let has_updates = failover_delay_seconds.is_some()
-        || assignment_strategy.is_some()
-        || load_report_interval_seconds.is_some()
-        || rebalancing_enabled.is_some()
-        || rebalancing_profile.is_some()
-        || check_interval_seconds.is_some()
-        || max_moves_per_hour.is_some()
-        || cooldown_seconds.is_some()
-        || min_brokers_for_rebalance.is_some()
-        || min_topic_age_seconds.is_some()
-        || replace_blacklist
-        || !blacklist_topics.is_empty();
-
-    if !has_updates {
+    if request == ConfigureLoadManagerRequest::default() {
         return print_config_section(&client, "load_manager", &[]).await;
     }
-
-    let resp = client
-        .configure_load_manager(ConfigureLoadManagerRequest {
-            assignment_strategy,
-            load_report_interval_seconds,
-            rebalancing_enabled,
-            rebalancing_profile,
-            check_interval_seconds,
-            max_moves_per_hour,
-            cooldown_seconds,
-            min_brokers_for_rebalance,
-            min_topic_age_seconds,
-            blacklist_topics,
-            replace_blacklist,
-            failover_delay_seconds,
-        })
-        .await?;
-    println!("{}", resp.message);
+    println!("{}", client.configure_load_manager(request).await?.message);
     Ok(())
 }
 
@@ -846,7 +786,7 @@ mod tests {
         let doc = serde_json::json!({
             "auth": { "jwt": { "secret_key": "<redacted>" } },
             "storage": { "mode": "local", "wal": { "cache_capacity": 10 }, "local_retention": null },
-            "load_manager": { "assignment_strategy": "balanced" }
+            "load_manager": { "mode": "auto" }
         });
         let wal = select_section(&doc, "storage", &["wal", "local_retention"]);
         assert_eq!(
@@ -855,7 +795,7 @@ mod tests {
         );
         let lm = select_section(&doc, "load_manager", &[]);
         assert!(lm.get("auth").is_none());
-        assert_eq!(lm["load_manager"]["assignment_strategy"], "balanced");
+        assert_eq!(lm["load_manager"]["mode"], "auto");
         assert!(select_section(&doc, "missing", &[]).is_null());
     }
 

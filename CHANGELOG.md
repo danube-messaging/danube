@@ -1,3 +1,83 @@
+<!-- Unreleased START -->
+## Unreleased
+
+**A new load manager: add brokers and the topics spread out in minutes, with a dry run that shows exactly what will move. Producers and consumers now follow a topic that moves.**
+
+### 🎛️ Four settings instead of twelve
+
+```bash
+danube cluster load-manager --mode auto --pace normal
+danube cluster load-manager --pin /default/payments
+```
+
+* `--mode advise` (default) shows what to move, `--mode auto` also moves it.
+* `--pace slow|normal|fast` sets how many topics move at once.
+* `--pin` and `--unpin` keep a topic or a namespace where it is.
+* `--failover-delay-seconds` stays. Values under 32 are refused, because they had no effect.
+* `danube apply` refuses unknown `load_manager` fields. It ignored them before.
+
+### 🧭 Advice, and moving one topic
+
+* `danube broker balance` starts with what to do, for example that one topic is 80% of the load of a broker and needs more partitions. It lists CPU, memory and the busiest topics of each broker.
+* `danube topic move /default/orders --to <broker-id>` moves one topic to a chosen broker. It checks the target first. The MCP tool is `move_topic`.
+* The console shows the same advice, and the progress of a rebalance with a button to cancel it.
+* `danube cluster node add`, `promote` and `remove` work on any broker. They failed unless sent to the leader.
+
+### 🚚 Rebalancing that finishes
+
+* `danube broker rebalance --dry-run` shows the whole plan, with the load variation before and after. The same planner runs manual and automatic rebalances.
+* Several topics move at once. In a local test, going from 3 to 5 brokers moved 388 idle topics in about 6 seconds.
+* `danube broker rebalance status` and `danube broker rebalance cancel` follow and stop a run. The MCP tools are `rebalance_status` and `cancel_rebalance`.
+* The topic that fits the gap moves, not the lightest one. A topic too hot for any broker is reported, with the advice to add partitions.
+* Partitions of one topic spread over the brokers.
+* One broker that stops reporting no longer blocks automatic rebalancing.
+* With local storage, `rebalance` moves what it can and leaves reliable topics where they are, instead of refusing everything. `--force` still moves them.
+
+### 🔌 Clients follow their topics
+
+* A producer whose topic moved to another broker failed every send with `NotFound` until it was created again. The broker now answers `Unavailable`, so the client looks up the new owner and goes on.
+* A consumer whose topic moved could wait forever on a silent stream. The broker now ends the stream, and the client subscribes again on the new owner.
+* `ack`, `nack` and the other requests about a received message also get `Unavailable` after a move, instead of `Internal`.
+
+### ⚖️ Balance you can trust
+
+* `danube broker balance` and `danube broker rebalance` are always answered by the Raft leader. Ask any broker, the CLI finds the leader.
+* Broker and topic counts come from the assignments in Raft. A dead broker no longer shows up after a leader change.
+* Only one rebalance runs at a time. A new mode, pace or pin also applies to the run in progress.
+* With local storage, a rebalance checks each topic again right before it moves. A topic that became reliable after the plan was made stays.
+
+### 🔧 Broker state that lasts
+
+* A broker drained with `danube broker unload` stays drained after a restart, until `danube broker activate`.
+* A broker stopped with SIGTERM comes back active, and hands over its last topic before it exits.
+* `unload` and `activate` refuse an unknown broker id. `activate` refuses a `--role lakehouse` node.
+
+### 📈 Load that matches reality
+
+* In containers, CPU is measured against the container's limit, and memory no longer counts the page cache. A broker that writes a lot of data no longer looks full.
+* Disk and network are real rates. Traffic sent to consumers counts, so a topic with many subscriptions is seen as the load it is.
+* Load reports stay under 8 KB, also with 10,000 topics.
+* `danube_cluster_imbalance_cv` is updated every 5 seconds, also while automatic rebalancing is off.
+
+### 🩹 Missed events repaired
+
+* Each broker checks its assignments every 30 seconds, so a missed event no longer leaves a topic without a serving broker.
+* A topic whose move was cut short, for example by a leader change or a failed upload to object storage, was not served until its old broker restarted. The broker now finishes the move within 30 seconds.
+* A broker that registered again just after its registration expired could lose its topics to a late event. It keeps them now.
+
+### ⚠️ Upgrade notes
+
+* The stored broker state has a new format and the old one is not read. Drain brokers again after the upgrade if they must stay drained.
+* Load reports have a new format too. Keep automatic rebalancing off until every broker is upgraded.
+* The old load manager settings are gone and not converted. Set the mode, pace, pins and failover delay again after the upgrade, and update your `danube apply` manifests, Helm values and recovery files:
+  * `rebalancing.enabled: true` is now `mode: auto`.
+  * `aggressiveness` `conservative`, `balanced` and `aggressive` are now `pace` `slow`, `normal` and `fast`.
+  * `blacklist_topics` is now `pinned_topics`.
+  * Remove the assignment strategy, report interval, check interval, moves per hour, cooldown, minimum brokers and minimum topic age.
+* `broker unload` lost `--max-parallel` and `--timeout-seconds`, which did nothing, and the namespace filters. Use `danube topic move` for single topics.
+* The admin API and the console gateway have new fields. Upgrade the CLI and the console together with the brokers.
+<!-- Unreleased END -->
+
 <!-- v0.22.1 START -->
 ## v0.22.1 - 2026-12-19
 

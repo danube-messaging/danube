@@ -407,6 +407,57 @@ pub async fn unload_topic(client: &Arc<AdminGrpcClient>, params: UnloadTopicPara
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct MoveTopicParams {
+    /// Full topic name. For a partitioned topic, one partition.
+    /// Example: "/default/user-events", "/default/orders-part-0"
+    pub topic: String,
+
+    /// The broker that gets the topic. Use list_brokers to find the ids.
+    /// Example: "4541396853251852833"
+    pub to_broker: String,
+
+    /// Only check that the topic can move.
+    #[serde(default)]
+    pub dry_run: bool,
+
+    /// Must be true to move the topic: its clients reconnect.
+    #[serde(default)]
+    pub confirm_destructive: bool,
+}
+
+pub async fn move_topic(client: &Arc<AdminGrpcClient>, params: MoveTopicParams) -> String {
+    if !params.dry_run {
+        if let Some(refused) =
+            super::require_destructive_confirmation(params.confirm_destructive, "move_topic")
+        {
+            return refused;
+        }
+    }
+    let Ok(to_broker) = params.to_broker.trim().parse() else {
+        return format!(
+            "'{}' is not a broker id. Use list_brokers.",
+            params.to_broker
+        );
+    };
+    let req = danube_core::admin_proto::MoveTopicRequest {
+        name: params.topic,
+        to_broker,
+        dry_run: params.dry_run,
+        force: false,
+    };
+    match client.move_topic(req).await {
+        Ok(response) => {
+            let mut output = format!("{}\n", response.message);
+            for warning in &response.warnings {
+                output.push_str(&format!("Warning: {warning}\n"));
+            }
+            output
+        }
+        Err(e) => format!("Error moving topic: {}", e),
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct ConfigureTopicSchemaParams {
     /// Full topic name including namespace.
     /// Format: "/namespace/topic-name"

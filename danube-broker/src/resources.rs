@@ -37,10 +37,6 @@ pub(crate) static BASE_DELETING_PATH: &str = "/cluster/deleting";
 // Load Manager watch this path to calculate broker load rankings for the cluster
 pub(crate) static BASE_BROKER_LOAD_PATH: &str = "/cluster/load";
 
-// The Load Manager post it's decision and the calculated load metrics on this path
-#[allow(dead_code)]
-pub(crate) static LOADBALANCE_DECISION_PATH: &str = "/cluster/load_balance";
-
 // Cluster Leader broker_id, posted by Leader Election Service
 pub(crate) static LEADER_ELECTION_PATH: &str = "/cluster/leader";
 

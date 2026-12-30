@@ -74,9 +74,7 @@ pub(super) async fn add_node(
     )
     .await?;
 
-    let cluster = admin.cluster.as_ref().ok_or_else(|| {
-        Status::unimplemented("cluster operations not available in standalone/edge mode")
-    })?;
+    let cluster = admin.ensure_leader("cluster node add").await?;
 
     if req.addr.is_empty() {
         return Err(Status::invalid_argument("addr is required"));
@@ -135,9 +133,7 @@ pub(super) async fn promote_node(
     )
     .await?;
 
-    let cluster = admin.cluster.as_ref().ok_or_else(|| {
-        Status::unimplemented("cluster operations not available in standalone/edge mode")
-    })?;
+    let cluster = admin.ensure_leader("cluster node promote").await?;
 
     if req.node_id == 0 {
         return Err(Status::invalid_argument("node_id is required"));
@@ -211,9 +207,7 @@ pub(super) async fn remove_node(
     )
     .await?;
 
-    let cluster = admin.cluster.as_ref().ok_or_else(|| {
-        Status::unimplemented("cluster operations not available in standalone/edge mode")
-    })?;
+    let cluster = admin.ensure_leader("cluster node remove").await?;
 
     if req.node_id == 0 {
         return Err(Status::invalid_argument("node_id is required"));

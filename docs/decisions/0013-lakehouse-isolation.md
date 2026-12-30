@@ -19,7 +19,7 @@ danube cluster lakehouse status
 ```
 
 - Settings are one document in Raft at `/cluster/config/lakehouse`: catalog, defaults (partitioning, file size, flush and poll intervals) and the exported topics. They change through the CLI, the admin gRPC API or the `lakehouse:` section of `danube apply`. No YAML (0006).
-- **The owner exports.** Every broker with `--role all` runs a supervisor that, every 5s, compares the settings with the topics it owns and starts or stops export workers. Moving a topic (0002, 0010) moves its export: the old owner flushes and stops, the new owner resumes from the committed offset.
+- **The owner exports.** Every broker with `--role all` runs a supervisor that, every 5s, compares the settings with the topics it owns and starts or stops export workers. Moving a topic (0002, 0015) moves its export: the old owner flushes and stops, the new owner resumes from the committed offset.
 - Segments are read through the broker's own storage (`StorageFactory`), so export follows the cluster storage mode and branched topics. With local-only storage nothing is exported, and the status says so.
 - **Partitioned topics** export every partition into one table. Each partition is its own worker with its own offset.
 - New tables are partitioned by `day(publish_ts)` by default (`hour` or `none` per cluster or per topic). The spec is fixed when the table is created.
