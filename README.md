@@ -19,6 +19,10 @@
 
 Danube gives you pub/sub, durable streams, task queues and an AI-ready control plane in a single `danube` binary. Start it on your laptop in one command, grow it into a Raft cluster when you need to, and let your agents both **run on it** and **operate it**.
 
+<p align="center">
+  <img src="Danube_cluster.svg" alt="Animation: messages of a normal and a partitioned topic flow through a Danube cluster to exclusive and shared subscriptions. A third broker joins, two partitions move to it, and the messages keep flowing." width="900">
+</p>
+
 ## Try it in 60 seconds
 
 Grab the `danube` binary from [releases](https://github.com/danube-messaging/danube/releases) (or `cargo build --release -p danube-broker`), then:
